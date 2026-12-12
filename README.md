@@ -76,6 +76,14 @@ DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:ap
 数据库，后台只显示是否已设置，可单独清除。后续新增后端：在
 `storage_save / storage_stream / storage_delete` 分发里加分支即可。
 
+### Cloudflare R2 配置
+
+免费额度：10GB 存储 + 每月 100 万次写入 / 1000 万次读取，下载免费（开通需绑支付方式，免费额度内不扣费）。快递柜存的是密文，桶无需公开访问。
+
+1. Cloudflare 后台 → R2 → 创建桶（如 `wjkdg-storage`），保持私有。
+2. R2 → 管理 API 令牌 → 创建令牌，权限「对象读和写」，范围限定该桶。
+3. 快递柜后台 → 存储设置 → S3 兼容，选 Cloudflare R2 预设：Endpoint `https://<account_id>.r2.cloudflarestorage.com`，Region `auto`，Path-style 勾选，填桶名与密钥，测试连接后切换为默认存储。
+
 ## 图标
 
 站点图标为手工绘制的 SVG（`static/favicon.svg`，快递柜柜格 + 锁孔），

@@ -826,7 +826,7 @@ $("btnSend").onclick = async () => {
     if (mode === "file") {
       if (!pickedFiles.length) { msg.className = "msg err"; msg.textContent = t("need_file"); return; }
       if (pickedFiles.length > 30) { msg.className = "msg err"; msg.textContent = "最多同时上传 30 个文件"; return; }
-      if (pickedFiles.some(f => f.size > 1024 * 1024 * 1024)) { msg.className = "msg err"; msg.textContent = "单个文件不能超过 1 GB"; return; }
+      if (pickedFiles.some(f => f.size > maxFileBytes)) { msg.className = "msg err"; msg.textContent = "单个文件不能超过 " + Math.round(maxFileBytes/1048576) + " MB"; return; }
       const totalSize = pickedFiles.reduce((a, f) => a + f.size, 0);
       if (totalSize > maxFileBytes) { msg.className = "msg err"; msg.textContent = t("file_too_big", { mb: Math.round(maxFileBytes / 1048576) }); return; }
       if (pickedFiles.length === 1) {

@@ -109,3 +109,9 @@ data/                   # 运行时数据（SQLite、密文、初始密码），
 ## License
 
 MIT
+
+## 更新
+
+```bash
+./update.sh   # 自动备份数据、拉新代码、重建容器
+```

@@ -205,7 +205,7 @@
         <div class="drop" id="drop">
           <div id="dropHint">
             <div class="up-ic"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M12 16V4m0 0l-4 4m4-4l4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></div>
-            <span data-i18n="drop_hint">点击或拖放文件</span><br><span style="font-size:12.5px" id="sizeHint">支持多文件打包 · 最大 10GB</span>
+            <span data-i18n="drop_hint">点击或拖放文件</span><br><span style="font-size:12.5px" id="sizeHint">支持多文件打包</span>
           </div>
           <div id="filePicked" style="display:none">
             <div class="fname" id="fileName"></div>
@@ -307,7 +307,7 @@
 <script>
 "use strict";
 const $ = id => document.getElementById(id);
-const MAX_FILE = 100 * 1024 * 1024;
+const MAX_FILE = 1024 * 1024 * 1024; // fallback until /api/config answers; matches backend default
 let maxFileBytes = MAX_FILE, maxTextChars = 200000;
 
 /* ---------- i18n ---------- */
@@ -342,7 +342,8 @@ const I18N = {
   copy_manual: "浏览器没放行自动复制，点上面的「复制链接」按钮发给对方。",
   code_taken_final: "取件码多次重复，请再试一次。",
   err_too_large: "超过大小上限。", err_uploads_disabled: "管理员已暂停上传。",
-  err_storage_full: "柜子已满（达到总件数上限），请稍后再试。", err_rate_limited: "你今天的上传次数已达上限。",
+  err_storage_full: "柜子已满（达到总件数上限），请稍后再试。", err_disk_full: "服务器磁盘空间不足，暂时无法上传，请稍后再试。",
+  too_many_files: "最多同时上传 30 个文件。", single_too_big: "单个文件不能超过 {mb} MB。", err_rate_limited: "你今天的上传次数已达上限。",
   err_storage_error: "存储后端出错，请稍后重试或联系管理员。", err_bad_code: "取件码格式不对，请重试。",
   code_incomplete: "取件码是 6 位字母数字，还差 {n} 位。",
   err_not_found: "没有这个取件码，可能输错了，或者已经过期、被取走了。",
@@ -365,7 +366,7 @@ const I18N = {
   feat2_t: "限時", feat2_d: "自動過期清理",
   feat3_t: "免註冊", feat3_d: "無需登入即可使用",
   tab_send: "寄 件", tab_pick: "取 件", seg_file: "檔案", seg_text: "文字",
-  drop_hint: "點擊或拖放檔案", size_hint: "單個檔案最大 {mb} MB", remove_file: "移除重選",
+  drop_hint: "點擊或拖放檔案", size_hint: "單個檔案最大 {mb} MB · 最多 30 個", remove_file: "移除重選",
   text_ph: "把要傳的文字貼到這裡。文字會在你的瀏覽器裡加密後再上傳。",
   exp_label: "有效期", exp_1h: "1 小時", exp_1d: "1 天", exp_7d: "7 天", exp_30d: "30 天",
   burn_label: "閱後即焚（取走一次就銷毀）", btn_send: "加密並產生取件碼",
@@ -387,7 +388,7 @@ const I18N = {
   copy_manual: "瀏覽器沒放行自動複製，點上面的「複製連結」按鈕發給對方。",
   code_taken_final: "取件碼多次重複，請再試一次。",
   err_too_large: "超過大小上限。", err_uploads_disabled: "管理員已暫停上傳。",
-  err_storage_full: "櫃子已滿（達到總件數上限），請稍後再試。", err_rate_limited: "你今天的上傳次數已達上限。",
+  err_storage_full: "櫃子已滿（達到總件數上限），請稍後再試。", err_disk_full: "伺服器磁碟空間不足，暫時無法上傳，請稍後再試。", too_many_files: "最多同時上傳 30 個檔案。", single_too_big: "單個檔案不能超過 {mb} MB。", err_rate_limited: "你今天的上傳次數已達上限。",
   err_storage_error: "儲存後端出錯，請稍後重試或聯絡管理員。", err_bad_code: "取件碼格式不對，請重試。",
   code_incomplete: "取件碼是 6 位字母數字，還差 {n} 位。",
   err_not_found: "沒有這個取件碼，可能輸錯了，或者已經過期、被取走了。",
@@ -410,7 +411,7 @@ const I18N = {
   feat2_t: "Time-limited", feat2_d: "Auto-expires and cleans up",
   feat3_t: "No sign-up", feat3_d: "Use it without an account",
   tab_send: "Send", tab_pick: "Pick up", seg_file: "File", seg_text: "Text",
-  drop_hint: "Click or drop files here", size_hint: "Max {mb} MB per file", remove_file: "Remove",
+  drop_hint: "Click or drop files here", size_hint: "Max {mb} MB per file · up to 30 files", remove_file: "Remove",
   text_ph: "Paste the text you want to send. It is encrypted in your browser before upload.",
   exp_label: "Expires in", exp_1h: "1 hour", exp_1d: "1 day", exp_7d: "7 days", exp_30d: "30 days",
   burn_label: "Burn after reading (deleted after one pickup)", btn_send: "Encrypt & get pickup code",
@@ -432,7 +433,7 @@ const I18N = {
   copy_manual: "The browser blocked auto-copy; use the Copy link button above.",
   code_taken_final: "Codes kept colliding, please try again.",
   err_too_large: "Exceeds the size limit.", err_uploads_disabled: "Uploads are paused by the admin.",
-  err_storage_full: "The locker is full (item limit reached). Please try later.", err_rate_limited: "You have reached today's upload limit.",
+  err_storage_full: "The locker is full (item limit reached). Please try later.", err_disk_full: "Server disk space is low; uploads are paused. Please try later.", too_many_files: "At most 30 files at once.", single_too_big: "A single file cannot exceed {mb} MB.", err_rate_limited: "You have reached today's upload limit.",
   err_storage_error: "Storage backend error. Please retry later or contact the admin.", err_bad_code: "Invalid code format, please retry.",
   code_incomplete: "The code is 6 letters/digits — {n} more to go.",
   err_not_found: "No such code. It may be mistyped, expired, or already picked up.",
@@ -455,7 +456,7 @@ const I18N = {
   feat2_t: "期限付き", feat2_d: "期限切れで自動削除",
   feat3_t: "登録不要", feat3_d: "ログインなしで使える",
   tab_send: "送る", tab_pick: "受け取る", seg_file: "ファイル", seg_text: "テキスト",
-  drop_hint: "クリックまたはドラッグ＆ドロップ", size_hint: "1ファイル最大 {mb} MB", remove_file: "削除して選び直す",
+  drop_hint: "クリックまたはドラッグ＆ドロップ", size_hint: "1ファイル最大 {mb} MB · 最大30個", remove_file: "削除して選び直す",
   text_ph: "送りたいテキストを貼り付けてください。ブラウザで暗号化してからアップロードされます。",
   exp_label: "有効期限", exp_1h: "1時間", exp_1d: "1日", exp_7d: "7日", exp_30d: "30日",
   burn_label: "読み取り後消去（1回の受取で消去）", btn_send: "暗号化して受取コードを発行",
@@ -477,7 +478,7 @@ const I18N = {
   copy_manual: "自動コピーがブラウザに止められました。上の「リンクをコピー」ボタンを使ってください。",
   code_taken_final: "コードが何度も重複しました。もう一度お試しください。",
   err_too_large: "サイズ上限を超えています。", err_uploads_disabled: "管理者がアップロードを停止しています。",
-  err_storage_full: "ボックスが満杯です（件数上限）。しばらくしてからお試しください。", err_rate_limited: "本日のアップロード上限に達しました。",
+  err_storage_full: "ボックスが満杯です（件数上限）。しばらくしてからお試しください。", err_disk_full: "サーバーの空き容量不足のため、現在アップロードできません。", too_many_files: "同時にアップロードできるのは30個までです。", single_too_big: "1ファイルは {mb} MB を超えられません。", err_rate_limited: "本日のアップロード上限に達しました。",
   err_storage_error: "ストレージバックエンドのエラーです。後ほど再試行するか管理者に連絡してください。", err_bad_code: "受取コードの形式が正しくありません。",
   code_incomplete: "受取コードは英数字6桁です。あと {n} 桁です。",
   err_not_found: "その受取コードは見つかりません。入力ミス、期限切れ、または取得済みの可能性があります。",
@@ -500,7 +501,7 @@ const I18N = {
   feat2_t: "기간 제한", feat2_d: "만료 시 자동 삭제",
   feat3_t: "가입 불필요", feat3_d: "로그인 없이 바로 사용",
   tab_send: "보내기", tab_pick: "받기", seg_file: "파일", seg_text: "텍스트",
-  drop_hint: "클릭하거나 파일을 끌어다 놓으세요", size_hint: "파일당 최대 {mb} MB", remove_file: "제거하고 다시 선택",
+  drop_hint: "클릭하거나 파일을 끌어다 놓으세요", size_hint: "파일당 최대 {mb} MB · 최대 30개", remove_file: "제거하고 다시 선택",
   text_ph: "보낼 텍스트를 붙여 넣으세요. 브라우저에서 암호화된 뒤 업로드됩니다.",
   exp_label: "유효 기간", exp_1h: "1시간", exp_1d: "1일", exp_7d: "7일", exp_30d: "30일",
   burn_label: "읽은 뒤 삭제 (한 번 받으면 삭제됨)", btn_send: "암호화하고 수령 코드 만들기",
@@ -522,7 +523,7 @@ const I18N = {
   copy_manual: "브라우저가 자동 복사를 막았습니다. 위의 '링크 복사' 버튼을 사용하세요.",
   code_taken_final: "코드가 여러 번 중복되었습니다. 다시 시도하세요.",
   err_too_large: "크기 제한을 초과했습니다.", err_uploads_disabled: "관리자가 업로드를 중지했습니다.",
-  err_storage_full: "택배함이 가득 찼습니다(전체 개수 제한). 나중에 다시 시도하세요.", err_rate_limited: "오늘의 업로드 횟수 제한에 도달했습니다.",
+  err_storage_full: "택배함이 가득 찼습니다(전체 개수 제한). 나중에 다시 시도하세요.", err_disk_full: "서버 디스크 공간이 부족해 업로드할 수 없습니다. 나중에 다시 시도하세요.", too_many_files: "한 번에 최대 30개까지 업로드할 수 있습니다.", single_too_big: "파일 하나는 {mb} MB를 초과할 수 없습니다.", err_rate_limited: "오늘의 업로드 횟수 제한에 도달했습니다.",
   err_storage_error: "스토리지 백엔드 오류입니다. 나중에 다시 시도하거나 관리자에게 문의하세요.", err_bad_code: "코드 형식이 올바르지 않습니다. 다시 시도하세요.",
   code_incomplete: "수령 코드는 영문/숫자 6자리입니다. {n}자리 남았습니다.",
   err_not_found: "그런 수령 코드가 없습니다. 잘못 입력했거나, 만료되었거나, 이미 받아 갔을 수 있습니다.",
@@ -652,7 +653,8 @@ function unpackFile(plain) {
 function fmtSize(n) {
   if (n < 1024) return n + " B";
   if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-  return (n / 1024 / 1024).toFixed(2) + " MB";
+  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + " MB";
+  return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
 }
 function fmtTime(ts) {
   const d = new Date(ts * 1000);
@@ -663,6 +665,7 @@ const ERR_KEYS = {
   too_large: "err_too_large",
   uploads_disabled: "err_uploads_disabled",
   storage_full: "err_storage_full",
+  disk_full: "err_disk_full",
   rate_limited: "err_rate_limited",
   storage_error: "err_storage_error",
   bad_code: "err_bad_code"
@@ -825,10 +828,14 @@ $("btnSend").onclick = async () => {
   try {
     if (mode === "file") {
       if (!pickedFiles.length) { msg.className = "msg err"; msg.textContent = t("need_file"); return; }
-      if (pickedFiles.length > 30) { msg.className = "msg err"; msg.textContent = "最多同时上传 30 个文件"; return; }
-      if (pickedFiles.some(f => f.size > maxFileBytes)) { msg.className = "msg err"; msg.textContent = "单个文件不能超过 " + Math.round(maxFileBytes/1048576) + " MB"; return; }
+      if (pickedFiles.length > 30) { msg.className = "msg err"; msg.textContent = t("too_many_files"); return; }
+      if (pickedFiles.some(f => f.size > maxFileBytes)) { msg.className = "msg err"; msg.textContent = t("single_too_big", { mb: Math.round(maxFileBytes / 1048576) }); return; }
       const totalSize = pickedFiles.reduce((a, f) => a + f.size, 0);
-      if (totalSize > maxFileBytes) { msg.className = "msg err"; msg.textContent = t("file_too_big", { mb: Math.round(maxFileBytes / 1048576) }); return; }
+      // Reserve room for the pack header + IV + GCM tag (+ ZIP headers when
+      // bundling) so a file exactly at the limit isn't rejected by the
+      // server after encryption.
+      const overhead = 4096 + pickedFiles.reduce((a, f) => a + 512 + 2 * f.name.length, 0);
+      if (totalSize + overhead > maxFileBytes) { msg.className = "msg err"; msg.textContent = t("file_too_big", { mb: Math.round(maxFileBytes / 1048576) }); return; }
       if (pickedFiles.length === 1) {
         const buf = new Uint8Array(await pickedFiles[0].arrayBuffer());
         plain = packFile({ name: pickedFiles[0].name, type: pickedFiles[0].type || "application/octet-stream" }, buf);
@@ -840,7 +847,8 @@ $("btnSend").onclick = async () => {
     } else {
       const text = $("textInput").value;
       if (!text) { msg.className = "msg err"; msg.textContent = t("need_text"); return; }
-      if (text.length > maxTextChars) { msg.className = "msg err"; msg.textContent = t("text_too_long", { n: maxTextChars }); return; }
+      const effTextChars = Math.min(maxTextChars, Math.max(0, Math.floor((maxFileBytes - 8192) / 3)));
+      if (text.length > effTextChars) { msg.className = "msg err"; msg.textContent = t("text_too_long", { n: effTextChars }); return; }
       plain = new TextEncoder().encode(text);
       kind = "text";
     }
@@ -1033,6 +1041,11 @@ async function doFetch() {
   const msg = $("pickMsg");
   msg.className = "msg"; msg.textContent = "";
   if (!pickMeta) { await doLookup(false); if (!pickMeta) return; }
+  if (pickMeta.kdf === 0 && !legacyKey) {
+    // Old-style item: key lives in the full link. Check before downloading —
+    // fetching first would burn a burn-after-read item we cannot decrypt.
+    msg.className = "msg err"; msg.textContent = t("legacy_note"); return;
+  }
   $("btnFetch").disabled = true;
   msg.textContent = t("fetching_plain");
   try {
@@ -1080,7 +1093,7 @@ $("btnFetch").onclick = doFetch;
 /* server-driven limits (set in the admin panel) */
 fetch("/api/config").then(r => r.json()).then(cfg => {
   if (cfg.max_file_bytes) { maxFileBytes = cfg.max_file_bytes; renderSizeHint(); }
-  if (cfg.max_text_chars) { maxTextChars = cfg.max_text_chars; }
+  if (cfg.max_text_chars != null) { maxTextChars = cfg.max_text_chars; }
   if (cfg.uploads_enabled === false) { $("btnSend").disabled = true; $("sendMsg").className = "msg err"; $("sendMsg").textContent = t("uploads_paused"); }
 }).catch(() => {});
 

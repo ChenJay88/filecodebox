@@ -213,6 +213,12 @@ def setting_int(key, default=0):
         return default
 
 
+def local_day_start():
+    """Epoch of local midnight (honours TZ), for daily quotas/stats."""
+    lt = time.localtime()
+    return int(time.mktime((lt.tm_year, lt.tm_mon, lt.tm_mday, 0, 0, 0, 0, 0, -1)))
+
+
 def effective_max_bytes():
     mb = setting_int("max_file_size_mb", 1024)
     mb = max(1, min(mb, ABS_MAX_BYTES // (1024 * 1024)))
@@ -1035,7 +1041,7 @@ def upload():
             return jsonify({"error": "storage_full"}), 429
         per_day = setting_int("max_uploads_per_ip_day", 0)
         if per_day > 0:
-            day_start = int(time.time()) - int(time.time()) % 86400
+            day_start = local_day_start()
             cnt = conn.execute(
                 "SELECT COUNT(*) AS c FROM items WHERE ip_hash = ? AND created >= ?",
                 (ip_hash, day_start),
@@ -1121,7 +1127,7 @@ def _disk_guard_error(total_size, already_on_disk=0):
     except OSError:
         return None
     if free + already_on_disk - total_size < reserve_gb * 1024 ** 3:
-        return jsonify({"error": "storage_full"}), 429
+        return jsonify({"error": "disk_full"}), 429
     return None
 
 
@@ -1142,7 +1148,7 @@ def _limits_error(kind, total_size, ip_hash, already_on_disk=0):
                 return jsonify({"error": "storage_full"}), 429
         per_day = setting_int("max_uploads_per_ip_day", 0)
         if per_day > 0:
-            day_start = int(time.time()) - int(time.time()) % 86400
+            day_start = local_day_start()
             cnt = conn.execute(
                 "SELECT COUNT(*) AS c FROM items WHERE ip_hash = ? AND created >= ?",
                 (ip_hash, day_start),
@@ -1389,19 +1395,26 @@ def fetch(code):
     if count_download and not row["burn"]:
         with db() as conn:
             conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
-    burn = bool(row["burn"])
+    burn = bool(row["burn"]) and request.method != "HEAD"
 
     def body():
+        sent = 0
         try:
-            yield from stream
+            for chunk in stream:
+                sent += len(chunk)
+                yield chunk
         finally:
-            # Burn-after-read: destroy once the response is done (or the
-            # client disconnects mid-stream — the code is spent either way).
-            if burn:
+            # Burn-after-read: destroy only once the whole ciphertext has
+            # actually been sent. A mid-stream disconnect leaves the item
+            # in place so the pickup can be retried (matches the UI copy:
+            # destroyed after a successful pickup).
+            if burn and sent >= end - start + 1:
                 delete_item(code)
 
     headers = {
         "Accept-Ranges": "bytes",
+        "X-Accel-Buffering": "no",
+        "Cache-Control": "no-store",
         "Content-Length": str(end - start + 1),
         "Content-Disposition": "attachment; filename=cipher.bin",
     }
@@ -1474,7 +1487,7 @@ def admin_stats():
         by_backend = conn.execute(
             "SELECT backend, COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM items GROUP BY backend"
         ).fetchall()
-        day_start = int(time.time()) - int(time.time()) % 86400
+        day_start = local_day_start()
         today = conn.execute(
             "SELECT COUNT(*) AS c FROM items WHERE created >= ?", (day_start,)
         ).fetchone()["c"]
@@ -1530,6 +1543,8 @@ def admin_settings_post():
                 return jsonify({"error": "bad_number", "field": key}), 400
     if "max_file_size_mb" in pairs and not (1 <= int(pairs["max_file_size_mb"]) <= ABS_MAX_BYTES // (1024 * 1024)):
         return jsonify({"error": "max_file_size_out_of_range"}), 400
+    if "max_text_chars" in pairs and not (100 <= int(pairs["max_text_chars"]) <= 10000000):
+        return jsonify({"error": "max_text_chars_out_of_range"}), 400
     if pairs.get("uploads_enabled") not in (None, "0", "1"):
         return jsonify({"error": "bad_bool", "field": "uploads_enabled"}), 400
     if pairs.get("s3_path_style") not in (None, "0", "1"):

@@ -113,5 +113,6 @@ MIT
 ## 更新
 
 ```bash
-./update.sh   # 自动备份数据、拉新代码、重建容器
+chmod +x update.sh  # 首次需给执行权限
+./update.sh         # 自动备份数据、拉新代码、重建容器
 ```

@@ -6,3 +6,6 @@ __pycache__/
 static/*.png
 static/favicon.ico
 *.bak*
+
+# 一键更新的本地备份（含配置/数据，勿入库、勿打进镜像）
+backups/

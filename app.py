@@ -53,7 +53,7 @@ os.makedirs(TMP_DIR, exist_ok=True)
 
 DEFAULT_SETTINGS = {
     "uploads_enabled": "1",
-    "max_file_size_mb": "100",
+    "max_file_size_mb": "1024",
     "max_items_total": "0",          # 0 = unlimited
     "max_uploads_per_ip_day": "0",   # 0 = unlimited
     "min_free_disk_gb": "15",        # local backend: refuse uploads that would leave less free disk (0 = off)
@@ -214,7 +214,7 @@ def setting_int(key, default=0):
 
 
 def effective_max_bytes():
-    mb = setting_int("max_file_size_mb", 100)
+    mb = setting_int("max_file_size_mb", 1024)
     mb = max(1, min(mb, ABS_MAX_BYTES // (1024 * 1024)))
     return mb * 1024 * 1024
 

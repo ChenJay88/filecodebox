@@ -5,3 +5,4 @@ __pycache__/
 # generated icon artifacts (regenerate with tools/generate_icons.py)
 static/*.png
 static/favicon.ico
+*.bak*

@@ -5,4 +5,4 @@ COPY app.py /app/app.py
 COPY static /app/static
 ENV DATA_DIR=/data
 EXPOSE 8000
-CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "2", "--threads", "4", "--timeout", "300", "app:app"]
+CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "4", "--threads", "8", "--timeout", "300", "app:app"]

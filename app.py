@@ -43,7 +43,7 @@ DATA_DIR = os.environ.get("DATA_DIR", "/data")
 BLOB_DIR = os.path.join(DATA_DIR, "blobs")
 TMP_DIR = os.path.join(DATA_DIR, "tmp")
 DB_PATH = os.path.join(DATA_DIR, "items.db")
-ABS_MAX_BYTES = 10 * 1024 * 1024 * 1024  # hard ceiling: 10 GB total per item
+ABS_MAX_BYTES = 30 * 1024 * 1024 * 1024  # hard ceiling: 30 GB total per item
 EXPIRY_OPTIONS = {3600, 86400, 604800, 2592000}  # 1h / 1d / 7d / 30d
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"
 BACKENDS = ("local", "s3", "webdav", "ftp", "sftp")
@@ -53,7 +53,9 @@ os.makedirs(TMP_DIR, exist_ok=True)
 
 DEFAULT_SETTINGS = {
     "uploads_enabled": "1",
-    "max_file_size_mb": "1024",
+    "max_file_size_mb": "30720",  # total per item
+    "max_single_mb": "10240",    # single file
+    "max_files": "30",           # files per item
     "max_items_total": "0",          # 0 = unlimited
     "max_uploads_per_ip_day": "0",   # 0 = unlimited
     "min_free_disk_gb": "15",        # local backend: refuse uploads that would leave less free disk (0 = off)
@@ -104,6 +106,7 @@ def _kdf_version(value):
     return version if version in (0, 1, 2) else 0
 app.config["MAX_CONTENT_LENGTH"] = ABS_MAX_BYTES + 8 * 1024 * 1024
 app.config["SESSION_COOKIE_HTTPONLY"] = True
+app.config["SESSION_COOKIE_SECURE"] = True
 app.config["SESSION_COOKIE_SAMESITE"] = "Lax"
 app.config["PERMANENT_SESSION_LIFETIME"] = 7 * 24 * 3600
 
@@ -127,8 +130,10 @@ app.secret_key = _load_or_create_secret_key()
 # database / settings
 # --------------------------------------------------------------------------- #
 def db():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA synchronous=NORMAL")
     return conn
 
 
@@ -164,6 +169,8 @@ def init_db():
             conn.execute("ALTER TABLE items ADD COLUMN ip_hash TEXT")
         if "kdf" not in cols:
             conn.execute("ALTER TABLE items ADD COLUMN kdf INTEGER NOT NULL DEFAULT 0")
+        if "files" not in cols:
+            conn.execute("ALTER TABLE items ADD COLUMN files TEXT")
         conn.execute("UPDATE items SET storage_key = code || '.bin' WHERE storage_key IS NULL")
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
@@ -220,14 +227,24 @@ def local_day_start():
 
 
 def effective_max_bytes():
-    mb = setting_int("max_file_size_mb", 1024)
+    mb = setting_int("max_file_size_mb", 30720)
     mb = max(1, min(mb, ABS_MAX_BYTES // (1024 * 1024)))
     return mb * 1024 * 1024
 
 
+def effective_single_bytes():
+    mb = setting_int("max_single_mb", 10240)
+    mb = max(1, min(mb, ABS_MAX_BYTES // (1024 * 1024)))
+    return mb * 1024 * 1024
+
+
+def effective_max_files():
+    return max(1, min(setting_int("max_files", 30), 100))
+
+
 def client_ip_hash():
     ip = (
-        request.headers.get("CF-Connecting-IP")
+        request.headers.get("X-Real-IP")
         or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
         or request.remote_addr
         or "unknown"
@@ -391,6 +408,53 @@ def _s3_signed_headers(cfg, method, url, payload_hash, extra=None):
     if extra:
         out.update(extra)
     return out
+
+
+def _s3_presign_url(cfg, method, object_key, expires=900, query=None):
+    """Generate a SigV4 query-authenticated presigned URL (UNSIGNED-PAYLOAD)."""
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        raise StorageError("S3 尚未配置完整")
+    base_url = _s3_url(cfg, object_key, None)
+    parts = urllib.parse.urlsplit(base_url)
+    now = time.gmtime()
+    amz_date = time.strftime("%Y%m%dT%H%M%SZ", now)
+    date_stamp = time.strftime("%Y%m%d", now)
+    scope = date_stamp + "/" + cfg["region"] + "/s3/aws4_request"
+    q = dict(query or {})
+    q["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256"
+    q["X-Amz-Credential"] = cfg["access"] + "/" + scope
+    q["X-Amz-Date"] = amz_date
+    q["X-Amz-Expires"] = str(int(expires))
+    q["X-Amz-SignedHeaders"] = "host"
+    canonical_query = "&".join(
+        "%s=%s" % (urllib.parse.quote(str(k), safe="-_.~"), urllib.parse.quote(str(v), safe="-_.~"))
+        for k, v in sorted(q.items())
+    )
+    canonical_headers = "host:" + parts.netloc + "\n"
+    canonical_request = "\n".join(
+        [method, parts.path, canonical_query, canonical_headers, "host", "UNSIGNED-PAYLOAD"]
+    )
+    string_to_sign = "\n".join(
+        ["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical_request.encode()).hexdigest()]
+    )
+
+    def _sign(key, msg):
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k_signing = _sign(_sign(_sign(_sign(("AWS4" + cfg["secret"]).encode(), date_stamp),
+                                   cfg["region"]), "s3"), "aws4_request")
+    signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    return base_url + "?" + canonical_query + "&X-Amz-Signature=" + signature
+
+
+def _s3_head_size(cfg, object_key):
+    status, headers, resp = _s3_open(cfg, "HEAD", object_key)
+    resp.close()
+    if status == 404:
+        raise FileNotFoundError("s3 object not found")
+    if status >= 400:
+        raise StorageError("S3 HEAD 失败 HTTP %s" % status)
+    return int(headers.get("content-length", "0"))
 
 
 def _s3_open(cfg, method, object_key, query=None, payload_hash=None,
@@ -915,9 +979,18 @@ def storage_test(backend):
 # --------------------------------------------------------------------------- #
 def delete_item(code):
     with db() as conn:
-        row = conn.execute("SELECT backend, storage_key FROM items WHERE code = ?", (code,)).fetchone()
+        row = conn.execute("SELECT backend, storage_key, files FROM items WHERE code = ?", (code,)).fetchone()
     if row:
-        storage_delete(row["backend"], row["storage_key"] or (code + ".bin"))
+        keys = []
+        if "files" in row.keys() and row["files"]:
+            try:
+                keys = [f["key"] for f in json.loads(row["files"])]
+            except Exception:
+                keys = []
+        if not keys:
+            keys = [row["storage_key"] or (code + ".bin")]
+        for k in keys:
+            storage_delete(row["backend"], k)
     with db() as conn:
         conn.execute("DELETE FROM items WHERE code = ?", (code,))
 
@@ -995,6 +1068,8 @@ def public_config():
             "uploads_enabled": get_setting("uploads_enabled") == "1",
             "max_file_size_mb": effective_max_bytes() // (1024 * 1024),
             "max_file_bytes": effective_max_bytes(),
+            "max_single_bytes": effective_single_bytes(),
+            "max_files": effective_max_files(),
             "max_text_chars": setting_int("max_text_chars", 200000),
             "expiry_options": sorted(EXPIRY_OPTIONS),
         }
@@ -1335,6 +1410,374 @@ def upload_abort():
     return jsonify({"ok": True})
 
 
+def _direct_meta_path(session_id):
+    if not session_id or not re.fullmatch(r"[a-f0-9]{16}", session_id):
+        return None
+    return os.path.join(TMP_DIR, "dup-" + session_id + ".json")
+
+
+@app.route("/api/upload/direct/init", methods=["POST"])
+def upload_direct_init():
+    if get_setting("default_backend") != "s3":
+        return jsonify({"direct": False})
+    cfg = _s3_cfg()
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        return jsonify({"direct": False})
+    data = request.get_json(silent=True) or {}
+    kind = data.get("kind", "")
+    if kind not in ("file", "text"):
+        return jsonify({"error": "bad_kind"}), 400
+    try:
+        expires_in = int(data.get("expires_in", 86400))
+        total_size = int(data.get("total_size", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "bad_params"}), 400
+    if expires_in not in EXPIRY_OPTIONS or total_size <= 0:
+        return jsonify({"error": "bad_params"}), 400
+    requested_code = (data.get("code") or "").strip().upper()
+    if requested_code:
+        err = _validate_code(requested_code)
+        if err:
+            return err
+    ip_hash = client_ip_hash()
+    err = _limits_error(kind, total_size, ip_hash)
+    if err:
+        return err
+    code = requested_code or new_code()
+    key = _s3_object_key(cfg, code)
+    session_id = secrets.token_hex(8)
+    try:
+        if total_size <= S3_MULTIPART_THRESHOLD:
+            put_url = _s3_presign_url(cfg, "PUT", key, expires=1800)
+            meta = {
+                "code": code, "key": key, "kind": kind, "total_size": total_size,
+                "expires_in": expires_in, "burn": 1 if data.get("burn") else 0,
+                "kdf": _kdf_version(data.get("kdf")), "ip_hash": ip_hash,
+                "multipart": False, "s3_upload_id": "", "created": int(time.time()),
+            }
+            with open(_direct_meta_path(session_id), "w") as fh:
+                json.dump(meta, fh)
+            return jsonify({"direct": True, "session_id": session_id, "multipart": False, "url": put_url})
+        else:
+            part_size = max(8 * 1024 * 1024, (total_size + 999) // 1000)
+            num_parts = (total_size + part_size - 1) // part_size
+            _h, body = _s3_small(cfg, "POST", key, query={"uploads": ""})
+            m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+            if not m:
+                return jsonify({"direct": False})
+            s3_uid = m.group(1).decode()
+            urls = [
+                _s3_presign_url(cfg, "PUT", key, expires=3600, query={"partNumber": str(i), "uploadId": s3_uid})
+                for i in range(1, num_parts + 1)
+            ]
+            meta = {
+                "code": code, "key": key, "kind": kind, "total_size": total_size,
+                "expires_in": expires_in, "burn": 1 if data.get("burn") else 0,
+                "kdf": _kdf_version(data.get("kdf")), "ip_hash": ip_hash,
+                "multipart": True, "s3_upload_id": s3_uid, "num_parts": num_parts,
+                "created": int(time.time()),
+            }
+            with open(_direct_meta_path(session_id), "w") as fh:
+                json.dump(meta, fh)
+            return jsonify({
+                "direct": True, "session_id": session_id, "multipart": True,
+                "part_size": part_size, "urls": urls,
+            })
+    except StorageError:
+        return jsonify({"direct": False})
+
+
+@app.route("/api/upload/direct/complete", methods=["POST"])
+def upload_direct_complete():
+    data = request.get_json(silent=True) or {}
+    mpath = _direct_meta_path(data.get("session_id", ""))
+    if not mpath or not os.path.exists(mpath):
+        return jsonify({"error": "no_session"}), 404
+    try:
+        with open(mpath) as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return jsonify({"error": "no_session"}), 404
+    cfg = _s3_cfg()
+    try:
+        if meta["multipart"]:
+            etags = data.get("etags") or []
+            if len(etags) != meta.get("num_parts"):
+                return jsonify({"error": "missing_parts"}), 400
+            xml_parts = ["<CompleteMultipartUpload>"]
+            for idx, etag in enumerate(etags, 1):
+                clean = str(etag).strip().strip('"')
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", clean):
+                    return jsonify({"error": "bad_etag"}), 400
+                xml_parts.append("<Part><PartNumber>%d</PartNumber><ETag>\"%s\"</ETag></Part>" % (idx, clean))
+            xml_parts.append("</CompleteMultipartUpload>")
+            _s3_small(cfg, "POST", meta["key"], query={"uploadId": meta["s3_upload_id"]},
+                      data="".join(xml_parts).encode())
+        actual_size = _s3_head_size(cfg, meta["key"])
+        if actual_size != meta["total_size"]:
+            try:
+                _s3_small(cfg, "DELETE", meta["key"])
+            except Exception:
+                pass
+            return jsonify({"error": "size_mismatch"}), 400
+        err = _validate_code(meta["code"])
+        if err:
+            try:
+                _s3_small(cfg, "DELETE", meta["key"])
+            except Exception:
+                pass
+            return err
+        now = int(time.time())
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO items (code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (meta["code"], meta["kind"], actual_size, now, now + meta["expires_in"],
+                 meta["burn"], "s3", meta["key"], meta["ip_hash"], meta["kdf"]),
+            )
+        return jsonify({
+            "code": meta["code"],
+            "expires_at": now + meta["expires_in"],
+            "size": actual_size,
+            "backend": "s3",
+        })
+    except (StorageError, FileNotFoundError) as e:
+        return jsonify({"error": "storage_error", "detail": str(e)}), 502
+    finally:
+        try:
+            os.remove(mpath)
+        except OSError:
+            pass
+
+
+@app.route("/api/upload/direct/abort", methods=["POST"])
+def upload_direct_abort():
+    data = request.get_json(silent=True) or {}
+    mpath = _direct_meta_path(data.get("session_id", ""))
+    if mpath and os.path.exists(mpath):
+        try:
+            with open(mpath) as fh:
+                meta = json.load(fh)
+            if meta.get("multipart") and meta.get("s3_upload_id"):
+                _s3_small(_s3_cfg(), "DELETE", meta["key"], query={"uploadId": meta["s3_upload_id"]})
+        except Exception:
+            pass
+        try:
+            os.remove(mpath)
+        except OSError:
+            pass
+    return jsonify({"ok": True})
+
+
+@app.route("/api/fetch/<code>/url")
+def fetch_direct_url(code):
+    code = code.upper()
+    row = get_item(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    if row == "expired":
+        return jsonify({"error": "expired"}), 410
+    if row["burn"] or row["backend"] != "s3":
+        return jsonify({"direct": False})
+    cfg = _s3_cfg()
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        return jsonify({"direct": False})
+    try:
+        url = _s3_presign_url(cfg, "GET", row["storage_key"] or _s3_object_key(cfg, code), expires=900)
+        with db() as conn:
+            conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
+        return jsonify({"direct": True, "url": url})
+    except StorageError:
+        return jsonify({"direct": False})
+
+
+
+# --------------------------------------------------------------------------- #
+# v3 multi-file direct R2: per-file objects, browser chunk-encrypts (4MiB
+# AES-GCM chunks) and PUTs parts straight to R2; server only signs + metadata.
+# --------------------------------------------------------------------------- #
+V3_PART_SIZE = 8 * 1024 * 1024 + 16  # ct chunk = 8MiB plain + GCM tag (R2 part >=5MiB)
+V3_MAX_FILES = 30
+V3_MAX_SINGLE = 10 * 1024 * 1024 * 1024 + 16 * 1024 * 1024  # 10GB single + overhead
+
+@app.route("/api/upload/direct3/init", methods=["POST"])
+def upload_direct3_init():
+    if get_setting("default_backend") != "s3":
+        return jsonify({"direct": False})
+    cfg = _s3_cfg()
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        return jsonify({"direct": False})
+    data = request.get_json(silent=True) or {}
+    try:
+        expires_in = int(data.get("expires_in", 86400))
+        sizes = [int(x) for x in (data.get("sizes") or [])]
+    except (TypeError, ValueError):
+        return jsonify({"error": "bad_params"}), 400
+    if expires_in not in EXPIRY_OPTIONS or not (1 <= len(sizes) <= effective_max_files()):
+        return jsonify({"error": "bad_params"}), 400
+    if any(sz <= 0 or sz > effective_single_bytes() + 16 * 1024 * 1024 for sz in sizes):
+        return jsonify({"error": "too_large"}), 413
+    total = sum(sizes)
+    requested_code = (data.get("code") or "").strip().upper()
+    if requested_code:
+        err = _validate_code(requested_code)
+        if err:
+            return err
+    ip_hash = client_ip_hash()
+    err = _limits_error("file", total, ip_hash)
+    if err:
+        return err
+    code = requested_code or new_code()
+    session_id = secrets.token_hex(8)
+    files_meta = []
+    out_files = []
+    try:
+        for i, sz in enumerate(sizes):
+            key = "%s/%s-%s-%d.bin" % (cfg["prefix"], code, secrets.token_hex(8), i)
+            if sz <= V3_PART_SIZE + 12:
+                url = _s3_presign_url(cfg, "PUT", key, expires=3600)
+                files_meta.append({"key": key, "size": sz, "multipart": False, "s3_upload_id": "", "num_parts": 1})
+                out_files.append({"multipart": False, "url": url})
+            else:
+                # first part carries 12B base IV + first ct chunk
+                part_size = V3_PART_SIZE
+                num_parts = (sz + part_size - 1) // part_size
+                _h, body = _s3_small(cfg, "POST", key, query={"uploads": ""})
+                m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+                if not m:
+                    raise StorageError("multipart init failed")
+                uid = m.group(1).decode()
+                urls = [_s3_presign_url(cfg, "PUT", key, expires=7200,
+                        query={"partNumber": str(n), "uploadId": uid})
+                        for n in range(1, num_parts + 1)]
+                files_meta.append({"key": key, "size": sz, "multipart": True,
+                                   "s3_upload_id": uid, "num_parts": num_parts, "part_size": part_size})
+                out_files.append({"multipart": True, "part_size": part_size, "urls": urls})
+    except StorageError:
+        for fm in files_meta:
+            if fm["multipart"]:
+                try: _s3_small(cfg, "DELETE", fm["key"], query={"uploadId": fm["s3_upload_id"]})
+                except Exception: pass
+        return jsonify({"direct": False})
+    meta = {"code": code, "kind": "file", "total_size": total, "expires_in": expires_in,
+            "burn": 1 if data.get("burn") else 0, "kdf": _kdf_version(data.get("kdf")),
+            "ip_hash": ip_hash, "files": files_meta, "created": int(time.time()), "v3": True}
+    with open(_direct_meta_path(session_id), "w") as fh:
+        json.dump(meta, fh)
+    return jsonify({"direct": True, "session_id": session_id, "files": out_files})
+
+
+@app.route("/api/upload/direct3/complete", methods=["POST"])
+def upload_direct3_complete():
+    data = request.get_json(silent=True) or {}
+    mpath = _direct_meta_path(data.get("session_id", ""))
+    if not mpath or not os.path.exists(mpath):
+        return jsonify({"error": "no_session"}), 404
+    try:
+        with open(mpath) as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return jsonify({"error": "no_session"}), 404
+    if not meta.get("v3"):
+        return jsonify({"error": "bad_session"}), 400
+    cfg = _s3_cfg()
+    etags_all = data.get("etags") or []
+    try:
+        for idx, fm in enumerate(meta["files"]):
+            if fm["multipart"]:
+                etags = etags_all[idx] if idx < len(etags_all) else []
+                if len(etags) != fm["num_parts"]:
+                    return jsonify({"error": "missing_parts"}), 400
+                xml = ["<CompleteMultipartUpload>"]
+                for n, etag in enumerate(etags, 1):
+                    clean = str(etag).strip().strip('"')
+                    if not re.fullmatch(r"[A-Za-z0-9._-]+", clean):
+                        return jsonify({"error": "bad_etag"}), 400
+                    xml.append('<Part><PartNumber>%d</PartNumber><ETag>"%s"</ETag></Part>' % (n, clean))
+                xml.append("</CompleteMultipartUpload>")
+                _s3_small(cfg, "POST", fm["key"], query={"uploadId": fm["s3_upload_id"]},
+                          data="".join(xml).encode())
+            if _s3_head_size(cfg, fm["key"]) != fm["size"]:
+                raise StorageError("size_mismatch")
+        err = _validate_code(meta["code"])
+        if err:
+            for fm in meta["files"]:
+                storage_delete("s3", fm["key"])
+            return err
+        now = int(time.time())
+        manifest = json.dumps([{"key": fm["key"], "size": fm["size"]} for fm in meta["files"]])
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO items (code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf, files)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (meta["code"], "file", meta["total_size"], now, now + meta["expires_in"],
+                 meta["burn"], "s3", meta["files"][0]["key"], meta["ip_hash"], meta["kdf"], manifest),
+            )
+        return jsonify({"code": meta["code"], "expires_at": now + meta["expires_in"],
+                        "size": meta["total_size"], "backend": "s3"})
+    except (StorageError, FileNotFoundError) as e:
+        return jsonify({"error": "storage_error", "detail": str(e)}), 502
+    finally:
+        try: os.remove(mpath)
+        except OSError: pass
+
+
+@app.route("/api/upload/direct3/abort", methods=["POST"])
+def upload_direct3_abort():
+    data = request.get_json(silent=True) or {}
+    mpath = _direct_meta_path(data.get("session_id", ""))
+    if mpath and os.path.exists(mpath):
+        try:
+            with open(mpath) as fh:
+                meta = json.load(fh)
+            cfg = _s3_cfg()
+            for fm in meta.get("files", []):
+                if fm.get("multipart") and fm.get("s3_upload_id"):
+                    try: _s3_small(cfg, "DELETE", fm["key"], query={"uploadId": fm["s3_upload_id"]})
+                    except Exception: pass
+                storage_delete("s3", fm["key"])
+        except Exception:
+            pass
+        try: os.remove(mpath)
+        except OSError: pass
+    return jsonify({"ok": True})
+
+
+@app.route("/api/fetch/<code>/urls")
+def fetch_direct_urls(code):
+    code = code.upper()
+    row = get_item(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    if row == "expired":
+        return jsonify({"error": "expired"}), 410
+    if row["backend"] != "s3" or not ("files" in row.keys() and row["files"]):
+        return jsonify({"direct": False})
+    cfg = _s3_cfg()
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        return jsonify({"direct": False})
+    try:
+        manifest = json.loads(row["files"])
+        urls = [_s3_presign_url(cfg, "GET", f["key"], expires=3600) for f in manifest]
+        with db() as conn:
+            conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
+        return jsonify({"direct": True, "urls": urls,
+                        "sizes": [f["size"] for f in manifest], "burn": bool(row["burn"])})
+    except StorageError:
+        return jsonify({"direct": False})
+
+
+@app.route("/api/fetch/<code>/burned", methods=["POST"])
+def fetch_burned(code):
+    code = code.upper()
+    row = get_item(code)
+    if row is None or row == "expired":
+        return jsonify({"ok": True})
+    if row["burn"]:
+        delete_item(code)
+    return jsonify({"ok": True})
+
+
 @app.route("/api/item/<code>")
 def item_info(code):
     row = get_item(code.upper())
@@ -1352,6 +1795,8 @@ def item_info(code):
             "burn": bool(row["burn"]),
             "downloads": row["downloads"],
             "kdf": int(row["kdf"]) if "kdf" in row.keys() and row["kdf"] is not None else 0,
+            "v3": bool("files" in row.keys() and row["files"]),
+            "file_count": len(json.loads(row["files"])) if ("files" in row.keys() and row["files"]) else 1,
         }
     )
 
@@ -1446,13 +1891,16 @@ def admin_login():
     # failure counter by the real client IP so one person's typos cannot
     # lock everyone out
     ip = (
-        request.headers.get("CF-Connecting-IP")
-        or request.headers.get("X-Real-IP")
+        request.headers.get("X-Real-IP")
         or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
         or request.remote_addr
         or "?"
     )
     now = time.time()
+    if len(_login_failures) > 2000:
+        for k in list(_login_failures.keys()):
+            if not any(now - t < 600 for t in _login_failures[k]):
+                _login_failures.pop(k, None)
     fails = [t for t in _login_failures.get(ip, []) if now - t < 600]
     if len(fails) >= 10:
         return jsonify({"error": "too_many_attempts"}), 429
@@ -1533,7 +1981,7 @@ def admin_settings_post():
             continue  # empty secret field = keep existing
         pairs[key] = str(value)
     # validation
-    for key in ("max_file_size_mb", "max_items_total", "max_uploads_per_ip_day", "max_text_chars", "min_free_disk_gb"):
+    for key in ("max_file_size_mb", "max_single_mb", "max_files", "max_items_total", "max_uploads_per_ip_day", "max_text_chars", "min_free_disk_gb"):
         if key in pairs:
             try:
                 v = int(pairs[key])
@@ -1543,6 +1991,10 @@ def admin_settings_post():
                 return jsonify({"error": "bad_number", "field": key}), 400
     if "max_file_size_mb" in pairs and not (1 <= int(pairs["max_file_size_mb"]) <= ABS_MAX_BYTES // (1024 * 1024)):
         return jsonify({"error": "max_file_size_out_of_range"}), 400
+    if "max_single_mb" in pairs and not (1 <= int(pairs["max_single_mb"]) <= ABS_MAX_BYTES // (1024 * 1024)):
+        return jsonify({"error": "max_single_out_of_range"}), 400
+    if "max_files" in pairs and not (1 <= int(pairs["max_files"]) <= 100):
+        return jsonify({"error": "max_files_out_of_range"}), 400
     if "max_text_chars" in pairs and not (100 <= int(pairs["max_text_chars"]) <= 10000000):
         return jsonify({"error": "max_text_chars_out_of_range"}), 400
     if pairs.get("uploads_enabled") not in (None, "0", "1"):

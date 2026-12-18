@@ -82,8 +82,12 @@
       <h2>传输设置</h2>
       <label class="check"><input type="checkbox" id="setUploadsEnabled"> 允许上传（关掉后前台不能再寄件，取件不受影响）</label>
       <div class="cols">
-        <label class="f">单个文件大小上限（MB，1–10240）
-          <input type="number" id="setMaxSize" min="1" max="10240"></label>
+        <label class="f">总量上限（MB，1–30720）
+          <input type="number" id="setMaxSize" min="1" max="30720"></label>
+        <label class="f">单个文件上限（MB，1–30720）
+          <input type="number" id="setMaxSingle" min="1" max="30720"></label>
+        <label class="f">单次文件数量上限（个，1–100）
+          <input type="number" id="setMaxFiles" min="1" max="100"></label>
         <label class="f">文字长度上限（字）
           <input type="number" id="setMaxText" min="100" max="10000000"></label>
         <label class="f">在存总件数上限（0 = 不限）
@@ -285,6 +289,8 @@ async function loadSettings() {
   const s = r.body;
   $("setUploadsEnabled").checked = s.uploads_enabled === "1";
   $("setMaxSize").value = s.max_file_size_mb;
+  $("setMaxSingle").value = s.max_single_mb ?? 10240;
+  $("setMaxFiles").value = s.max_files ?? 30;
   $("setMaxText").value = s.max_text_chars;
   $("setMaxItems").value = s.max_items_total;
   $("setMaxPerIp").value = s.max_uploads_per_ip_day;
@@ -328,7 +334,8 @@ document.querySelectorAll("[data-save]").forEach(btn => {
     const kind = btn.getAttribute("data-save");
     if (kind === "transfer") saveSettings({
       uploads_enabled: $("setUploadsEnabled").checked ? "1" : "0",
-      max_file_size_mb: $("setMaxSize").value, max_text_chars: $("setMaxText").value,
+      max_file_size_mb: $("setMaxSize").value, max_single_mb: $("setMaxSingle").value,
+      max_files: $("setMaxFiles").value, max_text_chars: $("setMaxText").value,
       max_items_total: $("setMaxItems").value, max_uploads_per_ip_day: $("setMaxPerIp").value,
       min_free_disk_gb: $("setMinFreeDisk").value
     }, "msgTransfer");

@@ -159,6 +159,11 @@
     .opts label { padding:0 11px; font-size:13px; }
     .sticker { font-size:11px; padding:3px 10px; }
   }
+  @media (max-width:560px) {
+    .opts { display:grid; grid-template-columns:1fr 1fr; }
+    .opts > span { grid-column:1 / -1; display:flex; align-items:center; gap:10px; }
+    .opts label { justify-content:center; padding:0 8px; font-size:14px; white-space:nowrap; }
+  }
   @media (min-width:1024px) {
     .hero-in { padding-top:48px; }
     .hero h1 { font-size:46px; }

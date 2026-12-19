@@ -110,6 +110,11 @@
           <input type="text" id="setTurnstileSite" autocomplete="off"></label>
         <label class="f">人机验证 Turnstile Secret Key
           <input type="password" id="setTurnstileSecret" autocomplete="new-password"></label>
+        <label class="f">人机验证显示方式
+          <select id="setTurnstileAppearance">
+            <option value="interaction-only">隐形（仅可疑时显示，推荐）</option>
+            <option value="always">始终显示验证框</option>
+          </select></label>
         <label class="f"><input type="checkbox" id="clearTurnstileSecret"> 清除已保存的 Secret Key（关闭人机验证）</label>
         <label class="f">本机磁盘保留空闲（GB，仅本机存储时生效，低于此值拒绝上传，0 = 关闭）
           <input type="number" id="setMinFreeDisk" min="0"></label>
@@ -332,6 +337,7 @@ async function loadSettings() {
   $("setTurnstileSecret").value = "";
   $("setTurnstileSecret").placeholder = s.turnstile_secret_key_set ? "已设置，留空不改" : "未设置";
   $("clearTurnstileSecret").checked = false;
+  $("setTurnstileAppearance").value = s.turnstile_appearance || "interaction-only";
   $("setMinFreeDisk").value = s.min_free_disk_gb ?? 15;
   $("setBackend").value = s.default_backend;
   $("setS3Endpoint").value = s.s3_endpoint;
@@ -378,6 +384,7 @@ document.querySelectorAll("[data-save]").forEach(btn => {
       max_bytes_per_ip_day_mb: $("setMaxBytesPerIp").value,
       turnstile_site_key: $("setTurnstileSite").value, turnstile_secret_key: $("setTurnstileSecret").value,
       turnstile_secret_key_clear: $("clearTurnstileSecret").checked ? "1" : "0",
+      turnstile_appearance: $("setTurnstileAppearance").value,
       min_free_disk_gb: $("setMinFreeDisk").value
     }, "msgTransfer");
     if (kind === "s3") saveSettings({

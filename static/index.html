@@ -1500,8 +1500,9 @@ function setupTurnstile(siteKey, appearance) {
   const sc = document.createElement("script");
   sc.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
   sc.onload = () => turnstile.render(box, { sitekey: siteKey, appearance: appearance || "interaction-only",
-    callback: tok => { turnstileToken = tok; },
-    "expired-callback": () => { turnstileToken = ""; } });
+    callback: tok => { turnstileToken = tok; box.style.display = "none"; },
+    "expired-callback": () => { turnstileToken = ""; box.style.display = "flex"; },
+    "error-callback": () => { turnstileToken = ""; box.style.display = "flex"; } });
   document.head.appendChild(sc);
 }
 /* server-driven limits (set in the admin panel) */

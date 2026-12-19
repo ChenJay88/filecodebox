@@ -1,7 +1,7 @@
 services:
-  wjkdg:
-    image: ghcr.io/chenjay88/wjkdg:latest
-    container_name: wjkdg
+  filecodebox:
+    image: ghcr.io/chenjay88/filecodebox:latest
+    container_name: filecodebox
     restart: unless-stopped
     ports:
       - "127.0.0.1:3003:8000"

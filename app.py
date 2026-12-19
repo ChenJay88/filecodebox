@@ -1063,7 +1063,7 @@ def security_headers(resp):
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline' https://challenges.cloudflare.com; "
+        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://challenges.cloudflare.com; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
         "connect-src 'self' https:; frame-src https://challenges.cloudflare.com; "
         "object-src 'none'; base-uri 'self'; form-action 'self'"

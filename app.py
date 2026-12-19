@@ -186,6 +186,32 @@ def init_db():
             conn.execute(
                 "UPDATE settings SET value = '1' WHERE key = 'admin_must_change_password'"
             )
+        # 忘记密码救援：把新密码写进 data/reset-password.txt（或刚新建的
+        # admin-password.txt）后重启，启动时自动生效并删除该文件。
+        # admin-password.txt 只认最近 1 小时内修改过的，避免老版本遗留的
+        # 初始密码文件在升级重启时把密码重置回去。
+        for fname, max_age in (("reset-password.txt", None),
+                               ("admin-password.txt", 3600)):
+            pwfile = os.path.join(DATA_DIR, fname)
+            try:
+                if not os.path.isfile(pwfile):
+                    continue
+                if max_age and time.time() - os.path.getmtime(pwfile) > max_age:
+                    continue
+                with open(pwfile) as fh:
+                    new_pw = fh.read().strip()
+                if len(new_pw) >= 8 and new_pw != DEFAULT_ADMIN_PASSWORD:
+                    conn.execute(
+                        "UPDATE settings SET value = ? WHERE key = 'admin_password_hash'",
+                        (generate_password_hash(new_pw),),
+                    )
+                    conn.execute(
+                        "UPDATE settings SET value = '0' WHERE key = 'admin_must_change_password'"
+                    )
+                    print(f"[filecodebox] admin password reset via {fname}", flush=True)
+                os.remove(pwfile)
+            except OSError:
+                pass
 
 
 def get_setting(key):

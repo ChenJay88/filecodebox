@@ -73,6 +73,7 @@ DEFAULT_SETTINGS = {
     "s3_secret_key": "",
     "s3_prefix": "wjkdg",
     "s3_path_style": "1",
+    "s3_public_domain": "",  # optional CDN/custom domain for downloads, e.g. r2.example.com
     # WebDAV
     "webdav_url": "",
     "webdav_username": "",
@@ -368,6 +369,7 @@ def _s3_cfg():
         "secret": s["s3_secret_key"],
         "prefix": s["s3_prefix"].strip().strip("/"),
         "path_style": s["s3_path_style"] == "1",
+        "public_domain": (s.get("s3_public_domain") or "").strip().rstrip("/"),
     }
 
 
@@ -445,6 +447,11 @@ def _s3_presign_url(cfg, method, object_key, expires=900, query=None):
     """Generate a SigV4 query-authenticated presigned URL (UNSIGNED-PAYLOAD)."""
     if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
         raise StorageError("S3 尚未配置完整")
+    if method == "GET" and cfg.get("public_domain"):
+        dom = cfg["public_domain"]
+        if not dom.startswith("http"):
+            dom = "https://" + dom
+        return dom + "/" + urllib.parse.quote(object_key, safe="/-_.~")
     base_url = _s3_url(cfg, object_key, None)
     parts = urllib.parse.urlsplit(base_url)
     now = time.gmtime()

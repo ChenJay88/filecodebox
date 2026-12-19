@@ -161,6 +161,8 @@
         <label class="f">Secret Key（留空 = 不修改）
           <input type="password" id="setS3Secret" placeholder=""></label>
       </div>
+      <label class="f">下载加速域名（可选，R2 自定义域名，如 r2.example.com；留空走签名直链）
+        <input type="text" id="setS3PublicDomain" autocomplete="off"></label>
       <label class="check"><input type="checkbox" id="setS3PathStyle"> Path-style 寻址（MinIO / R2 建议勾选；AWS / OSS / COS 不勾）</label>
       <label class="check"><input type="checkbox" id="clearS3Secret"> 清除已保存的 Secret Key（保存时生效）</label>
       <div class="row">
@@ -348,6 +350,7 @@ async function loadSettings() {
   $("setS3Secret").value = "";
   $("setS3Secret").placeholder = s.s3_secret_key_set ? "已设置，留空不改" : "未设置";
   $("setS3PathStyle").checked = s.s3_path_style === "1";
+  $("setS3PublicDomain").value = s.s3_public_domain || "";
   $("setDavUrl").value = s.webdav_url;
   $("setDavPrefix").value = s.webdav_prefix;
   $("setDavUser").value = s.webdav_username;
@@ -392,7 +395,7 @@ document.querySelectorAll("[data-save]").forEach(btn => {
       s3_endpoint: $("setS3Endpoint").value, s3_bucket: $("setS3Bucket").value, s3_region: $("setS3Region").value,
       s3_prefix: $("setS3Prefix").value, s3_access_key: $("setS3Access").value, s3_secret_key: $("setS3Secret").value,
       s3_secret_key_clear: $("clearS3Secret").checked ? "1" : "0",
-      s3_path_style: $("setS3PathStyle").checked ? "1" : "0"
+      s3_path_style: $("setS3PathStyle").checked ? "1" : "0", s3_public_domain: $("setS3PublicDomain").value
     }, "msgS3");
     if (kind === "webdav") saveSettings({
       default_backend: $("setBackend").value,

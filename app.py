@@ -108,12 +108,12 @@ app = Flask(__name__, static_folder="static")
 
 def _kdf_version(value):
     """Normalize a client-supplied KDF version: 0=legacy random key,
-    1=PBKDF2, 2=Argon2id. Anything else falls back to 0."""
+    1=PBKDF2, 2=Argon2id, 3=Argon2id+link secret. Anything else falls back to 0."""
     try:
         version = int(value)
     except (TypeError, ValueError):
         return 0
-    return version if version in (0, 1, 2) else 0
+    return version if version in (0, 1, 2, 3) else 0
 app.config["MAX_CONTENT_LENGTH"] = ABS_MAX_BYTES + 8 * 1024 * 1024
 app.config["SESSION_COOKIE_HTTPONLY"] = True
 app.config["SESSION_COOKIE_SECURE"] = True

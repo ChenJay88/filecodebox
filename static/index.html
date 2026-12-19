@@ -1493,12 +1493,12 @@ $("btnFetch").onclick = doFetch;
 
 let turnstileToken = "";
 function cfToken() { return turnstileToken; }
-function setupTurnstile(siteKey) {
+function setupTurnstile(siteKey, appearance) {
   if (!siteKey) return;
   const box = $("turnstileBox"); box.style.display = "flex";
   const sc = document.createElement("script");
   sc.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-  sc.onload = () => turnstile.render(box, { sitekey: siteKey,
+  sc.onload = () => turnstile.render(box, { sitekey: siteKey, appearance: appearance || "interaction-only",
     callback: tok => { turnstileToken = tok; },
     "expired-callback": () => { turnstileToken = ""; } });
   document.head.appendChild(sc);
@@ -1510,7 +1510,7 @@ fetch("/api/config").then(r => r.json()).then(cfg => {
   if (cfg.max_files) maxFiles = cfg.max_files;
   renderSizeHint();
   if (cfg.max_text_chars != null) { maxTextChars = cfg.max_text_chars; }
-  if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key);
+  if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key, cfg.turnstile_appearance);
   if (cfg.uploads_enabled === false) { $("btnSend").disabled = true; $("sendMsg").className = "msg err"; $("sendMsg").textContent = t("uploads_paused"); }
 }).catch(() => {});
 

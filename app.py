@@ -1859,10 +1859,31 @@ def fetch_burned(code):
     return jsonify({"ok": True})
 
 
+
+# pickup brute-force guard: failed code lookups per IP
+_pickup_fails = {}
+_pickup_lock = threading.Lock()
+
+def _pickup_blocked():
+    now = time.time()
+    h = client_ip_hash()
+    with _pickup_lock:
+        lst = [t for t in _pickup_fails.get(h, []) if now - t < 600]
+        _pickup_fails[h] = lst
+        return len(lst) >= 20
+
+def _pickup_failed():
+    h = client_ip_hash()
+    with _pickup_lock:
+        _pickup_fails.setdefault(h, []).append(time.time())
+
 @app.route("/api/item/<code>")
 def item_info(code):
+    if _pickup_blocked():
+        return jsonify({"error": "too_many_attempts"}), 429
     row = get_item(code.upper())
     if row is None:
+        _pickup_failed()
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410

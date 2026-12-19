@@ -89,7 +89,10 @@ DEFAULT_SETTINGS = {
     "sftp_prefix": "wjkdg",
     # admin
     "admin_password_hash": "",
+    "admin_must_change_password": "0",
 }
+# 首次安装的默认管理员密码，登录后强制修改，改完前后台接口全部锁定
+DEFAULT_ADMIN_PASSWORD = "admin123"
 SECRET_SETTING_KEYS = {"s3_secret_key", "webdav_password", "ftp_password",
                        "sftp_password", "admin_password_hash"}
 
@@ -176,15 +179,13 @@ def init_db():
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))
         row = conn.execute("SELECT value FROM settings WHERE key = 'admin_password_hash'").fetchone()
         if not row or not row[0]:
-            pw = secrets.token_urlsafe(12)
             conn.execute(
                 "UPDATE settings SET value = ? WHERE key = 'admin_password_hash'",
-                (generate_password_hash(pw),),
+                (generate_password_hash(DEFAULT_ADMIN_PASSWORD),),
             )
-            pwfile = os.path.join(DATA_DIR, "admin-password.txt")
-            with open(pwfile, "w") as fh:
-                fh.write(pw + "\n")
-            os.chmod(pwfile, 0o600)
+            conn.execute(
+                "UPDATE settings SET value = '1' WHERE key = 'admin_must_change_password'"
+            )
 
 
 def get_setting(key):
@@ -1879,6 +1880,8 @@ def admin_required(fn):
     def wrapper(*args, **kwargs):
         if not session.get("admin"):
             return jsonify({"error": "unauthorized"}), 401
+        if fn.__name__ != "admin_password" and get_setting("admin_must_change_password") == "1":
+            return jsonify({"error": "password_change_required"}), 403
         return fn(*args, **kwargs)
 
     wrapper.__name__ = fn.__name__
@@ -1910,7 +1913,7 @@ def admin_login():
         session["admin"] = True
         session.permanent = True
         _login_failures.pop(ip, None)
-        return jsonify({"ok": True})
+        return jsonify({"ok": True, "must_change_password": get_setting("admin_must_change_password") == "1"})
     fails.append(now)
     _login_failures[ip] = fails
     return jsonify({"error": "bad_password"}), 403
@@ -1924,7 +1927,8 @@ def admin_logout():
 
 @app.route("/api/admin/me")
 def admin_me():
-    return jsonify({"logged_in": bool(session.get("admin"))})
+    return jsonify({"logged_in": bool(session.get("admin")),
+                    "must_change_password": bool(session.get("admin")) and get_setting("admin_must_change_password") == "1"})
 
 
 @app.route("/api/admin/stats")
@@ -1956,7 +1960,7 @@ def admin_stats():
 @admin_required
 def admin_settings_get():
     s = get_settings()
-    out = {k: v for k, v in s.items() if k not in SECRET_SETTING_KEYS}
+    out = {k: v for k, v in s.items() if k not in SECRET_SETTING_KEYS and k != "admin_must_change_password"}
     out["s3_secret_key_set"] = bool(s["s3_secret_key"])
     out["webdav_password_set"] = bool(s["webdav_password"])
     out["ftp_password_set"] = bool(s["ftp_password"])
@@ -1969,7 +1973,7 @@ def admin_settings_get():
 def admin_settings_post():
     data = request.get_json(silent=True) or {}
     pairs = {}
-    editable = set(DEFAULT_SETTINGS) - {"admin_password_hash"}
+    editable = set(DEFAULT_SETTINGS) - {"admin_password_hash", "admin_must_change_password"}
     for key, value in data.items():
         if key.endswith("_clear") and key[:-6] in SECRET_SETTING_KEYS:
             if str(value) == "1":
@@ -2072,7 +2076,10 @@ def admin_password():
         return jsonify({"error": "bad_current_password"}), 403
     if len(new) < 8:
         return jsonify({"error": "password_too_short"}), 400
-    set_settings({"admin_password_hash": generate_password_hash(new)})
+    if new == DEFAULT_ADMIN_PASSWORD:
+        return jsonify({"error": "password_is_default"}), 400
+    set_settings({"admin_password_hash": generate_password_hash(new),
+                  "admin_must_change_password": "0"})
     return jsonify({"ok": True})
 
 

@@ -1601,6 +1601,7 @@ if (/MicroMessenger|QQ\//i.test(navigator.userAgent)) {
   document.body.appendChild(bar);
   document.body.style.paddingTop = "64px";
 }
+document.body.appendChild($("donateModal")); document.body.appendChild($("donateBtn"));
 $("donateBtn").onclick = () => { $("donateModal").style.display = "flex"; };
 $("donateClose").onclick = () => { $("donateModal").style.display = "none"; };
 $("donateModal").onclick = e => { if (e.target === $("donateModal")) $("donateModal").style.display = "none"; };

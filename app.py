@@ -1868,7 +1868,7 @@ def _pickup_blocked():
         conn.execute("DELETE FROM pickup_fails WHERE ts < ?", (now - 600,))
         conn.commit()
         c = conn.execute("SELECT COUNT(*) AS c FROM pickup_fails WHERE ip_hash = ?", (client_ip_hash(),)).fetchone()["c"]
-    return c >= 20
+    return c >= 10
 
 def _pickup_failed():
     with db() as conn:

@@ -33,5 +33,6 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
+            ghcr.io/chenjay88/filecodebox:latest
             ghcr.io/chenjay88/wjkdg:latest
-            ghcr.io/chenjay88/wjkdg:${{ github.sha }}
+            ghcr.io/chenjay88/filecodebox:${{ github.sha }}

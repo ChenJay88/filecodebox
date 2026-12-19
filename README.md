@@ -28,7 +28,7 @@
 ```yaml
 services:
   filecodebox:
-    image: ghcr.io/chenjay88/filecodebox:latest
+    image: 52799chen/filecodebox:latest
     container_name: filecodebox
     restart: unless-stopped
     ports:

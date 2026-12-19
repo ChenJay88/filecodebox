@@ -797,7 +797,7 @@ function sendPart(uploadId, index, slice, onPartProgress) {
 function putDirect(url, slice, onPartProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
-    xhr.open("PUT", url);
+    xhr.open("PUT", url); xhr.timeout = 180000;
     xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
@@ -807,6 +807,7 @@ function putDirect(url, slice, onPartProgress) {
       }
     };
     xhr.onerror = () => reject(new Error("direct PUT network/CORS error"));
+    xhr.ontimeout = () => reject(new Error("direct PUT timeout"));
     xhr.send(slice);
   });
 }
@@ -911,7 +912,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
 
 
 /* ---------- v3 per-file direct R2, chunk-encrypted streaming ---------- */
-const V3_CHUNK = 8 * 1024 * 1024, V3_PARALLEL = 6;
+const V3_CHUNK = 8 * 1024 * 1024, V3_PARALLEL = 4;
 function v3PlainSize(f) {
   const header = new TextEncoder().encode(JSON.stringify({ name: f.name, type: f.type || "application/octet-stream" }));
   return { header, total: 4 + header.length + f.size };
@@ -984,7 +985,7 @@ async function v3Upload(files, code, key, onProgress) {
             etags[tk.fi][tk.i] = await putDirect(info.urls[tk.i], new Blob([body]), n => { loaded[ti] = n; report(); });
           }
           loaded[ti] = body.length; report(); ok = true;
-        } catch (err) { lastErr = err; loaded[ti] = 0; report(); }
+        } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 800 * (tt + 1))); }
       }
       if (!ok) throw lastErr || new Error("v3 part failed");
     }

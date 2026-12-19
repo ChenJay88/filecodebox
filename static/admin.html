@@ -104,6 +104,13 @@
           <input type="number" id="setMaxItems" min="0"></label>
         <label class="f">每个 IP 每天上传上限（0 = 不限）
           <input type="number" id="setMaxPerIp" min="0"></label>
+        <label class="f">每个 IP 每天流量上限（MB，0 = 不限）
+          <input type="number" id="setMaxBytesPerIp" min="0"></label>
+        <label class="f">人机验证 Turnstile Site Key（留空 = 关闭，去 Cloudflare 免费申请）
+          <input type="text" id="setTurnstileSite" autocomplete="off"></label>
+        <label class="f">人机验证 Turnstile Secret Key
+          <input type="password" id="setTurnstileSecret" autocomplete="new-password"></label>
+        <label class="f"><input type="checkbox" id="clearTurnstileSecret"> 清除已保存的 Secret Key（关闭人机验证）</label>
         <label class="f">本机磁盘保留空闲（GB，仅本机存储时生效，低于此值拒绝上传，0 = 关闭）
           <input type="number" id="setMinFreeDisk" min="0"></label>
       </div>
@@ -320,6 +327,11 @@ async function loadSettings() {
   $("setMaxText").value = s.max_text_chars;
   $("setMaxItems").value = s.max_items_total;
   $("setMaxPerIp").value = s.max_uploads_per_ip_day;
+  $("setMaxBytesPerIp").value = s.max_bytes_per_ip_day_mb ?? 0;
+  $("setTurnstileSite").value = s.turnstile_site_key || "";
+  $("setTurnstileSecret").value = "";
+  $("setTurnstileSecret").placeholder = s.turnstile_secret_key_set ? "已设置，留空不改" : "未设置";
+  $("clearTurnstileSecret").checked = false;
   $("setMinFreeDisk").value = s.min_free_disk_gb ?? 15;
   $("setBackend").value = s.default_backend;
   $("setS3Endpoint").value = s.s3_endpoint;
@@ -363,6 +375,9 @@ document.querySelectorAll("[data-save]").forEach(btn => {
       max_file_size_mb: $("setMaxSize").value, max_single_mb: $("setMaxSingle").value,
       max_files: $("setMaxFiles").value, max_text_chars: $("setMaxText").value,
       max_items_total: $("setMaxItems").value, max_uploads_per_ip_day: $("setMaxPerIp").value,
+      max_bytes_per_ip_day_mb: $("setMaxBytesPerIp").value,
+      turnstile_site_key: $("setTurnstileSite").value, turnstile_secret_key: $("setTurnstileSecret").value,
+      turnstile_secret_key_clear: $("clearTurnstileSecret").checked ? "1" : "0",
       min_free_disk_gb: $("setMinFreeDisk").value
     }, "msgTransfer");
     if (kind === "s3") saveSettings({

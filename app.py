@@ -62,6 +62,8 @@ DEFAULT_SETTINGS = {
     "turnstile_site_key": "",        # Cloudflare Turnstile; both keys set = human check on upload
     "turnstile_secret_key": "",
     "turnstile_appearance": "interaction-only",  # always | interaction-only
+    "donate_wechat_qr": "",  # optional donation QR image URL
+    "donate_alipay_qr": "",
     "min_free_disk_gb": "15",        # local backend: refuse uploads that would leave less free disk (0 = off)
     "max_text_chars": "200000",
     "default_backend": "local",
@@ -1112,6 +1114,8 @@ def public_config():
             "expiry_options": sorted(EXPIRY_OPTIONS),
             "turnstile_site_key": get_setting("turnstile_site_key") if get_setting("turnstile_secret_key") else "",
             "turnstile_appearance": get_setting("turnstile_appearance") or "interaction-only",
+            "donate_wechat_qr": get_setting("donate_wechat_qr") or "",
+            "donate_alipay_qr": get_setting("donate_alipay_qr") or "",
         }
     )
 

@@ -282,6 +282,7 @@
       <div id="textOutBtns" style="display:none; margin-top:10px">
         <button class="btn grey" data-copy="textOut" data-i18n="copy_text">复制文字</button>
       </div>
+      <button class="btn block" id="btnReplySend" style="margin-top:14px">我也要寄件</button>
       <p class="note" style="margin-top:14px" data-i18n="pick_note">通过取件链接打开本页时会自动取件：文件会直接开始下载，文字会直接显示出来。</p>
     </div>
   </div>
@@ -333,7 +334,7 @@ const I18N = {
   burn_label: "阅后即焚（取走一次就销毁）", btn_send: "加密并生成取件码",
   ok_line: "寄件成功，把取件码发给对方", code_label: "取 件 码", copy_link: "复制链接", copied: "已复制",
   result_note: "上传成功后会自动把链接和取件码复制到剪贴板（浏览器拦下时点上面的复制按钮）。对方点开链接就能直接下载，也可以只凭取件码在本页「取件」里输码取件。取件码就是钥匙，别发到公开场合。",
-  btn_again: "再寄一件", btn_reset: "重置", btn_lookup: "查 询", btn_fetch: "取回并解密", copy_text: "复制文字",
+  btn_again: "再寄一件", btn_reset: "重置", btn_lookup: "查 询", btn_fetch: "取件下载", copy_text: "复制文字",
   pick_note: "通过取件链接打开本页时会自动取件：文件会直接开始下载，文字会直接显示出来。",
   how1_t: "加密", how1_d: "内容先在你的浏览器里加密，密钥由取件码派生；服务器只存密文，解不开内容。",
   how2_t: "传输", how2_d: "密文分片、多连接并行上传，长距离线路也尽量跑满；服务器只保存密文。",
@@ -695,6 +696,7 @@ function showTab(pick) {
 }
 $("tabSend").onclick = () => showTab(false);
 $("tabPick").onclick = () => showTab(true);
+$("btnReplySend").onclick = () => { history.replaceState(null, "", location.pathname); showTab(false); window.scrollTo({top:0,behavior:"smooth"}); };
 
 /* send mode */
 let mode = "file";

@@ -1,6 +1,6 @@
 services:
   wjkdg:
-    build: .
+    image: ghcr.io/chenjay88/wjkdg:latest
     container_name: wjkdg
     restart: unless-stopped
     ports:

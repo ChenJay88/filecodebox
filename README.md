@@ -23,13 +23,23 @@
 
 完整图文步骤见 [安装与使用文档](docs/INSTALL.md)（部署、反代配置、后台设置、五种存储后端的填法、备份升级、常见问题）。
 
-方式一，Docker Compose：
+方式一，Docker Compose（推荐，直接拉预构建镜像，amd64/arm64 都有）：
 
-```bash
-git clone https://github.com/ChenJay88/wjkdg.git
-cd wjkdg
-docker compose up -d --build
+```yaml
+services:
+  wjkdg:
+    image: ghcr.io/chenjay88/wjkdg:latest
+    container_name: wjkdg
+    restart: unless-stopped
+    ports:
+      - "3003:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
 ```
+
+保存为 `docker-compose.yml` 后执行 `docker compose up -d` 即可，不用下载源码。NAS 上把这段粘进 Docker 的 Compose 创建项目也能用。
 
 - 前台：http://localhost:3003
 - 后台：http://localhost:3003/admin — 初始密码在 `data/admin-password.txt`（首次启动自动生成），登录后请在后台修改

@@ -42,7 +42,7 @@ services:
 保存为 `docker-compose.yml` 后执行 `docker compose up -d` 即可，不用下载源码。NAS 上把这段粘进 Docker 的 Compose 创建项目也能用。
 
 - 前台：http://localhost:3003
-- 后台：http://localhost:3003/admin — 初始密码在 `data/admin-password.txt`（首次启动自动生成），登录后请在后台修改
+- 后台：http://localhost:3003/admin — 默认密码 `admin123`，首次登录后必须修改才能进入后台
 
 方式二，纯 Python（不用 Docker，Python 3.10+）：
 
@@ -55,7 +55,7 @@ DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:ap
 ```
 
 - 前台：http://localhost:8000（注意纯 Python 是 **8000** 端口，Docker Compose 对外才是 3003）
-- 后台：http://localhost:8000/admin — 初始密码同样在 `data/admin-password.txt`
+- 后台：http://localhost:8000/admin — 默认密码同样是 `admin123`，首次登录强制修改
 - 临时试跑也可以 `DATA_DIR=./data python3 app.py`（同样监听 8000）；长期运行请用上面的 gunicorn，并用 systemd 等方式守护进程，详见安装文档
 
 生产环境建议在前面加一层 nginx/Caddy 反向代理并启用 HTTPS

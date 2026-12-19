@@ -58,6 +58,9 @@ DEFAULT_SETTINGS = {
     "max_files": "30",           # files per item
     "max_items_total": "0",          # 0 = unlimited
     "max_uploads_per_ip_day": "0",   # 0 = unlimited
+    "max_bytes_per_ip_day_mb": "0",  # 0 = unlimited, per-IP daily upload bytes cap
+    "turnstile_site_key": "",        # Cloudflare Turnstile; both keys set = human check on upload
+    "turnstile_secret_key": "",
     "min_free_disk_gb": "15",        # local backend: refuse uploads that would leave less free disk (0 = off)
     "max_text_chars": "200000",
     "default_backend": "local",
@@ -93,7 +96,7 @@ DEFAULT_SETTINGS = {
 }
 # 首次安装的默认管理员密码，登录后强制修改，改完前后台接口全部锁定
 DEFAULT_ADMIN_PASSWORD = "admin123"
-SECRET_SETTING_KEYS = {"s3_secret_key", "webdav_password", "ftp_password",
+SECRET_SETTING_KEYS = {"s3_secret_key", "webdav_password", "ftp_password", "turnstile_secret_key",
                        "sftp_password", "admin_password_hash"}
 
 app = Flask(__name__, static_folder="static")
@@ -1099,6 +1102,7 @@ def public_config():
             "max_files": effective_max_files(),
             "max_text_chars": setting_int("max_text_chars", 200000),
             "expiry_options": sorted(EXPIRY_OPTIONS),
+            "turnstile_site_key": get_setting("turnstile_site_key") if get_setting("turnstile_secret_key") else "",
         }
     )
 
@@ -1135,6 +1139,9 @@ def upload():
         # ciphertext is ~1x the UTF-8 text; allow 3 bytes/char + overhead
         max_bytes = min(max_bytes, setting_int("max_text_chars", 200000) * 3 + 4096)
 
+    err = _turnstile_error(request.form.get("cf_turnstile_response", ""))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     with db() as conn:
         total = conn.execute("SELECT COUNT(*) AS c FROM items").fetchone()["c"]
@@ -1233,6 +1240,27 @@ def _disk_guard_error(total_size, already_on_disk=0):
     return None
 
 
+def _turnstile_error(token):
+    """Cloudflare Turnstile human check. Disabled unless both keys are set."""
+    site = get_setting("turnstile_site_key")
+    secret = get_setting("turnstile_secret_key")
+    if not site or not secret:
+        return None
+    if not token:
+        return jsonify({"error": "captcha_required"}), 403
+    try:
+        body = urllib.parse.urlencode({"secret": secret, "response": token}).encode()
+        req = urllib.request.Request(
+            "https://challenges.cloudflare.com/turnstile/v0/siteverify",
+            data=body, headers={"User-Agent": "filecodebox"})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            ok = json.loads(resp.read().decode()).get("success") is True
+    except Exception:
+        ok = False
+    if not ok:
+        return jsonify({"error": "captcha_failed"}), 403
+    return None
+
 def _limits_error(kind, total_size, ip_hash, already_on_disk=0):
     """Shared quota checks for single-shot and chunked uploads."""
     if get_setting("uploads_enabled") != "1":
@@ -1257,6 +1285,14 @@ def _limits_error(kind, total_size, ip_hash, already_on_disk=0):
             ).fetchone()["c"]
             if cnt >= per_day:
                 return jsonify({"error": "rate_limited"}), 429
+        cap_mb = setting_int("max_bytes_per_ip_day_mb", 0)
+        if cap_mb > 0 and total_size:
+            used = conn.execute(
+                "SELECT COALESCE(SUM(size),0) AS s FROM items WHERE ip_hash = ? AND created >= ?",
+                (ip_hash, local_day_start()),
+            ).fetchone()["s"]
+            if used + total_size > cap_mb * 1024 * 1024:
+                return jsonify({"error": "ip_bytes_limited"}), 429
     return _disk_guard_error(total_size, already_on_disk)
 
 
@@ -1313,6 +1349,9 @@ def upload_init():
         err = _validate_code(requested_code)
         if err:
             return err
+    err = _turnstile_error(data.get("cf_turnstile_response", ""))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     err = _limits_error(kind, total_size, ip_hash)
     if err:
@@ -1466,6 +1505,9 @@ def upload_direct_init():
         err = _validate_code(requested_code)
         if err:
             return err
+    err = _turnstile_error(data.get("cf_turnstile_response", ""))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     err = _limits_error(kind, total_size, ip_hash)
     if err:
@@ -1650,6 +1692,9 @@ def upload_direct3_init():
         err = _validate_code(requested_code)
         if err:
             return err
+    err = _turnstile_error(data.get("cf_turnstile_response", ""))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     err = _limits_error("file", total, ip_hash)
     if err:
@@ -1991,6 +2036,7 @@ def admin_settings_get():
     out["webdav_password_set"] = bool(s["webdav_password"])
     out["ftp_password_set"] = bool(s["ftp_password"])
     out["sftp_password_set"] = bool(s["sftp_password"])
+    out["turnstile_secret_key_set"] = bool(s.get("turnstile_secret_key"))
     return jsonify(out)
 
 
@@ -2011,7 +2057,7 @@ def admin_settings_post():
             continue  # empty secret field = keep existing
         pairs[key] = str(value)
     # validation
-    for key in ("max_file_size_mb", "max_single_mb", "max_files", "max_items_total", "max_uploads_per_ip_day", "max_text_chars", "min_free_disk_gb"):
+    for key in ("max_file_size_mb", "max_single_mb", "max_files", "max_items_total", "max_uploads_per_ip_day", "max_bytes_per_ip_day_mb", "max_text_chars", "min_free_disk_gb"):
         if key in pairs:
             try:
                 v = int(pairs[key])

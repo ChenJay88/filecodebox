@@ -234,8 +234,8 @@
             <option value="2592000" data-i18n="exp_30d">30 天</option>
           </select>
         </span>
-        <label><input type="checkbox" id="chkStrong"> <span>高强度加密（密钥只在链接里，服务器解不开；取件须用完整链接）</span></label>
-        <label><input type="checkbox" id="chkBurn"> <span data-i18n="burn_label">阅后即焚（取走一次就销毁）</span></label>
+        <label><input type="checkbox" id="chkStrong"> <span title="密钥只在链接里，服务器解不开；取件须用完整链接">高强度加密</span></label>
+        <label><input type="checkbox" id="chkBurn"> <span data-i18n="burn_label">阅后即焚</span></label>
       </div>
 
       <div id="turnstileBox" style="display:none;justify-content:center;margin:10px 0"></div>
@@ -344,7 +344,7 @@ const I18N = {
   drop_hint: "点击或拖放文件", size_hint: "单个最大 {single} · 总量最大 {size} · 最多 {count} 个", remove_file: "移除重选",
   text_ph: "把要传的文字粘贴到这里。文字会在你的浏览器里加密后再上传。",
   exp_label: "有效期", exp_1h: "1 小时", exp_1d: "1 天", exp_7d: "7 天", exp_30d: "30 天",
-  burn_label: "阅后即焚（取走一次就销毁）", btn_send: "加密并生成取件码",
+  burn_label: "阅后即焚", btn_send: "加密并生成取件码",
   ok_line: "寄件成功，把取件码发给对方", code_label: "取 件 码", copy_link: "复制链接", copied: "已复制",
   result_note: "上传成功后会自动把链接和取件码复制到剪贴板（浏览器拦下时点上面的复制按钮）。对方点开链接就能直接下载，也可以只凭取件码在本页「取件」里输码取件。取件码就是钥匙，别发到公开场合。",
   btn_again: "再寄一件", btn_reset: "重置", btn_lookup: "查 询", btn_fetch: "取件下载", copy_text: "复制文字",

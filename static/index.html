@@ -234,6 +234,7 @@
             <option value="2592000" data-i18n="exp_30d">30 天</option>
           </select>
         </span>
+        <label><input type="checkbox" id="chkStrong"> <span>高强度加密（密钥只在链接里，服务器解不开；取件须用完整链接）</span></label>
         <label><input type="checkbox" id="chkBurn"> <span data-i18n="burn_label">阅后即焚（取走一次就销毁）</span></label>
       </div>
 
@@ -837,7 +838,7 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
   let sessionId = null;
   try {
     const init = await postJSON("/api/upload/direct/init", {
-      kind, code, kdf: 2,
+      kind, code, kdf: window._sendKdf || 2,
       expires_in: $("selExp").value, cf_turnstile_response: cfToken(),
       burn: $("chkBurn").checked,
       total_size: total
@@ -893,7 +894,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
   const total = blobBytes.length;
   const chunks = Math.max(1, Math.ceil(total / CHUNK_SIZE));
   const init = await postJSON("/api/upload/init", {
-    kind, code, kdf: 2,
+    kind, code, kdf: window._sendKdf || 2,
     expires_in: $("selExp").value, cf_turnstile_response: cfToken(),
     burn: $("chkBurn").checked,
     total_size: total, chunks
@@ -965,7 +966,7 @@ async function v3Upload(files, code, key, onProgress) {
   const sizes = files.map(v3CtSize);
   const totalCt = sizes.reduce((a, b) => a + b, 0);
   const init = await postJSON("/api/upload/direct3/init", {
-    code, kdf: 2, expires_in: $("selExp").value, cf_turnstile_response: cfToken(), burn: $("chkBurn").checked, sizes
+    code, kdf: window._sendKdf || 2, expires_in: $("selExp").value, cf_turnstile_response: cfToken(), burn: $("chkBurn").checked, sizes
   });
   if (init.status !== 200 || !init.json || !init.json.direct) {
     const e = new Error("direct3 init failed"); e.res = init; throw e;
@@ -1130,8 +1131,11 @@ $("btnSend").onclick = async () => {
     let done = null;
     for (let attempt = 0; attempt < 5 && !done; attempt++) {
       const code = genCode();
+      const strong = $("chkStrong").checked;
+      const secret = strong ? Array.from(crypto.getRandomValues(new Uint8Array(12)), b => "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"[b % 55]).join("") : "";
+      window._sendKdf = strong ? 3 : 2;
       msg.textContent = t("encrypting");
-      const key = await deriveKeyArgon2(code);
+      const key = await deriveKeyArgon2(strong ? code + "." + secret : code);
       msg.textContent = t("uploading", { pct: 0 });
       try {
         const onProg = frac => {
@@ -1155,7 +1159,7 @@ $("btnSend").onclick = async () => {
         } else {
           res = await directOrChunkedUpload(await encryptWithKey(key, plain), kind, code, onProg);
         }
-        done = { code, expires_at: res.expires_at };
+        done = { code, secret, expires_at: res.expires_at };
       } catch (e) {
         if (e.res && e.res.json && e.res.json.error === "code_taken") continue;
         if (e.res) {
@@ -1166,7 +1170,7 @@ $("btnSend").onclick = async () => {
       }
     }
     if (!done) throw new Error(t("code_taken_final"));
-    const link = location.origin + "/#" + done.code;
+    const link = location.origin + "/#" + done.code + (done.secret ? "." + done.secret : "");
     lastResult = { expires_at: done.expires_at, burn: $("chkBurn").checked };
     $("outCode").innerHTML = done.code.split("").map(c => "<span>" + c + "</span>").join("");
     $("outLink").value = link;
@@ -1460,6 +1464,9 @@ async function doFetch() {
   }
   msg.className = "msg"; msg.textContent = "";
   if (!pickMeta) { await doLookup(false); if (!pickMeta) return; }
+  if (pickMeta.kdf === 3 && !legacyKey) {
+    msg.className = "msg err"; msg.textContent = "这是高强度加密件，请用寄件人发的完整链接打开取件，只输取件码解不开。"; return;
+  }
   if (pickMeta.kdf === 0 && !legacyKey) {
     // Old-style item: key lives in the full link. Check before downloading —
     // fetching first would burn a burn-after-read item we cannot decrypt.
@@ -1469,7 +1476,7 @@ async function doFetch() {
   msg.textContent = t("fetching_plain");
   try {
     if (pickMeta.v3) {
-      const key = await deriveKeyArgon2(pickMeta.code);
+      const key = await deriveKeyArgon2(pickMeta.kdf === 3 ? pickMeta.code + "." + legacyKey : pickMeta.code);
       const ur = await fetch("/api/fetch/" + pickMeta.code + "/urls");
       const uj = ur.ok ? await ur.json() : null;
       if (!uj || !uj.direct) throw new Error("direct urls unavailable");
@@ -1523,8 +1530,8 @@ async function doFetch() {
     msg.textContent = t("decrypting");
     let plain;
     try {
-      if (pickMeta.kdf === 2) {
-        const key = await deriveKeyArgon2(pickMeta.code);
+      if (pickMeta.kdf === 2 || pickMeta.kdf === 3) {
+        const key = await deriveKeyArgon2(pickMeta.kdf === 3 ? pickMeta.code + "." + legacyKey : pickMeta.code);
         plain = await decryptWithKey(key, blob);
       } else if (pickMeta.kdf === 1) {
         const key = await deriveKeyFromCode(pickMeta.code);

@@ -63,6 +63,16 @@
     <div class="msg" id="loginMsg"></div>
   </div>
 
+  <!-- forced password change on first login -->
+  <div class="card login-box" id="forcePwBox" style="display:none">
+    <h2>请先修改管理员密码</h2>
+    <p class="note">你正在使用默认密码，修改后才能进入后台。新密码至少 8 位，不能与默认密码相同。</p>
+    <input type="password" id="forcePwNew" placeholder="新密码（至少 8 位）" autocomplete="new-password">
+    <input type="password" id="forcePwNew2" placeholder="再输入一次新密码" autocomplete="new-password">
+    <button class="btn" id="btnForcePw" style="width:100%">修改密码并进入后台</button>
+    <div class="msg" id="forcePwMsg"></div>
+  </div>
+
   <div id="dash" style="display:none">
     <!-- stats -->
     <div class="card">
@@ -254,19 +264,35 @@ function setMsg(id, text, ok) { const el = $(id); el.textContent = text; el.clas
 
 async function checkLogin() {
   const r = await api("/api/admin/me");
-  if (r.body && r.body.logged_in) { showDash(); } else { $("loginBox").style.display = ""; $("dash").style.display = "none"; $("logoutLink").style.display = "none"; }
+  if (r.body && r.body.logged_in && r.body.must_change_password) { showForcePw(); }
+  else if (r.body && r.body.logged_in) { showDash(); }
+  else { $("loginBox").style.display = ""; $("dash").style.display = "none"; $("logoutLink").style.display = "none"; }
 }
 $("btnLogin").onclick = async () => {
   const r = await api("/api/admin/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: $("loginPw").value }) });
-  if (r.status === 200) { $("loginPw").value = ""; showDash(); }
+  if (r.status === 200) { const cur = $("loginPw").value; $("loginPw").value = ""; if (r.body && r.body.must_change_password) { window._curPw = cur; showForcePw(); } else showDash(); }
   else if (r.status === 429) setMsg("loginMsg", "尝试次数太多，等 10 分钟再试。", false);
   else setMsg("loginMsg", "密码不对。", false);
 };
 $("loginPw").addEventListener("keydown", e => { if (e.key === "Enter") $("btnLogin").click(); });
 $("logoutLink").onclick = async e => { e.preventDefault(); await api("/api/admin/logout", { method: "POST" }); location.reload(); };
 
+function showForcePw() {
+  $("loginBox").style.display = "none"; $("dash").style.display = "none";
+  $("forcePwBox").style.display = ""; $("logoutLink").style.display = "";
+}
+$("btnForcePw").onclick = async () => {
+  const n1 = $("forcePwNew").value, n2 = $("forcePwNew2").value;
+  if (n1.length < 8) { setMsg("forcePwMsg", "新密码至少 8 位。", false); return; }
+  if (n1 !== n2) { setMsg("forcePwMsg", "两次输入的新密码不一致。", false); return; }
+  const r = await api("/api/admin/password", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ current: window._curPw || "admin123", new: n1 }) });
+  if (r.status === 200) { window._curPw = ""; $("forcePwBox").style.display = "none"; showDash(); }
+  else if (r.body && r.body.error === "password_is_default") setMsg("forcePwMsg", "不能与默认密码相同。", false);
+  else setMsg("forcePwMsg", "修改失败：" + (r.body && r.body.error ? r.body.error : r.status), false);
+};
+
 function showDash() {
-  $("loginBox").style.display = "none"; $("dash").style.display = ""; $("logoutLink").style.display = "";
+  $("loginBox").style.display = "none"; $("forcePwBox").style.display = "none"; $("dash").style.display = ""; $("logoutLink").style.display = "";
   loadStats(); loadSettings(); loadItems();
 }
 async function loadStats() {

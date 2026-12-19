@@ -1865,7 +1865,7 @@ def _pickup_blocked():
     now = int(time.time())
     with db() as conn:
         conn.execute("CREATE TABLE IF NOT EXISTS pickup_fails (ip_hash TEXT, ts INTEGER)")
-        conn.execute("DELETE FROM pickup_fails WHERE ts < ?", (now - 600,))
+        conn.execute("DELETE FROM pickup_fails WHERE ts < ?", (now - 60,))
         conn.commit()
         c = conn.execute("SELECT COUNT(*) AS c FROM pickup_fails WHERE ip_hash = ?", (client_ip_hash(),)).fetchone()["c"]
     return c >= 10

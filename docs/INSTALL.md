@@ -25,7 +25,7 @@
 ```yaml
 services:
   filecodebox:
-    image: ghcr.io/chenjay88/filecodebox:latest
+    image: 52799chen/filecodebox:latest
     container_name: filecodebox
     restart: unless-stopped
     ports:
@@ -46,7 +46,7 @@ services:
 ```yaml
 services:
   filecodebox:
-    image: ghcr.io/chenjay88/filecodebox:latest
+    image: 52799chen/filecodebox:latest
     container_name: filecodebox
     restart: unless-stopped
     ports:
@@ -69,7 +69,7 @@ services:
 ```bash
 docker run -d --name filecodebox --restart unless-stopped \
   -p 127.0.0.1:3003:8000 -v /opt/filecodebox/data:/data \
-  -e TZ=Asia/Shanghai ghcr.io/chenjay88/filecodebox:latest
+  -e TZ=Asia/Shanghai 52799chen/filecodebox:latest
 ```
 
 ### 方式 C：纯 Python（不用 Docker）

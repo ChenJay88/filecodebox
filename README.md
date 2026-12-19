@@ -116,6 +116,16 @@ Dockerfile / docker-compose.yml
 data/                   # 运行时数据（SQLite、密文、初始密码），不入库
 ```
 
+## 更新日志
+
+### v1.2.0（2026-12-20）
+- 项目更名 FileCodeBox，发布 GHCR / Docker Hub 预构建镜像（amd64/arm64），Compose 粘贴即部署
+- 默认管理员密码 `admin123`，首次登录强制修改；忘记密码可用 `data/reset-password.txt` 重置
+- 防刷：Cloudflare Turnstile 人机验证（后台可选）、每 IP 每日流量上限、取件码防扫限流
+- S3 下载加速域名（R2 自定义域名走 CF 边缘，后台可选）
+- 上传/取件优化：并发调整、进度不回退、一键下载全部、微信内提前提示用浏览器
+- 后台补齐单个文件上限、文件数量等传输设置，前台同步生效
+
 ## License
 
 MIT

@@ -238,6 +238,7 @@
       </div>
 
       <div style="display:flex;gap:10px">
+        <div id="turnstileBox" style="display:none;justify-content:center;margin:10px 0"></div>
         <button class="btn cta sticky" id="btnSend" style="flex:1" data-i18n="btn_send">加密并生成取件码</button>
         <button class="btn grey" id="btnReset" data-i18n="btn_again">再寄一件</button>
       </div>
@@ -349,7 +350,7 @@ const I18N = {
   code_taken_final: "取件码多次重复，请再试一次。",
   err_too_large: "超过大小上限。", err_uploads_disabled: "管理员已暂停上传。",
   err_storage_full: "柜子已满（达到总件数上限），请稍后再试。", err_disk_full: "服务器磁盘空间不足，暂时无法上传，请稍后再试。",
-  too_many_files: "最多同时上传 30 个文件。", single_too_big: "单个文件不能超过 {size}。", err_rate_limited: "你今天的上传次数已达上限。",
+  too_many_files: "最多同时上传 30 个文件。", single_too_big: "单个文件不能超过 {size}。", err_rate_limited: "你今天的上传次数已达上限。", err_ip_bytes: "你今天的上传流量已达上限。", err_captcha: "请先完成人机验证。",
   err_storage_error: "存储后端出错，请稍后重试或联系管理员。", err_bad_code: "取件码格式不对，请重试。",
   code_incomplete: "取件码是 6 位字母数字，还差 {n} 位。",
   err_not_found: "没有这个取件码，可能输错了，或者已经过期、被取走了。",
@@ -439,7 +440,7 @@ const I18N = {
   copy_manual: "The browser blocked auto-copy; use the Copy link button above.",
   code_taken_final: "Codes kept colliding, please try again.",
   err_too_large: "Exceeds the size limit.", err_uploads_disabled: "Uploads are paused by the admin.",
-  err_storage_full: "The locker is full (item limit reached). Please try later.", err_disk_full: "Server disk space is low; uploads are paused. Please try later.", too_many_files: "At most 30 files at once.", single_too_big: "A single file cannot exceed {size}.", err_rate_limited: "You have reached today's upload limit.",
+  err_storage_full: "The locker is full (item limit reached). Please try later.", err_disk_full: "Server disk space is low; uploads are paused. Please try later.", too_many_files: "At most 30 files at once.", single_too_big: "A single file cannot exceed {size}.", err_rate_limited: "You have reached today's upload limit.", err_ip_bytes: "You have reached today's upload traffic limit.", err_captcha: "Please complete the human check first.",
   err_storage_error: "Storage backend error. Please retry later or contact the admin.", err_bad_code: "Invalid code format, please retry.",
   code_incomplete: "The code is 6 letters/digits — {n} more to go.",
   err_not_found: "No such code. It may be mistyped, expired, or already picked up.",
@@ -680,7 +681,7 @@ const ERR_KEYS = {
   uploads_disabled: "err_uploads_disabled",
   storage_full: "err_storage_full",
   disk_full: "err_disk_full",
-  rate_limited: "err_rate_limited",
+  rate_limited: "err_rate_limited", ip_bytes_limited: "err_ip_bytes", captcha_required: "err_captcha", captcha_failed: "err_captcha",
   storage_error: "err_storage_error",
   bad_code: "err_bad_code"
 };
@@ -818,7 +819,7 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
   try {
     const init = await postJSON("/api/upload/direct/init", {
       kind, code, kdf: 2,
-      expires_in: $("selExp").value,
+      expires_in: $("selExp").value, cf_turnstile_response: cfToken(),
       burn: $("chkBurn").checked,
       total_size: total
     });
@@ -874,7 +875,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
   const chunks = Math.max(1, Math.ceil(total / CHUNK_SIZE));
   const init = await postJSON("/api/upload/init", {
     kind, code, kdf: 2,
-    expires_in: $("selExp").value,
+    expires_in: $("selExp").value, cf_turnstile_response: cfToken(),
     burn: $("chkBurn").checked,
     total_size: total, chunks
   });
@@ -945,7 +946,7 @@ async function v3Upload(files, code, key, onProgress) {
   const sizes = files.map(v3CtSize);
   const totalCt = sizes.reduce((a, b) => a + b, 0);
   const init = await postJSON("/api/upload/direct3/init", {
-    code, kdf: 2, expires_in: $("selExp").value, burn: $("chkBurn").checked, sizes
+    code, kdf: 2, expires_in: $("selExp").value, cf_turnstile_response: cfToken(), burn: $("chkBurn").checked, sizes
   });
   if (init.status !== 200 || !init.json || !init.json.direct) {
     const e = new Error("direct3 init failed"); e.res = init; throw e;
@@ -1490,6 +1491,18 @@ async function doFetch() {
 }
 $("btnFetch").onclick = doFetch;
 
+let turnstileToken = "";
+function cfToken() { return turnstileToken; }
+function setupTurnstile(siteKey) {
+  if (!siteKey) return;
+  const box = $("turnstileBox"); box.style.display = "flex";
+  const sc = document.createElement("script");
+  sc.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
+  sc.onload = () => turnstile.render(box, { sitekey: siteKey,
+    callback: tok => { turnstileToken = tok; },
+    "expired-callback": () => { turnstileToken = ""; } });
+  document.head.appendChild(sc);
+}
 /* server-driven limits (set in the admin panel) */
 fetch("/api/config").then(r => r.json()).then(cfg => {
   if (cfg.max_file_bytes) { maxFileBytes = cfg.max_file_bytes; }
@@ -1497,6 +1510,7 @@ fetch("/api/config").then(r => r.json()).then(cfg => {
   if (cfg.max_files) maxFiles = cfg.max_files;
   renderSizeHint();
   if (cfg.max_text_chars != null) { maxTextChars = cfg.max_text_chars; }
+  if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key);
   if (cfg.uploads_enabled === false) { $("btnSend").disabled = true; $("sendMsg").className = "msg err"; $("sendMsg").textContent = t("uploads_paused"); }
 }).catch(() => {});
 

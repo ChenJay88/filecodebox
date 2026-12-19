@@ -1021,12 +1021,12 @@ async function v3DownloadFile(url, ctSize, key, onProgress) {
           if (r.status === 200) ct = ct.subarray(s, e + 1);
           plainParts[i] = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
           doneBytes += ct.length; onProgress(Math.min(1, doneBytes / ctSize)); ok = true;
-        } catch (err) { lastErr = err; }
+        } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 600 * (tt + 1))); }
       }
       if (!ok) throw lastErr || new Error("v3 download failed");
     }
   }
-  await Promise.all(Array.from({ length: Math.min(V3_PARALLEL, n) }, worker));
+  await Promise.all(Array.from({ length: Math.min(8, n) }, worker));
   // strip pack header from first chunk
   const first = plainParts[0];
   const hlen = new DataView(first.buffer, first.byteOffset).getUint32(0, false);

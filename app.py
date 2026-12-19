@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-文件快递柜 (wjkdg.com) — encrypted file/text transfer.
+文件快递柜 FileCodeBox (filecodebox.com / wjkdg.com) — encrypted file/text transfer.
 
 The server only ever stores ciphertext: encryption/decryption happens in the
 browser with WebCrypto (AES-256-GCM); the key lives in the share link's URL

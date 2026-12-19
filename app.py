@@ -1653,9 +1653,12 @@ def upload_direct_abort():
 
 @app.route("/api/fetch/<code>/url")
 def fetch_direct_url(code):
+    if _pickup_blocked():
+        return jsonify({"error": "too_many_attempts"}), 429
     code = code.upper()
     row = get_item(code)
     if row is None:
+        _pickup_failed()
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410
@@ -1830,9 +1833,12 @@ def upload_direct3_abort():
 
 @app.route("/api/fetch/<code>/urls")
 def fetch_direct_urls(code):
+    if _pickup_blocked():
+        return jsonify({"error": "too_many_attempts"}), 429
     code = code.upper()
     row = get_item(code)
     if row is None:
+        _pickup_failed()
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410
@@ -1843,9 +1849,13 @@ def fetch_direct_urls(code):
         return jsonify({"direct": False})
     try:
         manifest = json.loads(row["files"])
-        urls = [_s3_presign_url(cfg, "GET", f["key"], expires=3600) for f in manifest]
+        urls = [_s3_presign_url(cfg, "GET", f["key"], expires=300 if row["burn"] else 3600) for f in manifest]
         with db() as conn:
             conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
+            if row["burn"]:
+                # burn-after-read: issuing the links consumes the item.
+                # Shorten expiry so cleanup deletes objects soon after.
+                conn.execute("UPDATE items SET expires = ? WHERE code = ?", (int(time.time()) + 600, code))
         return jsonify({"direct": True, "urls": urls,
                         "sizes": [f["size"] for f in manifest], "burn": bool(row["burn"])})
     except StorageError:
@@ -1908,10 +1918,13 @@ def item_info(code):
 
 @app.route("/api/fetch/<code>")
 def fetch(code):
+    if _pickup_blocked():
+        return jsonify({"error": "too_many_attempts"}), 429
     code = code.upper()
     row = get_item(code)
     if row is None:
-        abort(404)
+        _pickup_failed()
+        return jsonify({"error": "not_found"}), 404
     if row == "expired":
         abort(410)
     total = row["size"]

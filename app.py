@@ -1860,22 +1860,21 @@ def fetch_burned(code):
 
 
 
-# pickup brute-force guard: failed code lookups per IP
-_pickup_fails = {}
-_pickup_lock = threading.Lock()
-
+# pickup brute-force guard: failed code lookups per IP (DB, shared by workers)
 def _pickup_blocked():
-    now = time.time()
-    h = client_ip_hash()
-    with _pickup_lock:
-        lst = [t for t in _pickup_fails.get(h, []) if now - t < 600]
-        _pickup_fails[h] = lst
-        return len(lst) >= 20
+    now = int(time.time())
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS pickup_fails (ip_hash TEXT, ts INTEGER)")
+        conn.execute("DELETE FROM pickup_fails WHERE ts < ?", (now - 600,))
+        conn.commit()
+        c = conn.execute("SELECT COUNT(*) AS c FROM pickup_fails WHERE ip_hash = ?", (client_ip_hash(),)).fetchone()["c"]
+    return c >= 20
 
 def _pickup_failed():
-    h = client_ip_hash()
-    with _pickup_lock:
-        _pickup_fails.setdefault(h, []).append(time.time())
+    with db() as conn:
+        conn.execute("CREATE TABLE IF NOT EXISTS pickup_fails (ip_hash TEXT, ts INTEGER)")
+        conn.execute("INSERT INTO pickup_fails (ip_hash, ts) VALUES (?, ?)", (client_ip_hash(), int(time.time())))
+        conn.commit()
 
 @app.route("/api/item/<code>")
 def item_info(code):

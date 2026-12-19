@@ -1003,37 +1003,72 @@ async function v3Upload(files, code, key, onProgress) {
   return done.json;
 }
 async function v3DownloadFile(url, ctSize, key, onProgress) {
-  const n = Math.max(1, Math.ceil(ctSize / (V3_CHUNK + 16)));
-  // fetch base IV + chunks in parallel ranges, decrypt, collect Blob parts
+  const n = Math.max(1, Math.ceil((ctSize - 12) / (V3_CHUNK + 16)));
   const headResp = await fetch(url, { headers: { Range: "bytes=0-11" } });
   if (!headResp.ok) throw new Error("HTTP " + headResp.status);
   const baseIv = new Uint8Array(await headResp.arrayBuffer());
-  const plainParts = new Array(n);
-  let doneBytes = 0, next = 0;
+  async function fetchChunk(i) {
+    const s = 12 + i * (V3_CHUNK + 16) - (i === 0 ? 0 : 12) + (i === 0 ? 0 : 0);
+    // ct layout: 12B IV, then chunk0 ct (plain V3_CHUNK-12 + 16 tag), then V3_CHUNK+16 each
+    const start = i === 0 ? 12 : 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
+    const end = Math.min(ctSize - 1, start + (i === 0 ? V3_CHUNK - 12 + 16 : V3_CHUNK + 16) - 1);
+    let lastErr = null;
+    for (let tt = 0; tt < 3; tt++) {
+      try {
+        const r = await fetch(url, { headers: { Range: "bytes=" + start + "-" + end } });
+        if (r.status !== 206 && !(i === 0 && r.status === 200)) throw new Error("range HTTP " + r.status);
+        let ct = new Uint8Array(await r.arrayBuffer());
+        if (r.status === 200) ct = ct.subarray(start, end + 1);
+        return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
+      } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 600 * (tt + 1))); }
+    }
+    throw lastErr || new Error("v3 download failed");
+  }
+  // first chunk first: get filename, decide streaming for large files
+  const first = await fetchChunk(0);
+  const hlen = new DataView(first.buffer, first.byteOffset).getUint32(0, false);
+  const header = JSON.parse(new TextDecoder().decode(first.slice(4, 4 + hlen)));
+  const headLen = 4 + hlen;
+  let doneBytes = first.length + 16;
+  onProgress(Math.min(1, doneBytes / ctSize));
+  let writable = null;
+  if (ctSize > 200 * 1024 * 1024 && window.showSaveFilePicker) {
+    try {
+      const handle = await showSaveFilePicker({ suggestedName: header.name || "download" });
+      writable = await handle.createWritable();
+    } catch (e) { writable = null; }
+  }
+  const plainParts = writable ? null : new Array(n);
+  if (writable) {
+    await writable.write({ type: "write", position: 0, data: first.slice(headLen) });
+  } else {
+    plainParts[0] = first.slice(headLen);
+  }
+  let next = 1;
   async function worker() {
     while (true) {
       const i = next++; if (i >= n) return;
-      const s = i * (V3_CHUNK + 16) + (i === 0 ? 12 : 0), e = Math.min(ctSize - 1, (i + 1) * (V3_CHUNK + 16) - 1);
-      let lastErr = null, ok = false;
-      for (let tt = 0; tt < 3 && !ok; tt++) {
-        try {
-          const r = await fetch(url, { headers: { Range: "bytes=" + s + "-" + e } });
-          if (r.status !== 206 && !(i === 0 && r.status === 200)) throw new Error("range HTTP " + r.status);
-          let ct = new Uint8Array(await r.arrayBuffer());
-          if (r.status === 200) ct = ct.subarray(s, e + 1);
-          plainParts[i] = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
-          doneBytes += ct.length; onProgress(Math.min(1, doneBytes / ctSize)); ok = true;
-        } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 600 * (tt + 1))); }
+      const plain = await fetchChunk(i);
+      if (writable) {
+        const plainOffset = (V3_CHUNK - 12) + (i - 1) * V3_CHUNK;
+        await writable.write({ type: "write", position: plainOffset - headLen, data: plain });
+      } else {
+        plainParts[i] = plain;
       }
-      if (!ok) throw lastErr || new Error("v3 download failed");
+      doneBytes += plain.length + 16;
+      onProgress(Math.min(1, doneBytes / ctSize));
     }
   }
-  await Promise.all(Array.from({ length: Math.min(8, n) }, worker));
-  // strip pack header from first chunk
-  const first = plainParts[0];
-  const hlen = new DataView(first.buffer, first.byteOffset).getUint32(0, false);
-  const header = JSON.parse(new TextDecoder().decode(first.slice(4, 4 + hlen)));
-  plainParts[0] = first.slice(4 + hlen);
+  try {
+    await Promise.all(Array.from({ length: Math.min(8, Math.max(1, n - 1)) }, worker));
+  } catch (e) {
+    if (writable) { try { await writable.abort(); } catch (_) {} }
+    throw e;
+  }
+  if (writable) {
+    await writable.close();
+    return { header, blob: null, streamed: true, size: ctSize };
+  }
   return { header, blob: new Blob(plainParts, { type: header.type || "application/octet-stream" }) };
 }
 function saveBlob(name, blob) {
@@ -1430,13 +1465,19 @@ async function doFetch() {
       }
       if (entries.length === 1) {
         const en = entries[0];
-        showSingleFile(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob));
-        saveBlob(en.header.name, en.blob);
-        msg.className = "msg ok"; msg.textContent = t("downloaded", { name: en.header.name || "" });
+        if (en.streamed) {
+          showSingleFile(en.header.name, en.size, () => {});
+          msg.className = "msg ok"; msg.textContent = "已保存：" + (en.header.name || "");
+        } else {
+          showSingleFile(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob));
+          saveBlob(en.header.name, en.blob);
+          msg.className = "msg ok"; msg.textContent = t("downloaded", { name: en.header.name || "" });
+        }
       } else {
         const box = $("fileList"); box.innerHTML = "";
         entries.forEach(en => {
-          box.appendChild(makeFileRow(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob)));
+          if (en.streamed) box.appendChild(makeFileRow(en.header.name, en.size, () => {}));
+          else box.appendChild(makeFileRow(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob)));
         });
         const all = document.createElement("button");
         all.className = "btn block"; all.style.marginTop = "8px";
@@ -1444,7 +1485,7 @@ async function doFetch() {
         all.onclick = async () => {
           all.disabled = true;
           for (const en of entries) {
-            saveBlob(en.header.name, en.blob);
+            if (!en.streamed) saveBlob(en.header.name, en.blob);
             await new Promise(r => setTimeout(r, 700));
           }
           all.disabled = false;

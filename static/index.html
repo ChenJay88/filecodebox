@@ -287,6 +287,13 @@
     </div>
   </div>
 
+  <div id="donateBox" style="display:none;text-align:center;margin-top:18px">
+    <div style="font-weight:600;margin-bottom:8px">为爱发电，欢迎打赏支持 ❤</div>
+    <div style="display:flex;gap:16px;justify-content:center;flex-wrap:wrap">
+      <div id="donateWechat" style="display:none"><img id="donateWechatImg" style="width:150px;border-radius:12px" alt="微信打赏"><div style="font-size:13px;margin-top:4px">微信</div></div>
+      <div id="donateAlipay" style="display:none"><img id="donateAlipayImg" style="width:150px;border-radius:12px" alt="支付宝打赏"><div style="font-size:13px;margin-top:4px">支付宝</div></div>
+    </div>
+  </div>
   <div class="feats">
     <div class="feat">
       <div class="fi"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/><rect x="9.2" y="11" width="5.6" height="4.6" rx="1"/><path d="M10.6 11V9.6a1.4 1.4 0 0 1 2.8 0V11"/></svg></div>
@@ -1573,6 +1580,11 @@ fetch("/api/config").then(r => r.json()).then(cfg => {
   renderSizeHint();
   if (cfg.max_text_chars != null) { maxTextChars = cfg.max_text_chars; }
   if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key, cfg.turnstile_appearance);
+  if (cfg.donate_wechat_qr || cfg.donate_alipay_qr) {
+    $("donateBox").style.display = "";
+    if (cfg.donate_wechat_qr) { $("donateWechat").style.display = ""; $("donateWechatImg").src = cfg.donate_wechat_qr; }
+    if (cfg.donate_alipay_qr) { $("donateAlipay").style.display = ""; $("donateAlipayImg").src = cfg.donate_alipay_qr; }
+  }
   if (cfg.uploads_enabled === false) { $("btnSend").disabled = true; $("sendMsg").className = "msg err"; $("sendMsg").textContent = t("uploads_paused"); }
 }).catch(() => {});
 

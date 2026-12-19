@@ -60,7 +60,7 @@ services:
 说明：
 
 - **数据只映射一个文件夹就够**：右边 `/data` 是容器里的数据目录，不要改；左边是 NAS 上的实际位置，改成你自己的路径（上面是飞牛的例子，群晖一般是 `/volume1/docker/filecodebox/data`）。文件夹不存在时启动会自动生成。
-- 上传的文件（密文）存在该文件夹的 `blobs/`，文字和取件记录在 `items.db`，初始后台密码在 `admin-password.txt`，不用再单独映射存文件的地方。备份也只备这一个文件夹。后台存储改成 R2/S3 后文件存云端，本地只剩数据库和临时文件，这个映射仍要保留。
+- 上传的文件（密文）存在该文件夹的 `blobs/`，文字和取件记录在 `items.db`，不用再单独映射存文件的地方。备份也只备这一个文件夹。后台存储改成 R2/S3 后文件存云端，本地只剩数据库和临时文件，这个映射仍要保留。
 - 也可以写相对路径 `./data:/data`，它指 Compose 项目所在文件夹下的 `data`，同样自动生成；写绝对路径的好处是位置固定、好找。
 - **局域网 IP+端口只能打开页面，不能上传取件**：加密靠浏览器 WebCrypto，只在 HTTPS 或 localhost 下可用，`http://192.168.x.x:3003` 点上传会报错。真要用三选一：域名+证书反代（Nginx/Caddy）、Cloudflare Tunnel（不用开端口，隧道域名自带 HTTPS）、Tailscale（`https://机器名.ts.net`，只有自己设备能进）。
 
@@ -85,7 +85,7 @@ DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:ap
 ```
 
 - 前台：`http://localhost:8000`，后台：`http://localhost:8000/admin`。注意纯 Python 监听 **8000**；3003 只是 Docker Compose 映射出来的对外端口。
-- 初始管理员密码在 `./data/admin-password.txt`（首次启动自动生成）。
+- 默认管理员密码 `admin123`，首次登录后必须修改。
 - 临时试跑可以 `DATA_DIR=./data python3 app.py`（同样监听 8000），但那是 Flask 自带服务器，只适合本机测试；长期运行请用上面的 gunicorn。
 - 开机自启 / 崩溃重启可用 systemd 守护（把路径和用户改成自己的）：
 
@@ -141,11 +141,8 @@ server {
 ### 首次启动
 
 1. 打开 `https://你的域名/`，能看到「文件快递柜」前台即部署成功。
-2. 打开 `https://你的域名/admin`，用**初始密码**登录。初始密码在首次启动时自动生成，写在数据目录的 `admin-password.txt` 里：
-   - Compose 部署：`./data/admin-password.txt`
-   - Docker 单命令：`/opt/wjkdg/data/admin-password.txt`
-   - 纯 Python 部署：`$DATA_DIR/admin-password.txt`（按上面示例即 `./data/admin-password.txt`）
-3. 登录后第一时间在后台「修改管理员密码」里改掉它。
+2. 打开 `https://你的域名/admin`，用默认密码 `admin123` 登录。
+3. 首次登录会强制修改密码，改完才能进入后台（改密前后台接口全部锁定）。⚠️ 默认密码是公开的，部署后请立刻登录改掉，不要先把服务公开再慢慢改。
 
 ---
 
@@ -286,7 +283,6 @@ data/
 ├── blobs/              # 本机后端的密文文件
 ├── tmp/                # 上传临时文件与分片会话（自动清理）
 ├── secret_key          # 会话签名密钥
-└── admin-password.txt  # 初始后台密码（改密后此文件不会更新，仍是初始密码；改密后建议删除）
 ```
 
 ### 备份

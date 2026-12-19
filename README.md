@@ -1,4 +1,4 @@
-# 文件快递柜 · wjkdg
+# 文件快递柜 · FileCodeBox
 
 浏览器端加密的文件与文字传输工具：寄件人上传文件或文字，得到一个 6 位取件码；
 取件人凭码取件，或打开取件链接直接下载。服务器只存密文。
@@ -27,9 +27,9 @@
 
 ```yaml
 services:
-  wjkdg:
-    image: ghcr.io/chenjay88/wjkdg:latest
-    container_name: wjkdg
+  filecodebox:
+    image: ghcr.io/chenjay88/filecodebox:latest
+    container_name: filecodebox
     restart: unless-stopped
     ports:
       - "3003:8000"
@@ -47,8 +47,8 @@ services:
 方式二，纯 Python（不用 Docker，Python 3.10+）：
 
 ```bash
-git clone https://github.com/ChenJay88/wjkdg.git
-cd wjkdg
+git clone https://github.com/ChenJay88/filecodebox.git
+cd filecodebox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:app

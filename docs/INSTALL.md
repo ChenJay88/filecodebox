@@ -20,23 +20,56 @@
 
 ## 二、安装部署
 
-### 方式 A：Docker Compose（推荐）
+### 方式 A：Docker Compose（推荐，直接拉预构建镜像）
 
-```bash
-git clone https://github.com/ChenJay88/wjkdg.git
-cd wjkdg
-docker compose up -d --build
+```yaml
+services:
+  filecodebox:
+    image: ghcr.io/chenjay88/filecodebox:latest
+    container_name: filecodebox
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3003:8000"
+    volumes:
+      - ./data:/data
+    environment:
+      - TZ=Asia/Shanghai
 ```
 
-服务监听在 `127.0.0.1:3003`，数据全部在 `./data` 目录里。
+保存为 `docker-compose.yml` 后执行 `docker compose up -d` 即可（amd64/arm64 都有镜像），不用下载源码。
+服务监听在 `127.0.0.1:3003`，数据全部在 `./data` 目录里，前面再套 nginx/Caddy 反代上 HTTPS。
+
+### NAS 上部署（飞牛 / 群晖等）
+
+在 NAS 的 Docker 里用 Compose 创建项目，粘贴下面这段，不用下载源码：
+
+```yaml
+services:
+  filecodebox:
+    image: ghcr.io/chenjay88/filecodebox:latest
+    container_name: filecodebox
+    restart: unless-stopped
+    ports:
+      - "3003:8000"
+    volumes:
+      - /vol1/1000/docker/filecodebox/data:/data
+    environment:
+      - TZ=Asia/Shanghai
+```
+
+说明：
+
+- **数据只映射一个文件夹就够**：右边 `/data` 是容器里的数据目录，不要改；左边是 NAS 上的实际位置，改成你自己的路径（上面是飞牛的例子，群晖一般是 `/volume1/docker/filecodebox/data`）。文件夹不存在时启动会自动生成。
+- 上传的文件（密文）存在该文件夹的 `blobs/`，文字和取件记录在 `items.db`，初始后台密码在 `admin-password.txt`，不用再单独映射存文件的地方。备份也只备这一个文件夹。后台存储改成 R2/S3 后文件存云端，本地只剩数据库和临时文件，这个映射仍要保留。
+- 也可以写相对路径 `./data:/data`，它指 Compose 项目所在文件夹下的 `data`，同样自动生成；写绝对路径的好处是位置固定、好找。
+- **局域网 IP+端口只能打开页面，不能上传取件**：加密靠浏览器 WebCrypto，只在 HTTPS 或 localhost 下可用，`http://192.168.x.x:3003` 点上传会报错。真要用三选一：域名+证书反代（Nginx/Caddy）、Cloudflare Tunnel（不用开端口，隧道域名自带 HTTPS）、Tailscale（`https://机器名.ts.net`，只有自己设备能进）。
 
 ### 方式 B：Docker 单命令
 
 ```bash
-docker build -t wjkdg .
-docker run -d --name wjkdg --restart unless-stopped \
-  -p 127.0.0.1:3003:8000 -v /opt/wjkdg/data:/data \
-  -e TZ=Asia/Shanghai wjkdg:latest
+docker run -d --name filecodebox --restart unless-stopped \
+  -p 127.0.0.1:3003:8000 -v /opt/filecodebox/data:/data \
+  -e TZ=Asia/Shanghai ghcr.io/chenjay88/filecodebox:latest
 ```
 
 ### 方式 C：纯 Python（不用 Docker）
@@ -44,8 +77,8 @@ docker run -d --name wjkdg --restart unless-stopped \
 需要 Python 3.10+。数据目录由环境变量 `DATA_DIR` 指定（不设默认是 `/data`，裸机部署请务必显式指定，否则会写到系统根目录下）：
 
 ```bash
-git clone https://github.com/ChenJay88/wjkdg.git
-cd wjkdg
+git clone https://github.com/ChenJay88/filecodebox.git
+cd filecodebox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
 DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:app

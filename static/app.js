@@ -1056,6 +1056,11 @@ async function doFetch() {
       const rows = uj.urls.map((u, i) => {
         const row = makeFileRow("文件 " + (i + 1), uj.sizes[i], () => {});
         row.querySelector(".download-btn").textContent = "0%";
+        const bar = document.createElement("div");
+        bar.style.cssText = "height:8px;background:#eee;border-radius:4px;margin-top:6px;overflow:hidden";
+        bar.innerHTML = '<div style="height:100%;width:0%;background:#ff5c8a;transition:width .3s"></div>';
+        row.querySelector(".file-info").appendChild(bar);
+        row._bar = bar.firstChild;
         row.querySelector(".download-btn").disabled = true;
         box0.appendChild(row);
         return row;
@@ -1063,6 +1068,7 @@ async function doFetch() {
       for (let i = 0; i < uj.urls.length; i++) {
         const got = await v3DownloadFile(uj.urls[i], uj.sizes[i], key, frac => {
           rows[i].querySelector(".download-btn").textContent = Math.round(frac * 100) + "%";
+          if (rows[i]._bar) rows[i]._bar.style.width = Math.round(frac * 100) + "%";
           msg.textContent = t("fetching", { pct: Math.round((i + frac) / uj.urls.length * 100) });
         });
         rows[i].querySelector(".file-name").textContent = got.header.name || "download";

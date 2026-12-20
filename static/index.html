@@ -1054,11 +1054,9 @@ async function v3DownloadFile(url, ctSize, key, onProgress) {
   let doneBytes = first.length + 16;
   onProgress(Math.min(1, doneBytes / ctSize));
   let writable = null;
-  if (ctSize > 200 * 1024 * 1024 && window.showSaveFilePicker) {
-    try {
-      const handle = await showSaveFilePicker({ suggestedName: header.name || "download" });
-      writable = await handle.createWritable();
-    } catch (e) { writable = null; }
+  if (ctSize > 200 * 1024 * 1024 && window._saveHandle) {
+    try { writable = await window._saveHandle.createWritable(); window._saveHandle = null; }
+    catch (e) { writable = null; }
   }
   const plainParts = writable ? null : new Array(n);
   if (writable) {
@@ -1587,7 +1585,13 @@ async function doFetch() {
   }
   $("btnFetch").disabled = false;
 }
-$("btnFetch").onclick = doFetch;
+$("btnFetch").onclick = async () => {
+  window._saveHandle = null;
+  if (pickMeta && pickMeta.size > 200 * 1024 * 1024 && window.showSaveFilePicker) {
+    try { window._saveHandle = await showSaveFilePicker({ suggestedName: "download" }); } catch (e) {}
+  }
+  doFetch();
+};
 
 let turnstileToken = "";
 function cfToken() { const tok = turnstileToken; turnstileToken = "";

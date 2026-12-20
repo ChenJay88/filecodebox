@@ -1004,9 +1004,9 @@ async function v3Upload(files, code, key, onProgress) {
           else body = ct;
           if (!info.multipart) {
             // single PUT: whole object (small file, one chunk)
-            await putDirect(info.url, new Blob([body]), n => { loaded[ti] = n; report(); });
+            await putDirect(info.url, new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
           } else {
-            etags[tk.fi][tk.i] = await putDirect(info.urls[tk.i], new Blob([body]), n => { loaded[ti] = n; report(); });
+            etags[tk.fi][tk.i] = await putDirect(info.urls[tk.i], new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
           }
           loaded[ti] = body.length; report(); ok = true;
         } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 800 * (tt + 1))); }
@@ -1344,6 +1344,13 @@ async function doLookup(auto) {
   else { $("btnFetch").style.display = ""; $("btnFetch").scrollIntoView({ behavior: "smooth", block: "center" }); }
 }
 $("btnLookup").onclick = () => doLookup(false);
+document.addEventListener("paste", e => {
+  const txt = (e.clipboardData || {}).getData ? e.clipboardData.getData("text") : "";
+  const m = txt.match(/#([A-Za-z0-9]{6})(?:\.([A-Za-z0-9\-_]+))?/);
+  if (m && document.activeElement && document.activeElement.closest && document.activeElement.closest("#pickPanel, .otp")) {
+    e.preventDefault(); setCode(m[1]); legacyKey = m[2] || ""; doLookup(true);
+  }
+});
 $("btnPickReset").onclick = () => {
   pickMeta = null; lastPickStatus = null; legacyKey = null;
   if (location.hash) history.replaceState(null, "", location.pathname + location.search);

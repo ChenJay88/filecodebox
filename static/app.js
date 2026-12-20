@@ -1177,9 +1177,7 @@ $("btnFetch").onclick = async () => {
   window._saveHandle = null; window._saveDir = null;
   if (pickMeta && pickMeta.v3 && pickMeta.size > 200 * 1024 * 1024) {
     try {
-      if (pickMeta.file_count > 1 && window.showDirectoryPicker) {
-        window._saveDir = await showDirectoryPicker();
-      } else if (window.showSaveFilePicker) {
+      if (window.showSaveFilePicker) {
         window._saveHandle = await showSaveFilePicker({ suggestedName: "download" });
       }
     } catch (e) {

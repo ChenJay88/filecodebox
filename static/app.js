@@ -616,9 +616,9 @@ async function v3DownloadFile(url, ctSize, key, onProgress) {
     try { writable = await window._saveHandle.createWritable(); window._saveHandle = null; }
     catch (e) { writable = null; }
   }
-  if (!writable && ctSize > 200 * 1024 * 1024 && window._saveDir) {
+  if (!writable && ctSize > 200 * 1024 * 1024 && window.showSaveFilePicker) {
     try {
-      const fh = await window._saveDir.getFileHandle(header.name || "download", { create: true });
+      const fh = await showSaveFilePicker({ suggestedName: header.name || "download" });
       writable = await fh.createWritable();
     } catch (e) { writable = null; }
   }

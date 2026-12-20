@@ -1052,11 +1052,23 @@ async function doFetch() {
       const uj = ur.ok ? await ur.json() : null;
       if (!uj || !uj.direct) throw new Error(ur.status === 404 ? t("err_not_found") : "direct urls unavailable");
       const entries = [];
+      const box0 = $("fileList"); box0.innerHTML = ""; box0.style.display = "";
+      const rows = uj.urls.map((u, i) => {
+        const row = makeFileRow("文件 " + (i + 1), uj.sizes[i], () => {});
+        row.querySelector(".download-btn").textContent = "0%";
+        row.querySelector(".download-btn").disabled = true;
+        box0.appendChild(row);
+        return row;
+      });
       for (let i = 0; i < uj.urls.length; i++) {
-        msg.textContent = t("fetching", { pct: Math.round(i / uj.urls.length * 100) });
         const got = await v3DownloadFile(uj.urls[i], uj.sizes[i], key, frac => {
+          rows[i].querySelector(".download-btn").textContent = Math.round(frac * 100) + "%";
           msg.textContent = t("fetching", { pct: Math.round((i + frac) / uj.urls.length * 100) });
         });
+        rows[i].querySelector(".file-name").textContent = got.header.name || "download";
+        rows[i].querySelector(".download-btn").textContent = got.streamed ? "已保存" : t("download_btn");
+        rows[i].querySelector(".download-btn").disabled = !!got.streamed;
+        if (!got.streamed) rows[i].querySelector(".download-btn").onclick = () => saveBlob(got.header.name, got.blob);
         entries.push(got);
       }
       if (entries.length === 1) {
@@ -1074,11 +1086,7 @@ async function doFetch() {
           msg.textContent = t("downloaded", { name: en.header.name || "" });
         }
       } else {
-        const box = $("fileList"); box.innerHTML = "";
-        entries.forEach(en => {
-          if (en.streamed) box.appendChild(makeFileRow(en.header.name, en.size, () => {}));
-          else box.appendChild(makeFileRow(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob)));
-        });
+        const box = $("fileList");
         const all = document.createElement("button");
         all.className = "btn block"; all.style.marginTop = "8px";
         all.textContent = t("download_all");

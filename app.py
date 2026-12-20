@@ -1086,8 +1086,9 @@ def security_headers(resp):
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["Content-Security-Policy"] = (
         "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; "
+        "worker-src 'self'; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
-        "connect-src 'self' https:; frame-src https://challenges.cloudflare.com; "
+        "connect-src 'self' https:; frame-src 'self' https://challenges.cloudflare.com; "
         "object-src 'none'; base-uri 'self'; form-action 'self'"
     )
     if request.path.startswith("/static/") or request.path in (
@@ -1096,6 +1097,14 @@ def security_headers(resp):
         "/apple-touch-icon.png",
     ):
         resp.headers["Cache-Control"] = "public, max-age=604800"
+    return resp
+
+
+@app.route("/sw.js")
+def service_worker():
+    resp = send_from_directory(app.static_folder, "sw.js", mimetype="application/javascript")
+    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Service-Worker-Allowed"] = "/"
     return resp
 
 
@@ -1901,7 +1910,12 @@ def fetch_direct_urls(code):
         return jsonify({"direct": False})
     try:
         manifest = json.loads(row["files"])
-        urls = [_s3_presign_url(cfg, "GET", f["key"], expires=300 if row["burn"] else 3600) for f in manifest]
+        ttl = 1800 if row["burn"] else 3600
+        urls = [_s3_presign_url(cfg, "GET", f["key"], expires=ttl) for f in manifest]
+        fallback_urls = None
+        if cfg.get("public_domain"):
+            direct_cfg = dict(cfg, public_domain="")
+            fallback_urls = [_s3_presign_url(direct_cfg, "GET", f["key"], expires=ttl) for f in manifest]
         with db() as conn:
             if row["burn"]:
                 # Burn-after-read: atomically consume on first link issuance so
@@ -1909,14 +1923,17 @@ def fetch_direct_urls(code):
                 cur = conn.execute(
                     "UPDATE items SET downloads = downloads + 1, expires = MIN(expires, ?) "
                     "WHERE code = ? AND downloads = 0",
-                    (int(time.time()) + 360, code),
+                    (int(time.time()) + ttl + 60, code),
                 )
                 if cur.rowcount == 0:
                     return jsonify({"error": "not_found"}), 404
             else:
                 conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
-        return jsonify({"direct": True, "urls": urls,
-                        "sizes": [f["size"] for f in manifest], "burn": bool(row["burn"])})
+        out = {"direct": True, "urls": urls,
+               "sizes": [f["size"] for f in manifest], "burn": bool(row["burn"])}
+        if fallback_urls:
+            out["fallback_urls"] = fallback_urls
+        return jsonify(out)
     except StorageError:
         return jsonify({"direct": False})
 

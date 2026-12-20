@@ -1151,6 +1151,7 @@ $("btnSend").onclick = async () => {
           catch (e3) {
             if (e3.res) throw e3;
             // direct R2 unavailable (CORS/network): fall back to legacy bundle path
+            if (pickedFiles.reduce((a, f) => a + f.size, 0) > 500 * 1024 * 1024) throw new Error("文件较大且直传通道不可用，请换个网络重试。");
             let plainFb;
             if (pickedFiles.length === 1) {
               plainFb = packFile({ name: pickedFiles[0].name, type: pickedFiles[0].type || "application/octet-stream" }, new Uint8Array(await pickedFiles[0].arrayBuffer()));

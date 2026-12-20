@@ -24,7 +24,7 @@
   :focus-visible { outline:3px solid #2EC4B6; outline-offset:2px; }
 
   .header-in { max-width:760px; margin:0 auto; padding:0 16px; height:68px; display:flex; align-items:center; justify-content:space-between; }
-  .logo { font-size:19px; font-weight:900; display:flex; align-items:center; color:#22252D; }
+  .logo { font-size:19px; font-weight:900; display:flex; align-items:center; color:#22252D; text-decoration:none; cursor:pointer; }
   .logo img { border-radius:11px; margin-right:11px; border:2.5px solid #22252D; box-shadow:3px 3px 0 #22252D; transform:rotate(-3deg); background:#FFD93D; }
   .logo .logo-text span { color:#FF6B9D; }
   .lang-wrap { display:flex; align-items:center; gap:6px; background:#fff; border:2.5px solid #22252D; border-radius:999px; padding:2px 6px 2px 13px; min-height:44px; box-shadow:3px 3px 0 #22252D; }
@@ -176,7 +176,7 @@
 <body class="i18n-pending">
 <header>
   <div class="header-in">
-    <div class="logo"><img src="/favicon.svg?v=3" alt="" width="40" height="40"><span class="logo-text" data-i18n-html="logo_html">File<span>Drop</span></span></div>
+    <a class="logo" href="/"><img src="/favicon.svg?v=3" alt="" width="40" height="40"><span class="logo-text" data-i18n-html="logo_html">File<span>Drop</span></span></a>
     <div class="lang-wrap">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#5b7aa5" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg>
       <select id="langSel" aria-label="Language">
@@ -333,6 +333,6 @@
 </footer>
 
 <script src="/static/argon2.js"></script>
-<script src="/static/app.js?v=13"></script>
+<script src="/static/app.js?v=15"></script>
 </body>
 </html>

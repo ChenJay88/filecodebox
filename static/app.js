@@ -1016,7 +1016,7 @@ async function fetchCipher(meta, onProgress) {
 
 async function doFetch() {
   const msg = $("pickMsg");
-  if (/MicroMessenger|QQ\//i.test(navigator.userAgent) && pickMeta && pickMeta.kind === "file") {
+  if (/MicroMessenger|QQ\//i.test(navigator.userAgent) && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) && pickMeta && pickMeta.kind === "file") {
     msg.className = "msg err";
     lastPickStatus = { key: "wechat_block", err: true };
     msg.textContent = t("wechat_block");
@@ -1185,7 +1185,7 @@ async function init() {
     document.body.classList.remove("i18n-pending");
   }
 
-  if (/MicroMessenger|QQ\//i.test(navigator.userAgent)) {
+  if (/MicroMessenger|QQ\//i.test(navigator.userAgent) && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) {
     const bar = document.createElement("div");
     bar.id = "wechatBanner";
     bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;background:#d6336c;color:#fff;padding:14px 16px;font-size:16px;line-height:1.5;text-align:center;font-weight:600";

@@ -613,7 +613,7 @@ async function v3DownloadFile(url, ctSize, key, onProgress) {
   onProgress(Math.min(1, doneBytes / ctSize));
   let writable = null;
   if (ctSize > 200 * 1024 * 1024 && window._saveHandle) {
-    try { writable = await window._saveHandle.createWritable(); window._saveHandle = null; }
+    try { writable = await window._saveHandle.createWritable(); window._saveHandle = (window._saveHandles || []).shift() || null; }
     catch (e) { writable = null; }
   }
   if (!writable && ctSize > 200 * 1024 * 1024 && window.showSaveFilePicker) {
@@ -1174,11 +1174,14 @@ async function doFetch() {
   $("btnFetch").disabled = false;
 }
 $("btnFetch").onclick = async () => {
-  window._saveHandle = null; window._saveDir = null;
+  window._saveHandle = null; window._saveHandles = [];
   if (pickMeta && pickMeta.v3 && pickMeta.size > 200 * 1024 * 1024) {
     try {
       if (window.showSaveFilePicker) {
-        window._saveHandle = await showSaveFilePicker({ suggestedName: "download" });
+        for (let i = 0; i < (pickMeta.file_count || 1); i++) {
+          window._saveHandles.push(await showSaveFilePicker({ suggestedName: "download" + (i ? "-" + (i + 1) : "") }));
+        }
+        window._saveHandle = window._saveHandles.shift();
       }
     } catch (e) {
       if (e && e.name === "AbortError") return;

@@ -369,7 +369,7 @@ const I18N = {
   code_taken_final: "取件码多次重复，请再试一次。",
   err_too_large: "超过大小上限。", err_uploads_disabled: "管理员已暂停上传。",
   err_storage_full: "柜子已满（达到总件数上限），请稍后再试。", err_disk_full: "服务器磁盘空间不足，暂时无法上传，请稍后再试。",
-  too_many_files: "最多同时上传 {count} 个文件。", single_too_big: "单个文件不能超过 {size}。", err_rate_limited: "你今天的上传次数已达上限。", err_ip_bytes: "你今天的上传流量已达上限。", err_captcha: "请先完成人机验证。",
+  too_many_files: "最多同时上传 {count} 个文件。", single_too_big: "单个文件不能超过 {size}。", err_rate_limited: "你今天的上传次数已达上限。", err_ip_bytes: "你今天的上传流量已达上限。", err_captcha: "请先完成人机验证。", err_network: "网络连接失败，请检查网络后重试。",
   err_storage_error: "存储后端出错，请稍后重试或联系管理员。", err_bad_code: "取件码格式不对，请重试。",
   code_incomplete: "取件码是 6 位字母数字，还差 {n} 位。",
   err_not_found: "没有这个取件码，可能输错了，或者已经过期、被取走了。",
@@ -414,7 +414,7 @@ const I18N = {
   copy_manual: "瀏覽器沒放行自動複製，點上面的「複製連結」按鈕發給對方。",
   code_taken_final: "取件碼多次重複，請再試一次。",
   err_too_large: "超過大小上限。", err_uploads_disabled: "管理員已暫停上傳。",
-  err_storage_full: "櫃子已滿（達到總件數上限），請稍後再試。", err_disk_full: "伺服器磁碟空間不足，暫時無法上傳，請稍後再試。", too_many_files: "最多同時上傳 {count} 個檔案。", single_too_big: "單個檔案不能超過 {size}。", err_rate_limited: "你今天的上傳次數已達上限。",
+  err_storage_full: "櫃子已滿（達到總件數上限），請稍後再試。", err_disk_full: "伺服器磁碟空間不足，暫時無法上傳，請稍後再試。", too_many_files: "最多同時上傳 {count} 個檔案。", single_too_big: "單個檔案不能超過 {size}。", err_rate_limited: "你今天的上傳次數已達上限。", err_network: "網路連線失敗，請檢查後重試。", err_captcha: "請先完成人機驗證。", err_ip_bytes: "你今天的上傳流量已達上限。",
   err_storage_error: "儲存後端出錯，請稍後重試或聯絡管理員。", err_bad_code: "取件碼格式不對，請重試。",
   code_incomplete: "取件碼是 6 位字母數字，還差 {n} 位。",
   err_not_found: "沒有這個取件碼，可能輸錯了，或者已經過期、被取走了。",
@@ -459,7 +459,7 @@ const I18N = {
   copy_manual: "The browser blocked auto-copy; use the Copy link button above.",
   code_taken_final: "Codes kept colliding, please try again.",
   err_too_large: "Exceeds the size limit.", err_uploads_disabled: "Uploads are paused by the admin.",
-  err_storage_full: "The locker is full (item limit reached). Please try later.", err_disk_full: "Server disk space is low; uploads are paused. Please try later.", too_many_files: "At most {count} files at once.", single_too_big: "A single file cannot exceed {size}.", err_rate_limited: "You have reached today's upload limit.", err_ip_bytes: "You have reached today's upload traffic limit.", err_captcha: "Please complete the human check first.",
+  err_storage_full: "The locker is full (item limit reached). Please try later.", err_disk_full: "Server disk space is low; uploads are paused. Please try later.", too_many_files: "At most {count} files at once.", single_too_big: "A single file cannot exceed {size}.", err_rate_limited: "You have reached today's upload limit.", err_ip_bytes: "You have reached today's upload traffic limit.", err_captcha: "Please complete the human check first.", err_network: "Network connection failed. Please check and retry.",
   err_storage_error: "Storage backend error. Please retry later or contact the admin.", err_bad_code: "Invalid code format, please retry.",
   code_incomplete: "The code is 6 letters/digits — {n} more to go.",
   err_not_found: "No such code. It may be mistyped, expired, or already picked up.",
@@ -797,7 +797,7 @@ const CHUNK_SIZE = 4 * 1024 * 1024, UP_PARALLEL = 4;
 
 function postJSON(url, obj) {
   return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(obj) })
-    .then(async r => ({ status: r.status, json: await r.json().catch(() => null) }));
+    .then(async r => { const j = await r.json().catch(() => null); if (j && j.upload_ticket) window._uploadTicket = j.upload_ticket; return { status: r.status, json: j }; });
 }
 
 function sendPart(uploadId, index, slice, onPartProgress) {
@@ -844,7 +844,7 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
   try {
     const init = await postJSON("/api/upload/direct/init", {
       kind, code, kdf: window._sendKdf || 2,
-      expires_in: $("selExp").value, cf_turnstile_response: cfToken(),
+      expires_in: $("selExp").value, cf_turnstile_response: cfToken(), upload_ticket: window._uploadTicket || "",
       burn: $("chkBurn").checked,
       total_size: total
     });
@@ -900,7 +900,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
   const chunks = Math.max(1, Math.ceil(total / CHUNK_SIZE));
   const init = await postJSON("/api/upload/init", {
     kind, code, kdf: window._sendKdf || 2,
-    expires_in: $("selExp").value, cf_turnstile_response: cfToken(),
+    expires_in: $("selExp").value, cf_turnstile_response: cfToken(), upload_ticket: window._uploadTicket || "",
     burn: $("chkBurn").checked,
     total_size: total, chunks
   });
@@ -971,7 +971,7 @@ async function v3Upload(files, code, key, onProgress) {
   const sizes = files.map(v3CtSize);
   const totalCt = sizes.reduce((a, b) => a + b, 0);
   const init = await postJSON("/api/upload/direct3/init", {
-    code, kdf: window._sendKdf || 2, expires_in: $("selExp").value, cf_turnstile_response: cfToken(), burn: $("chkBurn").checked, sizes
+    code, kdf: window._sendKdf || 2, expires_in: $("selExp").value, cf_turnstile_response: cfToken(), upload_ticket: window._uploadTicket || "", burn: $("chkBurn").checked, sizes
   });
   if (init.status !== 200 || !init.json || !init.json.direct) {
     const e = new Error("direct3 init failed"); e.res = init; throw e;
@@ -1137,7 +1137,7 @@ $("btnSend").onclick = async () => {
     for (let attempt = 0; attempt < 5 && !done; attempt++) {
       const code = genCode();
       const strong = $("chkStrong").checked;
-      const secret = strong ? Array.from(crypto.getRandomValues(new Uint8Array(12)), b => "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"[b % 55]).join("") : "";
+      const secret = strong ? (() => { const A = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"; let o = ""; while (o.length < 12) { for (const b of crypto.getRandomValues(new Uint8Array(24))) { if (b < 220 && o.length < 12) o += A[b % 55]; } } return o; })() : "";
       window._sendKdf = strong ? 3 : 2;
       msg.textContent = t("encrypting");
       const key = await deriveKeyArgon2(strong ? code + "." + secret : code);
@@ -1183,7 +1183,7 @@ $("btnSend").onclick = async () => {
     $("sendResult").style.display = "block";
     let copied = false;
     try {
-      await navigator.clipboard.writeText(t("share_text", { link, code: done.code }));
+      await navigator.clipboard.writeText(done.secret ? "我用文件快递柜给你寄了文件（高强度加密，必须用完整链接取件）：" + link : t("share_text", { link, code: done.code }));
       copied = true;
     } catch (e) {}
     msg.className = "msg ok";

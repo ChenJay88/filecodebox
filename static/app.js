@@ -1155,7 +1155,7 @@ async function doFetch() {
     }
     if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
   } catch (e) {
-    msg.className = "msg err"; msg.textContent = t("fetch_failed", { msg: e.message });
+    msg.className = "msg err"; msg.textContent = t("fetch_failed", { msg: (e.name ? e.name + ": " : "") + (e.message || String(e)) });
   }
   $("btnFetch").disabled = false;
 }

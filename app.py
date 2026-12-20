@@ -1077,6 +1077,10 @@ def security_headers(resp):
     return resp
 
 
+@app.route("/robots.txt")
+def robots():
+    return app.response_class("User-agent: *\nDisallow: /api/\nDisallow: /admin\n", mimetype="text/plain")
+
 @app.route("/")
 def index():
     return send_from_directory(app.static_folder, "index.html")
@@ -1158,7 +1162,7 @@ def upload():
         # ciphertext is ~1x the UTF-8 text; allow 3 bytes/char + overhead
         max_bytes = min(max_bytes, setting_int("max_text_chars", 200000) * 3 + 4096)
 
-    err = _turnstile_error(request.form.get("cf_turnstile_response", ""))
+    err = _turnstile_error(request.form.get("cf_turnstile_response", ""), request.form.get("upload_ticket", ""))
     if err:
         return err
     ip_hash = client_ip_hash()
@@ -1259,7 +1263,27 @@ def _disk_guard_error(total_size, already_on_disk=0):
     return None
 
 
-def _turnstile_error(token):
+def _upload_ticket():
+    exp = int(time.time()) + 600
+    msg = f"{client_ip_hash()}.{exp}".encode()
+    sig = hmac.new(app.secret_key if isinstance(app.secret_key, bytes) else str(app.secret_key).encode(), msg, hashlib.sha256).hexdigest()
+    return f"{exp}.{sig}"
+
+def _ticket_ok(ticket):
+    try:
+        exp_s, sig = str(ticket).split(".", 1)
+        exp = int(exp_s)
+    except Exception:
+        return False
+    if exp < int(time.time()):
+        return False
+    msg = f"{client_ip_hash()}.{exp}".encode()
+    want = hmac.new(app.secret_key if isinstance(app.secret_key, bytes) else str(app.secret_key).encode(), msg, hashlib.sha256).hexdigest()
+    return hmac.compare_digest(sig, want)
+
+def _turnstile_error(token, ticket=""):
+    if ticket and _ticket_ok(ticket):
+        return None
     """Cloudflare Turnstile human check. Disabled unless both keys are set."""
     site = get_setting("turnstile_site_key")
     secret = get_setting("turnstile_secret_key")
@@ -1368,7 +1392,7 @@ def upload_init():
         err = _validate_code(requested_code)
         if err:
             return err
-    err = _turnstile_error(data.get("cf_turnstile_response", ""))
+    err = _turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
     if err:
         return err
     ip_hash = client_ip_hash()
@@ -1391,7 +1415,7 @@ def upload_init():
     }
     with open(os.path.join(sdir, "meta.json"), "w") as fh:
         json.dump(meta, fh)
-    return jsonify({"upload_id": upload_id})
+    return jsonify({"upload_id": upload_id, "upload_ticket": _upload_ticket()})
 
 
 @app.route("/api/upload/part", methods=["POST"])
@@ -1524,7 +1548,7 @@ def upload_direct_init():
         err = _validate_code(requested_code)
         if err:
             return err
-    err = _turnstile_error(data.get("cf_turnstile_response", ""))
+    err = _turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
     if err:
         return err
     ip_hash = client_ip_hash()
@@ -1545,7 +1569,7 @@ def upload_direct_init():
             }
             with open(_direct_meta_path(session_id), "w") as fh:
                 json.dump(meta, fh)
-            return jsonify({"direct": True, "session_id": session_id, "multipart": False, "url": put_url})
+            return jsonify({"direct": True, "session_id": session_id, "upload_ticket": _upload_ticket(), "multipart": False, "url": put_url})
         else:
             part_size = max(8 * 1024 * 1024, (total_size + 999) // 1000)
             num_parts = (total_size + part_size - 1) // part_size
@@ -1568,7 +1592,7 @@ def upload_direct_init():
             with open(_direct_meta_path(session_id), "w") as fh:
                 json.dump(meta, fh)
             return jsonify({
-                "direct": True, "session_id": session_id, "multipart": True,
+                "direct": True, "session_id": session_id, "upload_ticket": _upload_ticket(), "multipart": True,
                 "part_size": part_size, "urls": urls,
             })
     except StorageError:
@@ -1714,7 +1738,7 @@ def upload_direct3_init():
         err = _validate_code(requested_code)
         if err:
             return err
-    err = _turnstile_error(data.get("cf_turnstile_response", ""))
+    err = _turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
     if err:
         return err
     ip_hash = client_ip_hash()
@@ -1758,7 +1782,7 @@ def upload_direct3_init():
             "ip_hash": ip_hash, "files": files_meta, "created": int(time.time()), "v3": True}
     with open(_direct_meta_path(session_id), "w") as fh:
         json.dump(meta, fh)
-    return jsonify({"direct": True, "session_id": session_id, "files": out_files})
+    return jsonify({"direct": True, "session_id": session_id, "upload_ticket": _upload_ticket(), "files": out_files})
 
 
 @app.route("/api/upload/direct3/complete", methods=["POST"])
@@ -1870,9 +1894,14 @@ def fetch_direct_urls(code):
 
 @app.route("/api/fetch/<code>/burned", methods=["POST"])
 def fetch_burned(code):
+    if _pickup_blocked():
+        return jsonify({"error": "too_many_attempts"}), 429
     code = code.upper()
     row = get_item(code)
-    if row is None or row == "expired":
+    if row is None:
+        _pickup_failed()
+        return jsonify({"error": "not_found"}), 404
+    if row == "expired":
         return jsonify({"ok": True})
     if row["burn"]:
         delete_item(code)

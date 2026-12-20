@@ -1,19 +1,20 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
-<title>文件快递柜</title>
+<title>FileDrop</title>
 <link rel="icon" href="/favicon.svg?v=3" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=3" sizes="16x16 32x32 48x48">
 <link rel="icon" href="/static/favicon-32.png?v=3" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3">
-<meta name="description" content="加密文件与文字传输：浏览器端加密，取件码取件；高强度加密模式下密钥只在链接里。">
+<meta name="description" content="Encrypted file and text transfer in your browser with pickup codes and optional strong link-key encryption.">
 <style>
   * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html { -webkit-text-size-adjust:100%; overflow-x:hidden; }
   body { font-family:-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; background:#FFFBF0; color:#22252D; font-size:14px; -webkit-font-smoothing:antialiased; position:relative; overflow-x:hidden; min-height:100vh; min-height:100dvh; }
-  header, .hero, main, footer { position:relative; z-index:1; }
+  body.i18n-pending header, body.i18n-pending .hero, body.i18n-pending main, body.i18n-pending footer { opacity:0; }
+  header, .hero, main, footer { position:relative; z-index:1; transition:opacity .08s; }
   a { color:#FF6B9D; }
   button, input, select, textarea { font-family:inherit; }
   button, select { -webkit-appearance:none; appearance:none; }
@@ -25,7 +26,7 @@
   .header-in { max-width:760px; margin:0 auto; padding:0 16px; height:68px; display:flex; align-items:center; justify-content:space-between; }
   .logo { font-size:19px; font-weight:900; display:flex; align-items:center; color:#22252D; }
   .logo img { border-radius:11px; margin-right:11px; border:2.5px solid #22252D; box-shadow:3px 3px 0 #22252D; transform:rotate(-3deg); background:#FFD93D; }
-  .logo span { color:#FF6B9D; }
+  .logo .logo-text span { color:#FF6B9D; }
   .lang-wrap { display:flex; align-items:center; gap:6px; background:#fff; border:2.5px solid #22252D; border-radius:999px; padding:2px 6px 2px 13px; min-height:44px; box-shadow:3px 3px 0 #22252D; }
   .lang-wrap svg { flex:none; }
   .lang-wrap svg * { stroke:#22252D; }
@@ -86,7 +87,7 @@
   .msg.err { color:#E11D48; } .msg.ok { color:#0E9F7E; }
 
   .result { display:none; border-top:2.5px dashed #E8E2D2; margin-top:22px; padding-top:20px; }
-  .ok-line { display:flex; align-items:center; gap:8px; color:#0E9F7E; font-weight:900; font-size:15px; margin-bottom:4px; }
+  .ok-line { display:flex; align-items:center; gap:8px; color:#0E9F7E; font-weight:900; font-size:15px; margin-bottom:10px; }
   .ok-line svg * { stroke:#0E9F7E; }
   .code-cells { display:flex; gap:8px; justify-content:center; margin:18px 0 8px; }
   .code-cells span { width:48px; height:58px; border:2.5px solid #22252D; background:#FFF3D6; border-radius:13px; display:flex; align-items:center; justify-content:center; font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; font-size:26px; font-weight:900; color:#22252D; box-shadow:3px 3px 0 #22252D; }
@@ -172,10 +173,10 @@
   }
 </style>
 </head>
-<body>
+<body class="i18n-pending">
 <header>
   <div class="header-in">
-    <div class="logo"><img src="/favicon.svg" alt="" width="40" height="40">文件<span>快递柜</span></div>
+    <div class="logo"><img src="/favicon.svg?v=3" alt="" width="40" height="40"><span class="logo-text" data-i18n-html="logo_html">File<span>Drop</span></span></div>
     <div class="lang-wrap">
       <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="#5b7aa5" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c2.5 2.6 3.9 5.7 3.9 9S14.5 18.4 12 21c-2.5-2.6-3.9-5.7-3.9-9S9.5 5.6 12 3z"/></svg>
       <select id="langSel" aria-label="Language">
@@ -191,62 +192,62 @@
 
 <div class="hero">
   <div class="hero-in">
-    <span class="sticker s1" data-i18n="feat1_d">端到端加密保护</span><span class="sticker s2" data-i18n="feat3_t">免注册</span>
-    <h1 data-i18n-html="hero_h1">传文件<em>不用加好友</em></h1>
-    <p data-i18n="hero_p">上传 → 拿到 6 位取件码 → 对方凭码取件</p>
+    <span class="sticker s1" data-i18n="feat1_d">Browser-side encryption</span><span class="sticker s2" data-i18n="feat3_t">No sign-up</span>
+    <h1 data-i18n-html="hero_h1">Send files, <em>no friending needed</em></h1>
+    <p data-i18n="hero_p">Upload → get a 6-character pickup code → they pick it up with the code</p>
   </div>
 </div>
 
 <main>
   <div class="card">
     <div class="tabs">
-      <div class="tab active" id="tabSend" data-i18n="tab_send">寄 件</div>
-      <div class="tab" id="tabPick" data-i18n="tab_pick">取 件</div>
+      <div class="tab active" id="tabSend" data-i18n="tab_send">Send</div>
+      <div class="tab" id="tabPick" data-i18n="tab_pick">Pick up</div>
     </div>
 
     <!-- SEND -->
     <div class="panel" id="panelSend">
       <div class="seg">
-        <button id="segFile" class="active" data-i18n="seg_file">文件</button>
-        <button id="segText" data-i18n="seg_text">文字</button>
+        <button id="segFile" class="active" data-i18n="seg_file">File</button>
+        <button id="segText" data-i18n="seg_text">Text</button>
       </div>
 
       <div id="fileBox">
         <div class="drop" id="drop">
           <div id="dropHint">
             <div class="up-ic"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M12 16V4m0 0l-4 4m4-4l4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></div>
-            <span data-i18n="drop_hint">点击或拖放文件</span><br><span style="font-size:12.5px" id="sizeHint">支持多文件打包</span>
+            <span data-i18n="drop_hint">Click or drop files here</span><br><span style="font-size:12.5px" id="sizeHint"></span>
           </div>
           <div id="filePicked" style="display:none">
             <div class="fname" id="fileName"></div>
             <div class="fmeta" id="fileMeta"></div>
-            <span class="rm" id="fileRemove" data-i18n="remove_file">移除重选</span>
+            <span class="rm" id="fileRemove" data-i18n="remove_file">Remove</span>
           </div>
         </div>
         <input type="file" id="fileInput" multiple style="display:none">
       </div>
 
       <div id="textBox" style="display:none">
-        <textarea id="textInput" rows="6" data-i18n-ph="text_ph" placeholder="把要传的文字粘贴到这里。文字会在你的浏览器里加密后再上传。"></textarea>
+        <textarea id="textInput" rows="6" data-i18n-ph="text_ph" placeholder=""></textarea>
       </div>
 
       <div class="opts">
-        <span><span data-i18n="exp_label">有效期</span>
+        <span><span data-i18n="exp_label">Expires in</span>
           <select id="selExp">
-            <option value="3600" data-i18n="exp_1h">1 小时</option>
-            <option value="86400" selected data-i18n="exp_1d">1 天</option>
-            <option value="604800" data-i18n="exp_7d">7 天</option>
-            <option value="2592000" data-i18n="exp_30d">30 天</option>
+            <option value="3600" data-i18n="exp_1h">1 hour</option>
+            <option value="86400" selected data-i18n="exp_1d">1 day</option>
+            <option value="604800" data-i18n="exp_7d">7 days</option>
+            <option value="2592000" data-i18n="exp_30d">30 days</option>
           </select>
         </span>
-        <label><input type="checkbox" id="chkStrong"> <span title="密钥只在链接里，服务器解不开；取件须用完整链接">高强度加密</span></label>
-        <label><input type="checkbox" id="chkBurn"> <span data-i18n="burn_label">阅后即焚</span></label>
+        <label><input type="checkbox" id="chkStrong"> <span data-i18n="strong_label" data-i18n-title="strong_title">Strong encryption</span></label>
+        <label><input type="checkbox" id="chkBurn"> <span data-i18n="burn_label">Burn after reading</span></label>
       </div>
 
       <div id="turnstileBox" style="display:none;justify-content:center;margin:10px 0"></div>
       <div style="display:flex;gap:10px">
-        <button class="btn cta sticky" id="btnSend" style="flex:1" data-i18n="btn_send">加密并生成取件码</button>
-        <button class="btn grey" id="btnReset" data-i18n="btn_again">再寄一件</button>
+        <button class="btn cta sticky" id="btnSend" style="flex:1" data-i18n="btn_send">Encrypt &amp; get pickup code</button>
+        <button class="btn grey" id="btnReset" data-i18n="btn_again">Send another</button>
       </div>
       <div class="progress" id="progWrap"><i id="progBar"></i></div>
       <div class="msg" id="sendMsg"></div>
@@ -254,14 +255,16 @@
       <div class="result" id="sendResult">
         <div class="ok-line">
           <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="#15803d" stroke-width="2.4" stroke-linecap="round"><circle cx="12" cy="12" r="10" stroke-width="2"/><path d="M8 12.5l2.6 2.6L16 9.5"/></svg>
-          <span data-i18n="ok_line">寄件成功，把取件码发给对方</span>
+          <span id="okLineText" data-i18n="ok_line">Sent</span>
         </div>
-        <div class="code-cells" id="outCode"></div>
-        <div class="code-label" data-i18n="code_label">取 件 码</div>
-        <div class="field"><input id="outLink" readonly><button data-copy="outLink" data-i18n="copy_link">复制链接</button></div>
+        <div id="outCodeWrap">
+          <div class="code-cells" id="outCode"></div>
+          <div class="code-label" data-i18n="code_label">PICKUP CODE</div>
+        </div>
+        <div class="field"><input id="outLink" readonly><button data-copy="outLink" data-i18n="copy_link">Copy link</button></div>
         <p class="note" id="outNote"></p>
-        <p class="note" data-i18n="result_note">上传成功后会自动把链接和取件码复制到剪贴板（浏览器拦下时点上面的复制按钮）。对方点开链接就能直接下载，也可以只凭取件码在本页「取件」里输码取件。取件码就是钥匙，别发到公开场合。</p>
-        <div style="margin-top:12px"><button class="btn grey" id="btnAgain" data-i18n="btn_again">再寄一件</button></div>
+        <p class="note" id="resultNote" data-i18n="result_note"></p>
+        <div style="margin-top:12px"><button class="btn grey" id="btnAgain" data-i18n="btn_again">Send another</button></div>
       </div>
     </div>
 
@@ -277,1369 +280,59 @@
       </div>
       <input type="hidden" id="inCode">
       <div style="display:flex;gap:10px">
-        <button class="btn cta" id="btnLookup" style="flex:1" data-i18n="btn_lookup">查 询</button>
-        <button class="btn grey" id="btnPickReset" data-i18n="btn_reset">重置</button>
+        <button class="btn cta" id="btnLookup" style="flex:1" data-i18n="btn_lookup">Look up</button>
+        <button class="btn grey" id="btnPickReset" data-i18n="btn_reset">Reset</button>
       </div>
       <div class="info-line" id="pickInfo"></div>
       <div class="msg" id="pickMsg"></div>
-      <button class="btn cta block" id="btnFetch" style="display:none" data-i18n="btn_fetch">取回并解密</button>
+      <button class="btn cta block" id="btnFetch" style="display:none" data-i18n="btn_fetch">Fetch &amp; decrypt</button>
       <div id="fileList" style="display:none; margin-top:12px"></div>
       <textarea id="textOut" rows="7" readonly></textarea>
       <div id="textOutBtns" style="display:none; margin-top:10px">
-        <button class="btn grey" data-copy="textOut" data-i18n="copy_text">复制文字</button>
+        <button class="btn grey" data-copy="textOut" data-i18n="copy_text">Copy text</button>
       </div>
-      <button class="btn grey block" id="btnReplySend" style="margin-top:14px">我也要寄件 →</button>
-      <p class="note" style="margin-top:14px" data-i18n="pick_note">通过取件链接打开本页时会自动取件：文件会直接开始下载，文字会直接显示出来。</p>
+      <button class="btn grey block" id="btnReplySend" style="margin-top:14px" data-i18n="btn_reply_send">Send files too →</button>
+      <p class="note" style="margin-top:14px" data-i18n="pick_note"></p>
     </div>
   </div>
 
-  <button id="donateBtn" style="display:none;position:fixed;right:16px;bottom:20px;z-index:999;background:#d6336c;color:#fff;border:none;border-radius:999px;padding:10px 18px;font-size:15px;font-weight:600;box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer">❤ 打赏</button>
+  <button id="donateBtn" style="display:none;position:fixed;right:16px;bottom:20px;z-index:999;background:#d6336c;color:#fff;border:none;border-radius:999px;padding:10px 18px;font-size:15px;font-weight:600;box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer" data-i18n="donate_btn">❤ Donate</button>
   <div id="donateModal" style="display:none;position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.55);align-items:center;justify-content:center">
     <div style="background:#fff;border-radius:16px;padding:22px;text-align:center;width:min(94vw,520px);max-height:88vh;overflow-y:auto;box-sizing:border-box">
-      <div style="font-weight:700;font-size:17px;margin-bottom:6px">为爱发电，欢迎打赏支持 ❤</div>
-      <div style="font-size:13px;color:#666;margin-bottom:14px">服务器和存储都是自费，感谢支持</div>
+      <div style="font-weight:700;font-size:17px;margin-bottom:6px" data-i18n="donate_title">Support this free service ❤</div>
+      <div style="font-size:13px;color:#666;margin-bottom:14px" data-i18n="donate_sub"></div>
       <div style="display:flex;gap:16px;justify-content:center;flex-wrap:wrap">
-        <div id="donateWechat" style="display:none"><img id="donateWechatImg" style="width:220px;max-width:42vw;height:auto;border-radius:12px;display:block;cursor:zoom-in" alt="微信打赏" onclick="window.open(this.src)"><div style="font-size:13px;margin-top:4px">微信</div></div>
-        <div id="donateAlipay" style="display:none"><img id="donateAlipayImg" style="width:220px;max-width:42vw;height:auto;border-radius:12px;display:block;cursor:zoom-in" alt="支付宝打赏" onclick="window.open(this.src)"><div style="font-size:13px;margin-top:4px">支付宝</div></div>
+        <div id="donateWechat" style="display:none"><img id="donateWechatImg" style="width:220px;max-width:42vw;height:auto;border-radius:12px;display:block;cursor:zoom-in" alt="WeChat Pay"><div style="font-size:13px;margin-top:4px" data-i18n="donate_wechat">WeChat Pay</div></div>
+        <div id="donateAlipay" style="display:none"><img id="donateAlipayImg" style="width:220px;max-width:42vw;height:auto;border-radius:12px;display:block;cursor:zoom-in" alt="Alipay"><div style="font-size:13px;margin-top:4px" data-i18n="donate_alipay">Alipay</div></div>
       </div>
-      <button id="donateClose" class="btn grey" style="margin-top:16px">关闭</button>
+      <button id="donateClose" class="btn grey" style="margin-top:16px" data-i18n="donate_close">Close</button>
     </div>
   </div>
   <div class="feats">
     <div class="feat">
       <div class="fi"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l7 3v5c0 4.5-3 8.5-7 10-4-1.5-7-5.5-7-10V6z"/><rect x="9.2" y="11" width="5.6" height="4.6" rx="1"/><path d="M10.6 11V9.6a1.4 1.4 0 0 1 2.8 0V11"/></svg></div>
-      <b data-i18n="feat1_t">加密</b><span data-i18n="feat1_d">端到端加密保护</span>
+      <b data-i18n="feat1_t">Encrypted</b><span data-i18n="feat1_d">Browser-side encryption</span>
     </div>
     <div class="feat">
       <div class="fi"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 3"/></svg></div>
-      <b data-i18n="feat2_t">限时</b><span data-i18n="feat2_d">自动过期清理</span>
+      <b data-i18n="feat2_t">Time-limited</b><span data-i18n="feat2_d">Auto-expires and cleans up</span>
     </div>
     <div class="feat">
       <div class="fi"><svg width="21" height="21" viewBox="0 0 24 24" fill="none" stroke="#2563eb" stroke-width="1.9" stroke-linecap="round"><circle cx="12" cy="8" r="4"/><path d="M4.5 20.5c1.4-3.4 4.2-5 7.5-5s6.1 1.6 7.5 5"/></svg></div>
-      <b data-i18n="feat3_t">免注册</b><span data-i18n="feat3_d">无需登录即可使用</span>
+      <b data-i18n="feat3_t">No sign-up</b><span data-i18n="feat3_d">Use it without an account</span>
     </div>
   </div>
 </main>
 
 <footer>
   <div class="footer-in">
-    <span data-i18n="footer_left">文件快递柜 · 服务器只存密文</span>
-    <a class="tg-link" href="https://t.me/+MStr3JeVwaA1Yjgy" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.9 4.6 19 19.3c-.2 1-.8 1.2-1.6.8l-4.5-3.3-2.2 2.1c-.2.2-.4.4-.9.4l.3-4.6 8.4-7.6c.4-.3-.1-.5-.6-.2L7.6 13.5 3.1 12.1c-1-.3-1-1 .2-1.4l17.4-6.7c.8-.3 1.5.2 1.2.6z"/></svg><span data-i18n="footer_tg">加入 Telegram 频道</span></a>
-    <span data-i18n="footer_line">wjkdg.com / filecodebox.com · 安全 · 快速 · 免费</span>
+    <span data-i18n="footer_left">Secure File Drop</span>
+    <a class="tg-link" href="https://t.me/+MStr3JeVwaA1Yjgy" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.9 4.6 19 19.3c-.2 1-.8 1.2-1.6.8l-4.5-3.3-2.2 2.1c-.2.2-.4.4-.9.4l.3-4.6 8.4-7.6c.4-.3-.1-.5-.6-.2L7.6 13.5 3.1 12.1c-1-.3-1-1 .2-1.4l17.4-6.7c.8-.3 1.5.2 1.2.6z"/></svg><span data-i18n="footer_tg">Join Telegram channel</span></a>
+    <span data-i18n="footer_line">wjkdg.com / filecodebox.com · Secure · Fast · Free</span>
   </div>
 </footer>
 
 <script src="/static/argon2.js"></script>
-<script>
-"use strict";
-const $ = id => document.getElementById(id);
-const MAX_FILE = 10 * 1024 * 1024 * 1024; // fallback until /api/config answers; matches backend default
-let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
-
-/* ---------- i18n ---------- */
-const I18N = {
-"zh-CN": {
-  title: "文件快递柜",
-  hero_h1: "传文件<em>不用加好友</em>",
-  hero_p: "上传 → 拿到 6 位取件码 → 对方凭码取件",
-  feat1_t: "加密", feat1_d: "浏览器端加密",
-  feat2_t: "限时", feat2_d: "自动过期清理",
-  feat3_t: "免注册", feat3_d: "无需登录即可使用",
-  tab_send: "寄 件", tab_pick: "取 件", seg_file: "文件", seg_text: "文字",
-  drop_hint: "点击或拖放文件", size_hint: "单个最大 {single} · 总量最大 {size} · 最多 {count} 个", remove_file: "移除重选",
-  text_ph: "把要传的文字粘贴到这里。文字会在你的浏览器里加密后再上传。",
-  exp_label: "有效期", exp_1h: "1 小时", exp_1d: "1 天", exp_7d: "7 天", exp_30d: "30 天",
-  burn_label: "阅后即焚", btn_send: "加密并生成取件码",
-  ok_line: "寄件成功，把取件码发给对方", code_label: "取 件 码", copy_link: "复制链接", copied: "已复制",
-  result_note: "上传成功后会自动把链接和取件码复制到剪贴板（浏览器拦下时点上面的复制按钮）。对方点开链接就能直接下载，也可以只凭取件码在本页「取件」里输码取件。取件码就是钥匙，别发到公开场合。",
-  btn_again: "再寄一件", btn_reset: "重置", btn_lookup: "查 询", btn_fetch: "取件下载", copy_text: "复制文字",
-  pick_note: "通过取件链接打开本页时会自动取件：文件会直接开始下载，文字会直接显示出来。",
-  how1_t: "加密", how1_d: "内容先在你的浏览器里加密，服务器只存密文。勾选高强度加密后，密钥只在链接里，连服务器也解不开。",
-  how2_t: "传输", how2_d: "密文分片、多连接并行上传，长距离线路也尽量跑满；服务器只保存密文。",
-  how3_t: "清理", how3_d: "到期自动删除；阅后即焚的件被取走一次后立即销毁，不留副本。",
-  footer_left: "文件快递柜 · 服务器只存密文", footer_tg: "加入 Telegram 频道", footer_line: "wjkdg.com / filecodebox.com · 安全 · 快速 · 免费",
-  need_file: "先选一个文件。", file_too_big: "文件超过 {size} 上限。",
-  need_text: "先输入要传的文字。", text_too_long: "文字超过 {n} 字上限。",
-  read_fail: "读取内容失败：{msg}", encrypting: "正在准备文件…",
-  uploading: "正在上传文件… {pct}%", fetching: "正在下载… {pct}%", fetching_plain: "正在下载…",
-  decrypting: "正在解密…",
-  upload_failed_http: "上传失败（HTTP {status}），请重试。", network_error: "网络错误，上传失败，请重试。",
-  auto_copied: "链接和取件码已自动复制到剪贴板，直接粘贴发给对方就行。",
-  copy_manual: "浏览器没放行自动复制，点上面的「复制链接」按钮发给对方。",
-  code_taken_final: "取件码多次重复，请再试一次。",
-  err_too_large: "超过大小上限。", err_uploads_disabled: "管理员已暂停上传。",
-  err_storage_full: "柜子已满（达到总件数上限），请稍后再试。", err_disk_full: "服务器磁盘空间不足，暂时无法上传，请稍后再试。",
-  too_many_files: "最多同时上传 {count} 个文件。", single_too_big: "单个文件不能超过 {size}。", err_rate_limited: "你今天的上传次数已达上限。", err_ip_bytes: "你今天的上传流量已达上限。", err_captcha: "请先完成人机验证。", err_network: "网络连接失败，请检查网络后重试。",
-  err_storage_error: "存储后端出错，请稍后重试或联系管理员。", err_bad_code: "取件码格式不对，请重试。",
-  code_incomplete: "取件码是 6 位字母数字，还差 {n} 位。",
-  err_not_found: "没有这个取件码，可能输错了，或者已经过期、被取走了。",
-  err_expired: "这件已经过期，被清理掉了。", err_lookup_http: "查询失败（HTTP {status}）。",
-  info_line: "类型：<b>{type}</b> · 大小：<b>{size}</b> · 到期：<b>{time}</b>",
-  type_file: "文件", type_text: "文字",
-  burn_warn: "阅后即焚：取回后这件就会销毁，只能取这一次。",
-  legacy_note: "这件是旧版分享，密钥在完整链接里，请通过原链接打开本页取件。",
-  decrypt_failed: "解密失败：取件码不对，或者数据不完整。",
-  downloaded: "开始下载：{name}", decrypted_text: "已解密，内容在下面。", bundle_ready: "共 {n} 个文件，点「一键下载全部」或逐个下载：", download_all_zip: "打包下载全部（zip）", download_all: "一键下载全部", download_btn: "下载", file_ready: "点「下载」保存文件：",
-  fetch_failed: "取回失败：{msg}", uploads_paused: "管理员已暂停上传。",
-  share_text: "文件快递柜取件链接：{link} 取件码：{code}（点开链接可直接下载，也可在取件页输入取件码）",
-  out_note: "有效期至 {time}；{tail}", out_note_burn: "阅后即焚，被取走一次后立即销毁", out_note_multi: "有效期内可多次取件"
-},
-"zh-TW": {
-  title: "文件快遞櫃",
-  hero_h1: "傳檔案，<em>不用加好友</em>",
-  hero_p: "上傳 → 拿到 6 位取件碼 → 對方憑碼取件",
-  feat1_t: "加密", feat1_d: "端到端加密保護",
-  feat2_t: "限時", feat2_d: "自動過期清理",
-  feat3_t: "免註冊", feat3_d: "無需登入即可使用",
-  tab_send: "寄 件", tab_pick: "取 件", seg_file: "檔案", seg_text: "文字",
-  drop_hint: "點擊或拖放檔案", size_hint: "單個最大 {single} · 總量最大 {size} · 最多 {count} 個", remove_file: "移除重選",
-  text_ph: "把要傳的文字貼到這裡。文字會在你的瀏覽器裡加密後再上傳。",
-  exp_label: "有效期", exp_1h: "1 小時", exp_1d: "1 天", exp_7d: "7 天", exp_30d: "30 天",
-  burn_label: "閱後即焚（取走一次就銷毀）", btn_send: "加密並產生取件碼",
-  ok_line: "寄件成功，把取件碼發給對方", code_label: "取 件 碼", copy_link: "複製連結", copied: "已複製",
-  result_note: "上傳成功後會自動把連結和取件碼複製到剪貼簿（瀏覽器攔下時點上面的複製按鈕）。對方點開連結就能直接下載，也可以只憑取件碼在本頁「取件」裡輸碼取件。取件碼就是鑰匙，別發到公開場合。",
-  btn_again: "再寄一件", btn_reset: "重置", btn_lookup: "查 詢", btn_fetch: "取回並解密", copy_text: "複製文字",
-  pick_note: "透過取件連結打開本頁時會自動取件：檔案會直接開始下載，文字會直接顯示出來。",
-  how1_t: "加密", how1_d: "內容先在你的瀏覽器裡加密，金鑰由取件碼派生；伺服器只存密文，解不開內容。",
-  how2_t: "傳輸", how2_d: "密文分片、多連線並行上傳，長距離線路也盡量跑滿；伺服器只保存密文。",
-  how3_t: "清理", how3_d: "到期自動刪除；閱後即焚的件被取走一次後立即銷毀，不留副本。",
-  footer_left: "文件快遞櫃 · 伺服器只存密文", footer_tg: "加入 Telegram 頻道", footer_line: "wjkdg.com / filecodebox.com · 安全 · 快速 · 免費",
-  need_file: "先選一個檔案。", file_too_big: "檔案超過 {size} 上限。",
-  need_text: "先輸入要傳的文字。", text_too_long: "文字超過 {n} 字上限。",
-  read_fail: "讀取內容失敗：{msg}", encrypting: "正在准备文件…",
-  uploading: "正在上傳密文… {pct}%", fetching: "正在下载… {pct}%", fetching_plain: "正在下载…",
-  decrypting: "正在解密…",
-  upload_failed_http: "上傳失敗（HTTP {status}），請重試。", network_error: "網路錯誤，上傳失敗，請重試。",
-  auto_copied: "連結和取件碼已自動複製到剪貼簿，直接貼上發給對方就行。",
-  copy_manual: "瀏覽器沒放行自動複製，點上面的「複製連結」按鈕發給對方。",
-  code_taken_final: "取件碼多次重複，請再試一次。",
-  err_too_large: "超過大小上限。", err_uploads_disabled: "管理員已暫停上傳。",
-  err_storage_full: "櫃子已滿（達到總件數上限），請稍後再試。", err_disk_full: "伺服器磁碟空間不足，暫時無法上傳，請稍後再試。", too_many_files: "最多同時上傳 {count} 個檔案。", single_too_big: "單個檔案不能超過 {size}。", err_rate_limited: "你今天的上傳次數已達上限。", err_network: "網路連線失敗，請檢查後重試。", err_captcha: "請先完成人機驗證。", err_ip_bytes: "你今天的上傳流量已達上限。",
-  err_storage_error: "儲存後端出錯，請稍後重試或聯絡管理員。", err_bad_code: "取件碼格式不對，請重試。",
-  code_incomplete: "取件碼是 6 位字母數字，還差 {n} 位。",
-  err_not_found: "沒有這個取件碼，可能輸錯了，或者已經過期、被取走了。",
-  err_expired: "這件已經過期，被清理掉了。", err_lookup_http: "查詢失敗（HTTP {status}）。",
-  info_line: "類型：<b>{type}</b> · 大小：<b>{size}</b> · 到期：<b>{time}</b>",
-  type_file: "檔案", type_text: "文字",
-  burn_warn: "閱後即焚：取回後這件就會銷毀，只能取這一次。",
-  legacy_note: "這件是舊版分享，金鑰在完整連結裡，請透過原連結打開本頁取件。",
-  decrypt_failed: "解密失敗：取件碼不對，或者資料不完整。",
-  downloaded: "已解密並開始下載：{name}", decrypted_text: "已解密，內容在下面。", bundle_ready: "已解密，共 {n} 個檔案，點每個檔案後面的「下載」逐個下載原檔案：", download_all_zip: "打包下載全部（zip）", download_all: "一鍵下載全部", download_btn: "下載", file_ready: "已解密，點「下載」儲存檔案：",
-  fetch_failed: "取回失敗：{msg}", uploads_paused: "管理員已暫停上傳。",
-  share_text: "文件快遞櫃取件連結：{link} 取件碼：{code}（點開連結可直接下載，也可在取件頁輸入取件碼）",
-  out_note: "有效期至 {time}；{tail}", out_note_burn: "閱後即焚，被取走一次後立即銷毀", out_note_multi: "有效期內可多次取件"
-},
-"en": {
-  title: "Secure File Drop",
-  hero_h1: "Send files, <em>no friending needed</em>",
-  hero_p: "Upload → get a 6-character pickup code → they pick it up with the code",
-  feat1_t: "Encrypted", feat1_d: "End-to-end encryption",
-  feat2_t: "Time-limited", feat2_d: "Auto-expires and cleans up",
-  feat3_t: "No sign-up", feat3_d: "Use it without an account",
-  tab_send: "Send", tab_pick: "Pick up", seg_file: "File", seg_text: "Text",
-  drop_hint: "Click or drop files here", size_hint: "Max {single} per file · {size} total · up to {count} files", remove_file: "Remove",
-  text_ph: "Paste the text you want to send. It is encrypted in your browser before upload.",
-  exp_label: "Expires in", exp_1h: "1 hour", exp_1d: "1 day", exp_7d: "7 days", exp_30d: "30 days",
-  burn_label: "Burn after reading (deleted after one pickup)", btn_send: "Encrypt & get pickup code",
-  ok_line: "Sent — share the pickup code", code_label: "PICKUP CODE", copy_link: "Copy link", copied: "Copied",
-  result_note: "The link and code are copied to your clipboard automatically (if the browser blocks that, use the copy button above). The recipient opens the link to download directly, or enters the code on the Pick up tab. The code is the key — don't post it publicly.",
-  btn_again: "Send another", btn_reset: "Reset", btn_lookup: "Look up", btn_fetch: "Fetch & decrypt", copy_text: "Copy text",
-  pick_note: "Opening a pickup link fetches automatically: files start downloading, text is shown right away.",
-  how1_t: "Encrypt", how1_d: "Content is encrypted in your browser, with the key derived from the pickup code. The server stores ciphertext only and cannot decrypt it.",
-  how2_t: "Transfer", how2_d: "Ciphertext is uploaded in chunks over parallel connections to make the most of long-distance links; the server stores ciphertext only.",
-  how3_t: "Clean up", how3_d: "Expired items are deleted automatically; burn-after-reading items are destroyed after the first pickup, no copies kept.",
-  footer_left: "Secure File Drop · the server stores ciphertext only", footer_tg: "Join Telegram channel", footer_line: "wjkdg.com / filecodebox.com · Secure · Fast · Free",
-  need_file: "Choose a file first.", file_too_big: "File exceeds the {size} limit.",
-  need_text: "Enter the text to send first.", text_too_long: "Text exceeds the {n}-character limit.",
-  read_fail: "Could not read the content: {msg}", encrypting: "Encrypting…",
-  uploading: "Uploading ciphertext… {pct}%", fetching: "Fetching ciphertext… {pct}%", fetching_plain: "Fetching ciphertext…",
-  decrypting: "Decrypting…",
-  upload_failed_http: "Upload failed (HTTP {status}), please retry.", network_error: "Network error, upload failed. Please retry.",
-  auto_copied: "Link and code copied to the clipboard — just paste and send.",
-  copy_manual: "The browser blocked auto-copy; use the Copy link button above.",
-  code_taken_final: "Codes kept colliding, please try again.",
-  err_too_large: "Exceeds the size limit.", err_uploads_disabled: "Uploads are paused by the admin.",
-  err_storage_full: "The locker is full (item limit reached). Please try later.", err_disk_full: "Server disk space is low; uploads are paused. Please try later.", too_many_files: "At most {count} files at once.", single_too_big: "A single file cannot exceed {size}.", err_rate_limited: "You have reached today's upload limit.", err_ip_bytes: "You have reached today's upload traffic limit.", err_captcha: "Please complete the human check first.", err_network: "Network connection failed. Please check and retry.",
-  err_storage_error: "Storage backend error. Please retry later or contact the admin.", err_bad_code: "Invalid code format, please retry.",
-  code_incomplete: "The code is 6 letters/digits — {n} more to go.",
-  err_not_found: "No such code. It may be mistyped, expired, or already picked up.",
-  err_expired: "This item has expired and was cleaned up.", err_lookup_http: "Lookup failed (HTTP {status}).",
-  info_line: "Type: <b>{type}</b> · Size: <b>{size}</b> · Expires: <b>{time}</b>",
-  type_file: "File", type_text: "Text",
-  burn_warn: "Burn after reading: this item is destroyed once fetched — one pickup only.",
-  legacy_note: "This is a legacy share; the key is in the full link. Please open this page through the original link.",
-  decrypt_failed: "Decryption failed: wrong code, or the data is incomplete.",
-  downloaded: "Decrypted, downloading: {name}", decrypted_text: "Decrypted — the content is below.", bundle_ready: "Decrypted — {n} files. Tap Download next to each file to save it:", download_all_zip: "Download all as zip", download_all: "Download all", download_btn: "Download", file_ready: "Decrypted — tap Download to save the file:",
-  fetch_failed: "Fetch failed: {msg}", uploads_paused: "Uploads are paused by the admin.",
-  share_text: "Pickup link: {link} Code: {code} (open the link to download directly, or enter the code on the pickup page)",
-  out_note: "Valid until {time}; {tail}", out_note_burn: "burn after reading — destroyed after one pickup", out_note_multi: "can be picked up multiple times before expiry"
-},
-"ja": {
-  title: "ファイル宅配ボックス",
-  hero_h1: "ファイル送信、<em>友だち追加不要</em>",
-  hero_p: "アップロード → 6桁の受取コード → コードで受け取り",
-  feat1_t: "暗号化", feat1_d: "エンドツーエンド暗号化",
-  feat2_t: "期限付き", feat2_d: "期限切れで自動削除",
-  feat3_t: "登録不要", feat3_d: "ログインなしで使える",
-  tab_send: "送る", tab_pick: "受け取る", seg_file: "ファイル", seg_text: "テキスト",
-  drop_hint: "クリックまたはドラッグ＆ドロップ", size_hint: "1ファイル最大 {single} · 合計最大 {size} · 最大{count}個", remove_file: "削除して選び直す",
-  text_ph: "送りたいテキストを貼り付けてください。ブラウザで暗号化してからアップロードされます。",
-  exp_label: "有効期限", exp_1h: "1時間", exp_1d: "1日", exp_7d: "7日", exp_30d: "30日",
-  burn_label: "読み取り後消去（1回の受取で消去）", btn_send: "暗号化して受取コードを発行",
-  ok_line: "送信完了。受取コードを相手に伝えてください", code_label: "受 取 コ ー ド", copy_link: "リンクをコピー", copied: "コピー済み",
-  result_note: "リンクと受取コードは自動でクリップボードにコピーされます（ブラウザに止められた場合は上のコピーボタンを使ってください）。相手はリンクを開けばそのままダウンロードでき、受取コードだけでも「受け取る」タブから取得できます。コードは鍵そのものです。公開しないでください。",
-  btn_again: "もう1件送る", btn_reset: "リセット", btn_lookup: "照会", btn_fetch: "取得して復号", copy_text: "テキストをコピー",
-  pick_note: "受取リンクから開くと自動で取得します。ファイルはダウンロードが始まり、テキストはそのまま表示されます。",
-  how1_t: "暗号化", how1_d: "内容はブラウザで暗号化され、鍵は受取コードから生成されます。サーバーは暗号文だけを保存し、復号できません。",
-  how2_t: "転送", how2_d: "暗号文は分割し複数接続で並行アップロード。長距離回線でも速度を出しやすくし、サーバーは暗号文だけを保存します。",
-  how3_t: "消去", how3_d: "期限切れは自動削除。読み取り後消去のものは1回の受取で消去され、コピーは残りません。",
-  footer_left: "ファイル宅配ボックス · サーバーは暗号文のみ保存", footer_tg: "Telegram チャンネルに参加", footer_line: "wjkdg.com / filecodebox.com · 安全 · 高速 · 無料",
-  need_file: "まずファイルを選んでください。", file_too_big: "ファイルが {size} の上限を超えています。",
-  need_text: "まず送るテキストを入力してください。", text_too_long: "テキストが {n} 文字の上限を超えています。",
-  read_fail: "内容の読み取りに失敗しました：{msg}", encrypting: "暗号化しています…",
-  uploading: "暗号文をアップロード中… {pct}%", fetching: "暗号文を取得中… {pct}%", fetching_plain: "暗号文を取得中…",
-  decrypting: "復号しています…",
-  upload_failed_http: "アップロードに失敗しました（HTTP {status}）。もう一度お試しください。", network_error: "ネットワークエラーでアップロードに失敗しました。もう一度お試しください。",
-  auto_copied: "リンクと受取コードをクリップボードにコピーしました。そのまま貼って送ってください。",
-  copy_manual: "自動コピーがブラウザに止められました。上の「リンクをコピー」ボタンを使ってください。",
-  code_taken_final: "コードが何度も重複しました。もう一度お試しください。",
-  err_too_large: "サイズ上限を超えています。", err_uploads_disabled: "管理者がアップロードを停止しています。",
-  err_storage_full: "ボックスが満杯です（件数上限）。しばらくしてからお試しください。", err_disk_full: "サーバーの空き容量不足のため、現在アップロードできません。", too_many_files: "同時にアップロードできるのは{count}個までです。", single_too_big: "1ファイルは {size} を超えられません。", err_rate_limited: "本日のアップロード上限に達しました。",
-  err_storage_error: "ストレージバックエンドのエラーです。後ほど再試行するか管理者に連絡してください。", err_bad_code: "受取コードの形式が正しくありません。",
-  code_incomplete: "受取コードは英数字6桁です。あと {n} 桁です。",
-  err_not_found: "その受取コードは見つかりません。入力ミス、期限切れ、または取得済みの可能性があります。",
-  err_expired: "このアイテムは期限切れで削除されました。", err_lookup_http: "照会に失敗しました（HTTP {status}）。",
-  info_line: "種類：<b>{type}</b> · サイズ：<b>{size}</b> · 期限：<b>{time}</b>",
-  type_file: "ファイル", type_text: "テキスト",
-  burn_warn: "読み取り後消去：取得するとこのアイテムは消去されます。取得は1回だけです。",
-  legacy_note: "これは旧形式の共有です。鍵は完全なリンクの中にあります。元のリンクからこのページを開いてください。",
-  decrypt_failed: "復号に失敗しました。受取コードが違うか、データが不完全です。",
-  downloaded: "復号しました。ダウンロード中：{name}", decrypted_text: "復号しました。内容は下にあります。", bundle_ready: "復号しました。全{n}ファイル。各ファイルの「ダウンロード」で個別に保存できます：", download_all_zip: "すべてzipでダウンロード", download_btn: "ダウンロード", file_ready: "復号しました。「ダウンロード」で保存できます：",
-  fetch_failed: "取得に失敗しました：{msg}", uploads_paused: "管理者がアップロードを停止しています。",
-  share_text: "受取リンク：{link} 受取コード：{code}（リンクを開けば直接ダウンロードできます。受取ページでコード入力も可）",
-  out_note: "有効期限 {time}；{tail}", out_note_burn: "読み取り後消去：1回の受取で消去されます", out_note_multi: "期限内なら何度でも取得できます"
-},
-"ko": {
-  title: "파일 택배함",
-  hero_h1: "파일 전송, <em>친구 추가 없이</em>",
-  hero_p: "업로드 → 6자리 수령 코드 받기 → 코드로 수령",
-  feat1_t: "암호화", feat1_d: "종단간 암호화 보호",
-  feat2_t: "기간 제한", feat2_d: "만료 시 자동 삭제",
-  feat3_t: "가입 불필요", feat3_d: "로그인 없이 바로 사용",
-  tab_send: "보내기", tab_pick: "받기", seg_file: "파일", seg_text: "텍스트",
-  drop_hint: "클릭하거나 파일을 끌어다 놓으세요", size_hint: "파일당 최대 {single} · 총 최대 {size} · 최대 {count}개", remove_file: "제거하고 다시 선택",
-  text_ph: "보낼 텍스트를 붙여 넣으세요. 브라우저에서 암호화된 뒤 업로드됩니다.",
-  exp_label: "유효 기간", exp_1h: "1시간", exp_1d: "1일", exp_7d: "7일", exp_30d: "30일",
-  burn_label: "읽은 뒤 삭제 (한 번 받으면 삭제됨)", btn_send: "암호화하고 수령 코드 만들기",
-  ok_line: "보내기 완료, 수령 코드를 상대방에게 전하세요", code_label: "수 령 코 드", copy_link: "링크 복사", copied: "복사됨",
-  result_note: "업로드가 끝나면 링크와 수령 코드가 클립보드에 자동 복사됩니다(브라우저가 막으면 위의 복사 버튼을 누르세요). 상대방은 링크를 열면 바로 다운로드할 수 있고, 코드만으로도 이 페이지의 '받기'에서 입력해 받을 수 있습니다. 코드는 열쇠이니 공개된 곳에 올리지 마세요.",
-  btn_again: "하나 더 보내기", btn_reset: "초기화", btn_lookup: "조회", btn_fetch: "받아서 복호화", copy_text: "텍스트 복사",
-  pick_note: "수령 링크로 열면 자동으로 받아옵니다. 파일은 다운로드가 시작되고, 텍스트는 바로 표시됩니다.",
-  how1_t: "암호화", how1_d: "내용은 브라우저에서 암호화되며, 키는 수령 코드에서 파생됩니다. 서버는 암호문만 저장하며 복호화할 수 없습니다.",
-  how2_t: "전송", how2_d: "암호문을 조각내어 여러 연결로 병렬 업로드해 장거리 회선에서도 속도를 확보합니다. 서버는 암호문만 저장합니다.",
-  how3_t: "정리", how3_d: "만료되면 자동 삭제됩니다. 읽은 뒤 삭제 항목은 한 번 받으면 즉시 삭제되며 사본이 남지 않습니다.",
-  footer_left: "파일 택배함 · 서버는 암호문만 저장합니다", footer_tg: "Telegram 채널 참여", footer_line: "wjkdg.com / filecodebox.com · 안전 · 빠름 · 무료",
-  need_file: "먼저 파일을 선택하세요.", file_too_big: "파일이 {size} 제한을 초과했습니다.",
-  need_text: "먼저 보낼 텍스트를 입력하세요.", text_too_long: "텍스트가 {n}자 제한을 초과했습니다.",
-  read_fail: "내용을 읽지 못했습니다: {msg}", encrypting: "암호화 중…",
-  uploading: "암호문 업로드 중… {pct}%", fetching: "암호문 받는 중… {pct}%", fetching_plain: "암호문 받는 중…",
-  decrypting: "복호화 중…",
-  upload_failed_http: "업로드 실패(HTTP {status}). 다시 시도하세요.", network_error: "네트워크 오류로 업로드에 실패했습니다. 다시 시도하세요.",
-  auto_copied: "링크와 수령 코드가 클립보드에 복사되었습니다. 그대로 붙여 넣어 보내세요.",
-  copy_manual: "브라우저가 자동 복사를 막았습니다. 위의 '링크 복사' 버튼을 사용하세요.",
-  code_taken_final: "코드가 여러 번 중복되었습니다. 다시 시도하세요.",
-  err_too_large: "크기 제한을 초과했습니다.", err_uploads_disabled: "관리자가 업로드를 중지했습니다.",
-  err_storage_full: "택배함이 가득 찼습니다(전체 개수 제한). 나중에 다시 시도하세요.", err_disk_full: "서버 디스크 공간이 부족해 업로드할 수 없습니다. 나중에 다시 시도하세요.", too_many_files: "한 번에 최대 {count}개까지 업로드할 수 있습니다.", single_too_big: "파일 하나는 {size}를 초과할 수 없습니다.", err_rate_limited: "오늘의 업로드 횟수 제한에 도달했습니다.",
-  err_storage_error: "스토리지 백엔드 오류입니다. 나중에 다시 시도하거나 관리자에게 문의하세요.", err_bad_code: "코드 형식이 올바르지 않습니다. 다시 시도하세요.",
-  code_incomplete: "수령 코드는 영문/숫자 6자리입니다. {n}자리 남았습니다.",
-  err_not_found: "그런 수령 코드가 없습니다. 잘못 입력했거나, 만료되었거나, 이미 받아 갔을 수 있습니다.",
-  err_expired: "이 항목은 만료되어 삭제되었습니다.", err_lookup_http: "조회 실패(HTTP {status}).",
-  info_line: "종류: <b>{type}</b> · 크기: <b>{size}</b> · 만료: <b>{time}</b>",
-  type_file: "파일", type_text: "텍스트",
-  burn_warn: "읽은 뒤 삭제: 받으면 이 항목은 삭제됩니다. 한 번만 받을 수 있습니다.",
-  legacy_note: "이것은 구형 공유입니다. 키가 전체 링크 안에 있으니 원래 링크로 이 페이지를 여세요.",
-  decrypt_failed: "복호화 실패: 코드가 틀렸거나 데이터가 완전하지 않습니다.",
-  downloaded: "복호화 완료, 다운로드 중: {name}", decrypted_text: "복호화되었습니다. 내용이 아래에 있습니다.", bundle_ready: "복호화 완료, 파일 {n}개. 각 파일 뒤의 다운로드 버튼으로 하나씩 저장하세요:", download_all_zip: "모두 zip으로 다운로드", download_btn: "다운로드", file_ready: "복호화 완료. 다운로드 버튼으로 저장하세요:",
-  fetch_failed: "받기 실패: {msg}", uploads_paused: "관리자가 업로드를 중지했습니다.",
-  share_text: "수령 링크: {link} 수령 코드: {code}(링크를 열면 바로 다운로드되며, 받기 페이지에서 코드를 입력해도 됩니다)",
-  out_note: "{time}까지 유효; {tail}", out_note_burn: "읽은 뒤 삭제: 한 번 받으면 삭제됩니다", out_note_multi: "유효 기간 내 여러 번 받을 수 있습니다"
-}
-};
-const LANG_NAMES = { "zh-CN": "简体中文", "zh-TW": "繁體中文", "en": "English", "ja": "日本語", "ko": "한국어" };
-function detectLang() {
-  const saved = localStorage.getItem("wjkdg-lang");
-  if (saved && I18N[saved]) return saved;
-  const n = (navigator.language || "zh-CN").toLowerCase();
-  if (n.startsWith("zh-tw") || n.startsWith("zh-hk") || n.startsWith("zh-mo")) return "zh-TW";
-  if (n.startsWith("zh")) return "zh-CN";
-  if (n.startsWith("ja")) return "ja";
-  if (n.startsWith("ko")) return "ko";
-  return "en";
-}
-let lang = detectLang();
-function t(key, vars) {
-  let s = (I18N[lang] && I18N[lang][key]) || I18N["zh-CN"][key] || key;
-  if (vars) for (const k in vars) s = s.split("{" + k + "}").join(String(vars[k]));
-  return s;
-}
-let lastResult = null, lastSendStatusKey = null, lastPickStatus = null;
-function fmtLimit(bytes) {
-  const mb = Math.round(bytes / 1048576);
-  if (mb >= 1024) {
-    const gb = mb / 1024;
-    return (Number.isInteger(gb) ? gb : Number(gb.toFixed(2))) + " GB";
-  }
-  return mb + " MB";
-}
-function renderSizeHint() { $("sizeHint").textContent = t("size_hint", { count: maxFiles, single: fmtLimit(maxSingleBytes), size: fmtLimit(maxFileBytes) }); }
-function renderOutNote() {
-  if (!lastResult) return;
-  $("outNote").textContent = t("out_note", { time: fmtTime(lastResult.expires_at), tail: lastResult.burn ? t("out_note_burn") : t("out_note_multi") });
-}
-function applyLang() {
-  document.documentElement.lang = lang;
-  document.title = t("title");
-  document.querySelectorAll("[data-i18n]").forEach(el => { el.textContent = t(el.getAttribute("data-i18n")); });
-  document.querySelectorAll("[data-i18n-html]").forEach(el => { el.innerHTML = t(el.getAttribute("data-i18n-html")); });
-  document.querySelectorAll("[data-i18n-ph]").forEach(el => { el.placeholder = t(el.getAttribute("data-i18n-ph")); });
-  $("langSel").value = lang;
-  renderSizeHint();
-  renderOutNote();
-  if (pickMeta) renderPickInfo();
-  if (lastSendStatusKey && $("sendResult").style.display !== "none") {
-    $("sendMsg").className = "msg ok";
-    $("sendMsg").textContent = t(lastSendStatusKey);
-  }
-  if (lastPickStatus) {
-    $("pickMsg").className = "msg ok";
-    $("pickMsg").textContent = t(lastPickStatus.key, lastPickStatus.vars);
-  }
-}
-$("langSel").addEventListener("change", () => {
-  lang = $("langSel").value;
-  localStorage.setItem("wjkdg-lang", lang);
-  applyLang();
-});
-
-/* ---------- crypto helpers (also exercised by the Node roundtrip test) ---------- */
-const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
-function genCode() {
-  let out = "";
-  while (out.length < 6) {
-    const a = new Uint8Array(12);
-    crypto.getRandomValues(a);
-    for (const b of a) { if (b < 248 && out.length < 6) out += CODE_ALPHABET[b % CODE_ALPHABET.length]; }
-  }
-  return out;
-}
-async function deriveKeyFromCode(code) {
-  const enc = new TextEncoder();
-  const base = await crypto.subtle.importKey("raw", enc.encode(code), "PBKDF2", false, ["deriveKey"]);
-  return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt: enc.encode("wjkdg.com:" + code), iterations: 600000, hash: "SHA-256" },
-    base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
-}
-async function deriveKeyArgon2(code) {
-  const res = await argon2.hash({
-    pass: code, salt: "wjkdg.com:" + code,
-    time: 3, mem: 65536, hashLen: 32, parallelism: 1,
-    type: argon2.ArgonType.Argon2id
-  });
-  return crypto.subtle.importKey("raw", res.hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
-}
-async function encryptWithKey(key, plain) {
-  const iv = crypto.getRandomValues(new Uint8Array(12));
-  const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain));
-  const blob = new Uint8Array(iv.length + ct.length);
-  blob.set(iv); blob.set(ct, iv.length);
-  return blob;
-}
-async function decryptWithKey(key, blob) {
-  const iv = blob.slice(0, 12);
-  const ct = blob.slice(12);
-  return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct));
-}
-function b64urlDecode(str) {
-  str = str.replace(/-/g, "+").replace(/_/g, "/");
-  while (str.length % 4) str += "=";
-  const bin = atob(str);
-  const out = new Uint8Array(bin.length);
-  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
-  return out;
-}
-/* legacy items (pre code-derived keys) carry a random key in the link */
-async function decryptBytes(blob, keyB64) {
-  const raw = b64urlDecode(keyB64);
-  const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["decrypt"]);
-  return decryptWithKey(key, blob);
-}
-function packFile(headerObj, fileBytes) {
-  const header = new TextEncoder().encode(JSON.stringify(headerObj));
-  const out = new Uint8Array(4 + header.length + fileBytes.length);
-  new DataView(out.buffer).setUint32(0, header.length, false);
-  out.set(header, 4);
-  out.set(fileBytes, 4 + header.length);
-  return out;
-}
-function unpackFile(plain) {
-  const n = new DataView(plain.buffer, plain.byteOffset).getUint32(0, false);
-  const header = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + n)));
-  return { header, bytes: plain.slice(4 + n) };
-}
-/* ---------- end crypto helpers ---------- */
-
-function fmtSize(n) {
-  if (n < 1024) return n + " B";
-  if (n < 1024 * 1024) return (n / 1024).toFixed(1) + " KB";
-  if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(2) + " MB";
-  return (n / 1024 / 1024 / 1024).toFixed(2) + " GB";
-}
-function fmtTime(ts) {
-  const d = new Date(ts * 1000);
-  return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0") +
-    " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0");
-}
-const ERR_KEYS = {
-  too_large: "err_too_large",
-  uploads_disabled: "err_uploads_disabled",
-  storage_full: "err_storage_full",
-  disk_full: "err_disk_full",
-  rate_limited: "err_rate_limited", ip_bytes_limited: "err_ip_bytes", captcha_required: "err_captcha", captcha_failed: "err_captcha",
-  storage_error: "err_storage_error",
-  bad_code: "err_bad_code"
-};
-
-/* tabs */
-function showTab(pick) {
-  $("tabSend").classList.toggle("active", !pick);
-  $("tabPick").classList.toggle("active", pick);
-  $("panelSend").style.display = pick ? "none" : "";
-  $("panelPick").style.display = pick ? "" : "none";
-}
-$("tabSend").onclick = () => showTab(false);
-$("tabPick").onclick = () => showTab(true);
-$("btnReplySend").onclick = () => { history.replaceState(null, "", location.pathname); showTab(false); window.scrollTo({top:0,behavior:"smooth"}); };
-
-/* send mode */
-let mode = "file";
-$("segFile").onclick = () => { mode = "file"; $("segFile").classList.add("active"); $("segText").classList.remove("active"); $("fileBox").style.display = ""; $("textBox").style.display = "none"; };
-$("segText").onclick = () => { mode = "text"; $("segText").classList.add("active"); $("segFile").classList.remove("active"); $("textBox").style.display = ""; $("fileBox").style.display = "none"; };
-
-/* file picking */
-let pickedFiles = [];
-const drop = $("drop"), fileInput = $("fileInput");
-drop.onclick = e => { if (e.target.id !== "fileRemove") fileInput.click(); };
-fileInput.onchange = () => { if (fileInput.files.length) setFiles([...fileInput.files]); };
-["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
-["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
-drop.addEventListener("drop", e => { if (e.dataTransfer.files.length) setFiles([...e.dataTransfer.files]); });
-$("fileRemove").onclick = e => { e.stopPropagation(); clearFile(); };
-function setFiles(fs) {
-  pickedFiles = fs;
-  const total = fs.reduce((a, f) => a + f.size, 0);
-  $("fileName").textContent = fs.length === 1 ? fs[0].name : fs.map(f => f.name).join("、");
-  $("fileMeta").textContent = (fs.length > 1 ? fs.length + " 个文件 · " : "") + fmtSize(total);
-  $("filePicked").style.display = "";
-  $("dropHint").style.display = "none";
-}
-function clearFile() {
-  pickedFiles = []; fileInput.value = "";
-  $("filePicked").style.display = "none";
-  $("dropHint").style.display = "";
-}
-/* bundle multiple files into one stored (uncompressed) ZIP in-browser */
-const CRC_TABLE = (() => { const tb = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; tb[n] = c >>> 0; } return tb; })();
-function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
-async function zipFiles(fs) {
-  const enc = new TextEncoder(), parts = [], central = [];
-  let offset = 0; const seen = {};
-  for (const f of fs) {
-    let name = f.name || "file";
-    if (seen[name]) { const i = name.lastIndexOf("."); name = i > 0 ? name.slice(0, i) + " (" + seen[name] + ")" + name.slice(i) : name + " (" + seen[name] + ")"; }
-    seen[f.name] = (seen[f.name] || 0) + 1;
-    const nameB = enc.encode(name), data = new Uint8Array(await f.arrayBuffer()), crc = crc32(data);
-    const lh = new DataView(new ArrayBuffer(30));
-    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
-    lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
-    lh.setUint16(26, nameB.length, true);
-    parts.push(new Uint8Array(lh.buffer), nameB, data);
-    const ch = new DataView(new ArrayBuffer(46));
-    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
-    ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
-    ch.setUint16(28, nameB.length, true); ch.setUint32(42, offset, true);
-    central.push(new Uint8Array(ch.buffer), nameB);
-    offset += 30 + nameB.length + data.length;
-  }
-  const cdSize = central.reduce((a, b) => a + b.length, 0);
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true); end.setUint16(8, fs.length, true); end.setUint16(10, fs.length, true);
-  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
-  const all = [...parts, ...central, new Uint8Array(end.buffer)];
-  const out = new Uint8Array(all.reduce((a, b) => a + b.length, 0));
-  let pos = 0; for (const b of all) { out.set(b, pos); pos += b.length; }
-  return out;
-}
-
-/* copy buttons */
-document.querySelectorAll("[data-copy]").forEach(btn => {
-  btn.onclick = () => {
-    const el = $(btn.getAttribute("data-copy"));
-    if (el.select) el.select();
-    navigator.clipboard.writeText(el.value).then(() => {
-      const old = btn.textContent; btn.textContent = t("copied");
-      setTimeout(() => { btn.textContent = t(btn.getAttribute("data-copy") === "outLink" ? "copy_link" : "copy_text"); }, 1200);
-    });
-  };
-});
-
-/* ---------- chunked parallel upload ---------- */
-const CHUNK_SIZE = 4 * 1024 * 1024, UP_PARALLEL = 4;
-
-function postJSON(url, obj) {
-  return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(obj) })
-    .then(async r => { const j = await r.json().catch(() => null); if (j && j.upload_ticket) window._uploadTicket = j.upload_ticket; return { status: r.status, json: j }; });
-}
-
-function sendPart(uploadId, index, slice, onPartProgress) {
-  return new Promise((resolve, reject) => {
-    const fd = new FormData();
-    fd.append("upload_id", uploadId);
-    fd.append("index", String(index));
-    fd.append("chunk", slice, "part.bin");
-    const xhr = new XMLHttpRequest();
-    xhr.open("POST", "/api/upload/part");
-    xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
-    xhr.onload = () => {
-      if (xhr.status === 200) resolve();
-      else reject(new Error("part HTTP " + xhr.status));
-    };
-    xhr.onerror = () => reject(new Error("part network error"));
-    xhr.send(fd);
-  });
-}
-
-function putDirect(url, slice, onPartProgress) {
-  return new Promise((resolve, reject) => {
-    const xhr = new XMLHttpRequest();
-    xhr.open("PUT", url); xhr.timeout = 180000;
-    xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
-    xhr.onload = () => {
-      if (xhr.status >= 200 && xhr.status < 300) {
-        resolve(xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "");
-      } else {
-        reject(new Error("direct PUT HTTP " + xhr.status));
-      }
-    };
-    xhr.onerror = () => reject(new Error("direct PUT network/CORS error"));
-    xhr.ontimeout = () => reject(new Error("direct PUT timeout"));
-    xhr.send(slice);
-  });
-}
-
-async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
-  const total = blobBytes.length;
-  // Try zero-relay direct R2 presigned upload first (saves 100% relay bandwidth);
-  // seamlessly falls back to chunked server upload on any network/CORS issue.
-  let sessionId = null;
-  try {
-    const init = await postJSON("/api/upload/direct/init", {
-      kind, code, kdf: window._sendKdf || 2,
-      expires_in: $("selExp").value, cf_turnstile_response: cfToken(), upload_ticket: window._uploadTicket || "",
-      burn: $("chkBurn").checked,
-      total_size: total
-    });
-    if (init.status !== 200) { const e = new Error("init failed"); e.res = init; throw e; }
-    if (init.json && init.json.direct) {
-      sessionId = init.json.session_id;
-      if (!init.json.multipart) {
-        await putDirect(init.json.url, new Blob([blobBytes], { type: "application/octet-stream" }), n => onProgress(n / total));
-        onProgress(1);
-        const done = await postJSON("/api/upload/direct/complete", { session_id: sessionId });
-        if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
-        return done.json;
-      } else {
-        const urls = init.json.urls;
-        const partSize = init.json.part_size;
-        const n = urls.length;
-        const loaded = new Array(n).fill(0);
-        const etags = new Array(n).fill("");
-        const report = () => onProgress(loaded.reduce((a, b) => a + b, 0) / total);
-        let next = 0;
-        async function worker() {
-          while (true) {
-            const i = next++;
-            if (i >= n) return;
-            const start = i * partSize;
-            const slice = new Blob([blobBytes.subarray(start, Math.min(total, start + partSize))], { type: "application/octet-stream" });
-            let ok = false, lastErr = null;
-            for (let tt = 0; tt < 3 && !ok; tt++) {
-              try {
-                etags[i] = await putDirect(urls[i], slice, bytes => { loaded[i] = bytes; report(); });
-                loaded[i] = slice.size; report(); ok = true;
-              } catch (err) { lastErr = err; loaded[i] = 0; report(); }
-            }
-            if (!ok) throw lastErr || new Error("direct part failed");
-          }
-        }
-        await Promise.all(Array.from({ length: Math.min(UP_PARALLEL, n) }, worker));
-        const done = await postJSON("/api/upload/direct/complete", { session_id: sessionId, etags });
-        if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
-        return done.json;
-      }
-    }
-  } catch (err) {
-    if (err && err.res) throw err; // preserve quota/code_taken server errors
-    if (sessionId) postJSON("/api/upload/direct/abort", { session_id: sessionId }).catch(() => {});
-    onProgress(0);
-  }
-  return chunkedUpload(blobBytes, kind, code, onProgress);
-}
-
-async function chunkedUpload(blobBytes, kind, code, onProgress) {
-  const total = blobBytes.length;
-  const chunks = Math.max(1, Math.ceil(total / CHUNK_SIZE));
-  const init = await postJSON("/api/upload/init", {
-    kind, code, kdf: window._sendKdf || 2,
-    expires_in: $("selExp").value, cf_turnstile_response: cfToken(), upload_ticket: window._uploadTicket || "",
-    burn: $("chkBurn").checked,
-    total_size: total, chunks
-  });
-  if (init.status !== 200) { const e = new Error("init failed"); e.res = init; throw e; }
-  const uploadId = init.json.upload_id;
-  const loaded = new Array(chunks).fill(0);
-  const report = () => onProgress(loaded.reduce((a, b) => a + b, 0) / total);
-  let next = 0;
-  async function worker() {
-    while (true) {
-      const i = next++;
-      if (i >= chunks) return;
-      const start = i * CHUNK_SIZE;
-      const slice = new Blob([blobBytes.subarray(start, Math.min(total, start + CHUNK_SIZE))], { type: "application/octet-stream" });
-      let ok = false, lastErr = null;
-      for (let tt = 0; tt < 3 && !ok; tt++) {
-        try {
-          await sendPart(uploadId, i, slice, n => { loaded[i] = n; report(); });
-          loaded[i] = slice.size; report(); ok = true;
-        } catch (err) { lastErr = err; loaded[i] = 0; report(); }
-      }
-      if (!ok) {
-        postJSON("/api/upload/abort", { upload_id: uploadId }).catch(() => {});
-        throw lastErr || new Error("chunk upload failed");
-      }
-    }
-  }
-  await Promise.all(Array.from({ length: Math.min(UP_PARALLEL, chunks) }, worker));
-  const done = await postJSON("/api/upload/complete", { upload_id: uploadId });
-  if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
-  return done.json;
-}
-
-
-/* ---------- v3 per-file direct R2, chunk-encrypted streaming ---------- */
-const V3_CHUNK = 8 * 1024 * 1024, V3_PARALLEL = 4;
-function v3PlainSize(f) {
-  const header = new TextEncoder().encode(JSON.stringify({ name: f.name, type: f.type || "application/octet-stream" }));
-  return { header, total: 4 + header.length + f.size };
-}
-function v3Chunks(total) { return total <= V3_CHUNK - 12 ? 1 : 1 + Math.ceil((total - (V3_CHUNK - 12)) / V3_CHUNK); }
-function v3CtSize(f) {
-  const { total } = v3PlainSize(f);
-  return 12 + total + 16 * v3Chunks(total);
-}
-function v3Iv(baseIv, i) {
-  const iv = new Uint8Array(baseIv);
-  const dv = new DataView(iv.buffer);
-  dv.setUint32(8, (dv.getUint32(8, false) ^ i) >>> 0, false);
-  return iv;
-}
-async function v3PlainChunk(f, header, i) {
-  const start = i === 0 ? 0 : (V3_CHUNK - 12) + (i - 1) * V3_CHUNK;
-  const end = Math.min(4 + header.length + f.size, start + (i === 0 ? V3_CHUNK - 12 : V3_CHUNK));
-  const headPack = new Uint8Array(4 + header.length);
-  new DataView(headPack.buffer).setUint32(0, header.length, false);
-  headPack.set(header, 4);
-  const parts = [];
-  if (start < headPack.length) parts.push(headPack.subarray(start, Math.min(end, headPack.length)));
-  const fs = Math.max(start, headPack.length) - headPack.length;
-  const fe = end - headPack.length;
-  if (fe > fs) parts.push(new Uint8Array(await f.slice(fs, fe).arrayBuffer()));
-  const out = new Uint8Array(end - start);
-  let off = 0; parts.forEach(x => { out.set(x, off); off += x.length; });
-  return out;
-}
-async function v3Upload(files, code, key, onProgress) {
-  const sizes = files.map(v3CtSize);
-  const totalCt = sizes.reduce((a, b) => a + b, 0);
-  const init = await postJSON("/api/upload/direct3/init", {
-    code, kdf: window._sendKdf || 2, expires_in: $("selExp").value, cf_turnstile_response: cfToken(), upload_ticket: window._uploadTicket || "", burn: $("chkBurn").checked, sizes
-  });
-  if (init.status !== 200 || !init.json || !init.json.direct) {
-    const e = new Error("direct3 init failed"); e.res = init; throw e;
-  }
-  const sessionId = init.json.session_id;
-  // task queue: one task per (file, chunk)
-  const tasks = [];
-  files.forEach((f, fi) => {
-    const { header, total } = v3PlainSize(f);
-    const n = v3Chunks(total);
-    const baseIv = crypto.getRandomValues(new Uint8Array(12));
-    for (let i = 0; i < n; i++) tasks.push({ f, fi, header, i, n, baseIv });
-  });
-  const loaded = new Array(tasks.length).fill(0);
-  const etags = init.json.files.map(() => []);
-  const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / totalCt));
-  let next = 0;
-  async function worker() {
-    while (true) {
-      const ti = next++; if (ti >= tasks.length) return;
-      const tk = tasks[ti];
-      const info = init.json.files[tk.fi];
-      let ok = false, lastErr = null;
-      for (let tt = 0; tt < 4 && !ok; tt++) {
-        try {
-          const plain = await v3PlainChunk(tk.f, tk.header, tk.i);
-          const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: v3Iv(tk.baseIv, tk.i) }, key, plain));
-          let body;
-          if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
-          else body = ct;
-          if (!info.multipart) {
-            // single PUT: whole object (small file, one chunk)
-            await putDirect(info.url, new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
-          } else {
-            etags[tk.fi][tk.i] = await putDirect(info.urls[tk.i], new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
-          }
-          loaded[ti] = body.length; report(); ok = true;
-        } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 800 * (tt + 1))); }
-      }
-      if (!ok) throw lastErr || new Error("v3 part failed");
-    }
-  }
-  try {
-    await Promise.all(Array.from({ length: Math.min(V3_PARALLEL, tasks.length) }, worker));
-  } catch (e) {
-    postJSON("/api/upload/direct3/abort", { session_id: sessionId }).catch(() => {});
-    throw e;
-  }
-  const done = await postJSON("/api/upload/direct3/complete", { session_id: sessionId, etags });
-  if (done.status !== 200) { const e = new Error("direct3 complete failed"); e.res = done; throw e; }
-  return done.json;
-}
-async function v3DownloadFile(url, ctSize, key, onProgress) {
-  const n = Math.max(1, Math.ceil((ctSize - 12) / (V3_CHUNK + 16)));
-  const headResp = await fetch(url, { headers: { Range: "bytes=0-11" } });
-  if (!headResp.ok) throw new Error("HTTP " + headResp.status);
-  const baseIv = new Uint8Array(await headResp.arrayBuffer());
-  async function fetchChunk(i) {
-    const s = 12 + i * (V3_CHUNK + 16) - (i === 0 ? 0 : 12) + (i === 0 ? 0 : 0);
-    // ct layout: 12B IV, then chunk0 ct (plain V3_CHUNK-12 + 16 tag), then V3_CHUNK+16 each
-    const start = i === 0 ? 12 : 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
-    const end = Math.min(ctSize - 1, start + (i === 0 ? V3_CHUNK - 12 + 16 : V3_CHUNK + 16) - 1);
-    let lastErr = null;
-    for (let tt = 0; tt < 3; tt++) {
-      try {
-        const r = await fetch(url, { headers: { Range: "bytes=" + start + "-" + end } });
-        if (r.status !== 206 && !(i === 0 && r.status === 200)) throw new Error("range HTTP " + r.status);
-        let ct = new Uint8Array(await r.arrayBuffer());
-        if (r.status === 200) ct = ct.subarray(start, end + 1);
-        return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
-      } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 600 * (tt + 1))); }
-    }
-    throw lastErr || new Error("v3 download failed");
-  }
-  // first chunk first: get filename, decide streaming for large files
-  const first = await fetchChunk(0);
-  const hlen = new DataView(first.buffer, first.byteOffset).getUint32(0, false);
-  const header = JSON.parse(new TextDecoder().decode(first.slice(4, 4 + hlen)));
-  const headLen = 4 + hlen;
-  let doneBytes = first.length + 16;
-  onProgress(Math.min(1, doneBytes / ctSize));
-  let writable = null;
-  if (ctSize > 200 * 1024 * 1024 && window._saveHandle) {
-    try { writable = await window._saveHandle.createWritable(); window._saveHandle = null; }
-    catch (e) { writable = null; }
-  }
-  const plainParts = writable ? null : new Array(n);
-  if (writable) {
-    await writable.write({ type: "write", position: 0, data: first.slice(headLen) });
-  } else {
-    plainParts[0] = first.slice(headLen);
-  }
-  let next = 1;
-  async function worker() {
-    while (true) {
-      const i = next++; if (i >= n) return;
-      const plain = await fetchChunk(i);
-      if (writable) {
-        const plainOffset = (V3_CHUNK - 12) + (i - 1) * V3_CHUNK;
-        await writable.write({ type: "write", position: plainOffset - headLen, data: plain });
-      } else {
-        plainParts[i] = plain;
-      }
-      doneBytes += plain.length + 16;
-      onProgress(Math.min(1, doneBytes / ctSize));
-    }
-  }
-  try {
-    await Promise.all(Array.from({ length: Math.min(8, Math.max(1, n - 1)) }, worker));
-  } catch (e) {
-    if (writable) { try { await writable.abort(); } catch (_) {} }
-    throw e;
-  }
-  if (writable) {
-    await writable.close();
-    return { header, blob: null, streamed: true, size: ctSize };
-  }
-  return { header, blob: new Blob(plainParts, { type: header.type || "application/octet-stream" }) };
-}
-function saveBlob(name, blob) {
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement("a");
-  a.href = url; a.download = name || "download";
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 8000);
-}
-
-/* send */
-$("btnSend").onclick = async () => {
-  const msg = $("sendMsg");
-  msg.className = "msg"; msg.textContent = "";
-  lastSendStatusKey = null;
-  $("sendResult").style.display = "none";
-  let plain, kind;
-  try {
-    if (mode === "file") {
-      if (!pickedFiles.length) { msg.className = "msg err"; msg.textContent = t("need_file"); return; }
-      if (pickedFiles.length > maxFiles) { msg.className = "msg err"; msg.textContent = t("too_many_files", { count: maxFiles }); return; }
-      if (pickedFiles.some(f => f.size > maxSingleBytes)) { msg.className = "msg err"; msg.textContent = t("single_too_big", { size: fmtLimit(maxSingleBytes) }); return; }
-      const totalSize = pickedFiles.reduce((a, f) => a + f.size, 0);
-      // Reserve room for the pack header + IV + GCM tag (+ ZIP headers when
-      // bundling) so a file exactly at the limit isn't rejected by the
-      // server after encryption.
-      const overhead = 4096 + pickedFiles.reduce((a, f) => a + 512 + 2 * f.name.length, 0);
-      if (totalSize + overhead > maxFileBytes) { msg.className = "msg err"; msg.textContent = t("file_too_big", { size: fmtLimit(maxFileBytes) }); return; }
-      kind = "file"; plain = null;
-    } else {
-      const text = $("textInput").value;
-      if (!text) { msg.className = "msg err"; msg.textContent = t("need_text"); return; }
-      const effTextChars = Math.min(maxTextChars, Math.max(0, Math.floor((maxFileBytes - 8192) / 3)));
-      if (text.length > effTextChars) { msg.className = "msg err"; msg.textContent = t("text_too_long", { n: effTextChars }); return; }
-      plain = new TextEncoder().encode(text);
-      kind = "text";
-    }
-  } catch (e) { msg.className = "msg err"; msg.textContent = t("read_fail", { msg: e.message }); return; }
-
-  $("btnSend").disabled = true;
-  $("progWrap").style.display = "block";
-  try {
-    let done = null;
-    for (let attempt = 0; attempt < 5 && !done; attempt++) {
-      const code = genCode();
-      const strong = $("chkStrong").checked;
-      const secret = strong ? (() => { const A = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789"; let o = ""; while (o.length < 12) { for (const b of crypto.getRandomValues(new Uint8Array(24))) { if (b < 220 && o.length < 12) o += A[b % 55]; } } return o; })() : "";
-      window._sendKdf = strong ? 3 : 2;
-      msg.textContent = t("encrypting");
-      const key = await deriveKeyArgon2(strong ? code + "." + secret : code);
-      msg.textContent = t("uploading", { pct: 0 });
-      try {
-        const onProg = frac => {
-          $("progBar").style.width = Math.round(frac * 100) + "%";
-          msg.textContent = t("uploading", { pct: Math.round(frac * 100) });
-        };
-        let res;
-        if (kind === "file") {
-          try { res = await v3Upload(pickedFiles, code, key, onProg); }
-          catch (e3) {
-            if (e3.res) throw e3;
-            // direct R2 unavailable (CORS/network): fall back to legacy bundle path
-            if (pickedFiles.reduce((a, f) => a + f.size, 0) > 500 * 1024 * 1024) throw new Error("文件较大且直传通道不可用，请换个网络重试。");
-            let plainFb;
-            if (pickedFiles.length === 1) {
-              plainFb = packFile({ name: pickedFiles[0].name, type: pickedFiles[0].type || "application/octet-stream" }, new Uint8Array(await pickedFiles[0].arrayBuffer()));
-            } else {
-              plainFb = packFile({ name: "files.zip", type: "application/zip", bundle: true, count: pickedFiles.length }, await zipFiles(pickedFiles));
-            }
-            res = await directOrChunkedUpload(await encryptWithKey(key, plainFb), kind, code, onProg);
-          }
-        } else {
-          res = await directOrChunkedUpload(await encryptWithKey(key, plain), kind, code, onProg);
-        }
-        done = { code, secret, expires_at: res.expires_at };
-      } catch (e) {
-        if (e.res && e.res.json && e.res.json.error === "code_taken") continue;
-        if (e.res) {
-          const k = ERR_KEYS[(e.res.json && e.res.json.error) || ""];
-          throw new Error(k ? t(k) : t("upload_failed_http", { status: e.res.status }));
-        }
-        throw new Error(t("network_error"));
-      }
-    }
-    if (!done) throw new Error(t("code_taken_final"));
-    const link = location.origin + "/#" + done.code + (done.secret ? "." + done.secret : "");
-    lastResult = { expires_at: done.expires_at, burn: $("chkBurn").checked };
-    $("outCode").innerHTML = done.code.split("").map(c => "<span>" + c + "</span>").join("");
-    $("outLink").value = link;
-    renderOutNote();
-    $("sendResult").style.display = "block";
-    let copied = false;
-    try {
-      await navigator.clipboard.writeText(done.secret ? "我用文件快递柜给你寄了文件（高强度加密，必须用完整链接取件）：" + link : t("share_text", { link, code: done.code }));
-      copied = true;
-    } catch (e) {}
-    msg.className = "msg ok";
-    lastSendStatusKey = copied ? "auto_copied" : "copy_manual";
-    msg.textContent = t(lastSendStatusKey);
-    $("sendResult").scrollIntoView({ behavior: "smooth", block: "center" });
-  } catch (e) {
-    msg.className = "msg err"; msg.textContent = e.message;
-  }
-  $("btnSend").disabled = false;
-  $("progWrap").style.display = "none"; $("progBar").style.width = "0";
-};
-function resetSend() { $("sendResult").style.display = "none"; $("sendMsg").textContent = ""; $("progWrap").style.display = "none"; $("progBar").style.width = "0"; clearFile(); $("textInput").value = ""; window.scrollTo({ top: 0, behavior: "smooth" }); }
-$("btnAgain").onclick = resetSend;
-$("btnReset").onclick = resetSend;
-
-
-/* multi-file bundle: stored-zip container, unpack in-browser for per-file download */
-function parseStoredZip(bytes) {
-  const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const dec = new TextDecoder();
-  const entries = []; let off = 0;
-  while (off + 30 <= bytes.length && dv.getUint32(off, true) === 0x04034b50) {
-    const method = dv.getUint16(off + 8, true);
-    const size = dv.getUint32(off + 18, true);
-    const nameLen = dv.getUint16(off + 26, true);
-    const extraLen = dv.getUint16(off + 28, true);
-    const name = dec.decode(bytes.slice(off + 30, off + 30 + nameLen));
-    const start = off + 30 + nameLen + extraLen;
-    if (method !== 0 || start + size > bytes.length) return null;
-    entries.push({ name, data: bytes.slice(start, start + size) });
-    off = start + size;
-  }
-  return entries.length ? entries : null;
-}
-function saveBytes(name, bytes, type) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: type || "application/octet-stream" }));
-  const a = document.createElement("a");
-  a.href = url; a.download = name || "download";
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
-}
-function makeFileRow(name, size, onDownload) {
-  const row = document.createElement("div");
-  row.className = "file-row";
-  const info = document.createElement("div");
-  info.className = "file-info";
-  const nameEl = document.createElement("div");
-  nameEl.className = "file-name"; nameEl.textContent = name || "download";
-  const sizeEl = document.createElement("div");
-  sizeEl.className = "file-size"; sizeEl.textContent = fmtSize(size);
-  info.appendChild(nameEl); info.appendChild(sizeEl);
-  const btn = document.createElement("button");
-  btn.className = "btn download-btn"; btn.type = "button";
-  btn.textContent = t("download_btn");
-  btn.setAttribute("aria-label", t("download_btn") + " " + (name || ""));
-  btn.onclick = onDownload;
-  row.appendChild(info); row.appendChild(btn);
-  return row;
-}
-function showSingleFile(name, size, onDownload) {
-  const box = $("fileList");
-  box.innerHTML = "";
-  box.appendChild(makeFileRow(name, size, onDownload));
-  box.style.display = "";
-}
-function showFileList(entries, zipBytes) {
-  const box = $("fileList");
-  box.innerHTML = "";
-  entries.forEach(e => {
-    box.appendChild(makeFileRow(e.name, e.data.length, () => saveBytes(e.name, e.data)));
-  });
-  const all = document.createElement("button");
-  all.className = "btn block"; all.style.marginTop = "8px";
-  all.textContent = t("download_all_zip");
-  all.onclick = () => saveBytes("files.zip", zipBytes, "application/zip");
-  box.appendChild(all);
-  box.style.display = "";
-  box.scrollIntoView({ behavior: "smooth", block: "center" });
-}
-
-/* ---------- pickup: 6-cell code input + parallel range download ---------- */
-const otpCells = Array.from(document.querySelectorAll(".otp-cell"));
-function syncCode() {
-  $("inCode").value = otpCells.map(c => c.value.toUpperCase()).join("");
-  otpCells.forEach(c => c.classList.toggle("filled", !!c.value));
-}
-function setCode(v) {
-  v = (v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
-  otpCells.forEach((c, i) => c.value = v[i] || "");
-  syncCode();
-}
-otpCells.forEach((cell, i) => {
-  cell.addEventListener("input", () => {
-    let v = cell.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
-    if (v.length > 1) {
-      const rest = (otpCells.slice(0, i).map(c => c.value).join("") + v).slice(0, 6);
-      setCode(rest);
-      const next = Math.min(rest.length, 5);
-      otpCells[next].focus();
-      return;
-    }
-    cell.value = v;
-    syncCode();
-    if (v && i < 5) otpCells[i + 1].focus();
-    if (otpCells.every(c => c.value)) $("btnLookup").focus();
-  });
-  cell.addEventListener("keydown", e => {
-    if (e.key === "Backspace" && !cell.value && i > 0) { otpCells[i - 1].focus(); otpCells[i - 1].value = ""; syncCode(); e.preventDefault(); }
-    if (e.key === "ArrowLeft" && i > 0) otpCells[i - 1].focus();
-    if (e.key === "ArrowRight" && i < 5) otpCells[i + 1].focus();
-    if (e.key === "Enter") doLookup(false);
-  });
-  cell.addEventListener("paste", e => {
-    e.preventDefault();
-    const text = (e.clipboardData || window.clipboardData).getData("text") || "";
-    setCode(text);
-    if (otpCells.every(c => c.value)) doLookup(false);
-  });
-  cell.addEventListener("focus", () => cell.select());
-});
-
-let pickMeta = null, legacyKey = "";
-function renderPickInfo() {
-  if (!pickMeta) return;
-  $("pickInfo").innerHTML = t("info_line", {
-    type: pickMeta.kind === "file" ? t("type_file") : t("type_text"),
-    size: fmtSize(pickMeta.size), time: fmtTime(pickMeta.expires)
-  }) + (pickMeta.burn ? "<br><span class='burn-warn'>" + t("burn_warn") + "</span>" : "");
-}
-function parseFragment() {
-  const h = location.hash.replace(/^#/, "");
-  const m = h.match(/^([A-Za-z0-9]{6})(?:\.([A-Za-z0-9\-_]+))?$/);
-  if (m) {
-    setCode(m[1]);
-    legacyKey = m[2] || "";
-    showTab(true);
-    doLookup(true);
-  }
-}
-window.addEventListener("hashchange", parseFragment);
-
-async function doLookup(auto) {
-  const code = $("inCode").value.trim().toUpperCase();
-  const info = $("pickInfo"), msg = $("pickMsg");
-  info.innerHTML = ""; msg.textContent = ""; msg.className = "msg";
-  lastPickStatus = null;
-  $("btnFetch").style.display = "none"; $("textOut").style.display = "none"; $("textOutBtns").style.display = "none"; $("fileList").style.display = "none";
-  pickMeta = null;
-  if (!/^[A-Z0-9]{6}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("code_incomplete", { n: 6 - code.length }); return; }
-  let r; try { r = await fetch("/api/item/" + code); } catch (e) { msg.className = "msg err"; msg.textContent = t("err_network"); return; }
-  if (r.status === 404) { msg.className = "msg err"; msg.textContent = t("err_not_found"); return; }
-  if (r.status === 410) { msg.className = "msg err"; msg.textContent = t("err_expired"); return; }
-  if (!r.ok) { msg.className = "msg err"; msg.textContent = t("err_lookup_http", { status: r.status }); return; }
-  pickMeta = await r.json();
-  renderPickInfo();
-  if (auto) { doFetch(); }
-  else { $("btnFetch").style.display = ""; $("btnFetch").scrollIntoView({ behavior: "smooth", block: "center" }); }
-}
-$("btnLookup").onclick = () => doLookup(false);
-document.addEventListener("paste", e => {
-  const txt = (e.clipboardData || {}).getData ? e.clipboardData.getData("text") : "";
-  const m = txt.match(/#([A-Za-z0-9]{6})(?:\.([A-Za-z0-9\-_]+))?/);
-  if (m && document.activeElement && document.activeElement.closest && document.activeElement.closest("#pickPanel, .otp")) {
-    e.preventDefault(); setCode(m[1]); legacyKey = m[2] || ""; doLookup(true);
-  }
-});
-$("btnPickReset").onclick = () => {
-  pickMeta = null; lastPickStatus = null; legacyKey = null;
-  if (location.hash) history.replaceState(null, "", location.pathname + location.search);
-  otpCells.forEach(c => c.value = ""); syncCode();
-  $("pickInfo").innerHTML = ""; $("pickMsg").textContent = "";
-  $("btnFetch").style.display = "none";
-  $("textOut").value = ""; $("textOut").style.display = "none"; $("textOutBtns").style.display = "none"; $("fileList").style.display = "none";
-  otpCells[0].focus();
-};
-
-async function fetchFromUrl(url, size, burn, onProgress) {
-  const DL_PARALLEL = 4, DL_THRESHOLD = 8 * 1024 * 1024;
-  if (burn || size <= DL_THRESHOLD) {
-    const r = await fetch(url);
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
-    const reader = r.body.getReader();
-    const parts = [];
-    let got = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value); got += value.length;
-      if (size) onProgress(got / size);
-    }
-    const out = new Uint8Array(got);
-    let off = 0;
-    parts.forEach(p => { out.set(p, off); off += p.length; });
-    return out;
-  }
-  const seg = Math.ceil(size / DL_PARALLEL);
-  let finished = 0;
-  const bufs = await Promise.all(Array.from({ length: DL_PARALLEL }, async (_, i) => {
-    const s = i * seg, e = Math.min(size - 1, s + seg - 1);
-    if (s > e) return new Uint8Array(0);
-    let lastErr = null;
-    for (let tt = 0; tt < 3; tt++) {
-      try {
-        const r = await fetch(url, { headers: { Range: "bytes=" + s + "-" + e } });
-        if (r.status !== 206) throw new Error("range HTTP " + r.status);
-        const buf = new Uint8Array(await r.arrayBuffer());
-        finished++;
-        onProgress(finished / DL_PARALLEL);
-        return buf;
-      } catch (err) { lastErr = err; }
-    }
-    throw lastErr || new Error("range download failed");
-  }));
-  const out = new Uint8Array(size);
-  let off = 0;
-  bufs.forEach(b => { out.set(b, off); off += b.length; });
-  return out;
-}
-
-async function fetchCipher(meta, onProgress) {
-  if (!meta.burn) {
-    try {
-      const dr = await fetch("/api/fetch/" + meta.code + "/url");
-      if (dr.ok) {
-        const dj = await dr.json();
-        if (dj && dj.direct && dj.url) {
-          return await fetchFromUrl(dj.url, meta.size, false, onProgress);
-        }
-      }
-    } catch (e) {
-      onProgress(0);
-    }
-  }
-  return fetchFromUrl("/api/fetch/" + meta.code, meta.size, meta.burn, onProgress);
-}
-
-async function _legacyFetchUnused(meta, onProgress) {
-  const DL_PARALLEL = 4, DL_THRESHOLD = 8 * 1024 * 1024;
-  if (meta.burn || meta.size <= DL_THRESHOLD) {
-    const r = await fetch("/api/fetch/" + meta.code);
-    if (!r.ok) throw new Error("HTTP " + r.status);
-    if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
-    const reader = r.body.getReader();
-    const parts = [];
-    let got = 0;
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      parts.push(value); got += value.length;
-      if (meta.size) onProgress(got / meta.size);
-    }
-    const out = new Uint8Array(got);
-    let off = 0;
-    parts.forEach(p => { out.set(p, off); off += p.length; });
-    return out;
-  }
-  const size = meta.size;
-  const seg = Math.ceil(size / DL_PARALLEL);
-  let finished = 0;
-  const bufs = await Promise.all(Array.from({ length: DL_PARALLEL }, async (_, i) => {
-    const s = i * seg, e = Math.min(size - 1, s + seg - 1);
-    if (s > e) return new Uint8Array(0);
-    let lastErr = null;
-    for (let tt = 0; tt < 3; tt++) {
-      try {
-        const r = await fetch("/api/fetch/" + meta.code, { headers: { Range: "bytes=" + s + "-" + e } });
-        if (r.status !== 206) throw new Error("range HTTP " + r.status);
-        const buf = new Uint8Array(await r.arrayBuffer());
-        finished++;
-        onProgress(finished / DL_PARALLEL);
-        return buf;
-      } catch (err) { lastErr = err; }
-    }
-    throw lastErr || new Error("range download failed");
-  }));
-  const out = new Uint8Array(size);
-  let off = 0;
-  bufs.forEach(b => { out.set(b, off); off += b.length; });
-  return out;
-}
-
-async function doFetch() {
-  const msg = $("pickMsg");
-  if (/MicroMessenger|QQ\//i.test(navigator.userAgent) && pickMeta && pickMeta.kind === "file") {
-    msg.className = "msg err";
-    msg.textContent = "微信内无法下载文件，请点右上角「···」→「在浏览器打开」后再取件";
-    return;
-  }
-  msg.className = "msg"; msg.textContent = "";
-  if (!pickMeta) { await doLookup(false); if (!pickMeta) return; }
-  if (pickMeta.kdf === 3 && !legacyKey) {
-    msg.className = "msg err"; msg.textContent = "这是高强度加密件，请用寄件人发的完整链接打开取件，只输取件码解不开。"; return;
-  }
-  if (pickMeta.kdf === 0 && !legacyKey) {
-    // Old-style item: key lives in the full link. Check before downloading —
-    // fetching first would burn a burn-after-read item we cannot decrypt.
-    msg.className = "msg err"; msg.textContent = t("legacy_note"); return;
-  }
-  $("btnFetch").disabled = true;
-  msg.textContent = t("fetching_plain");
-  try {
-    if (pickMeta.v3) {
-      const key = await deriveKeyArgon2(pickMeta.kdf === 3 ? pickMeta.code + "." + legacyKey : pickMeta.code);
-      const ur = await fetch("/api/fetch/" + pickMeta.code + "/urls");
-      const uj = ur.ok ? await ur.json() : null;
-      if (!uj || !uj.direct) throw new Error("direct urls unavailable");
-      const entries = [];
-      for (let i = 0; i < uj.urls.length; i++) {
-        msg.textContent = t("fetching", { pct: Math.round(i / uj.urls.length * 100) });
-        const got = await v3DownloadFile(uj.urls[i], uj.sizes[i], key, frac => {
-          msg.textContent = t("fetching", { pct: Math.round((i + frac) / uj.urls.length * 100) });
-        });
-        entries.push(got);
-      }
-      if (entries.length === 1) {
-        const en = entries[0];
-        if (en.streamed) {
-          showSingleFile(en.header.name, en.size, () => {});
-          msg.className = "msg ok"; msg.textContent = "已保存：" + (en.header.name || "");
-        } else {
-          showSingleFile(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob));
-          saveBlob(en.header.name, en.blob);
-          msg.className = "msg ok"; msg.textContent = t("downloaded", { name: en.header.name || "" });
-        }
-      } else {
-        const box = $("fileList"); box.innerHTML = "";
-        entries.forEach(en => {
-          if (en.streamed) box.appendChild(makeFileRow(en.header.name, en.size, () => {}));
-          else box.appendChild(makeFileRow(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob)));
-        });
-        const all = document.createElement("button");
-        all.className = "btn block"; all.style.marginTop = "8px";
-        all.textContent = t("download_all");
-        all.onclick = async () => {
-          all.disabled = true;
-          for (const en of entries) {
-            if (!en.streamed) saveBlob(en.header.name, en.blob);
-            await new Promise(r => setTimeout(r, 700));
-          }
-          all.disabled = false;
-        };
-        box.appendChild(all);
-        box.style.display = ""; box.scrollIntoView({ behavior: "smooth", block: "center" });
-        msg.className = "msg ok"; msg.textContent = t("bundle_ready", { n: entries.length });
-      }
-      if (pickMeta.burn) {
-        postJSON("/api/fetch/" + pickMeta.code + "/burned", {}).catch(() => {});
-        $("btnFetch").style.display = "none"; pickMeta = null;
-      }
-      $("btnFetch").disabled = false;
-      return;
-    }
-    const blob = await fetchCipher(pickMeta, frac => { msg.textContent = t("fetching", { pct: Math.round(frac * 100) }); });
-    msg.textContent = t("decrypting");
-    let plain;
-    try {
-      if (pickMeta.kdf === 2 || pickMeta.kdf === 3) {
-        const key = await deriveKeyArgon2(pickMeta.kdf === 3 ? pickMeta.code + "." + legacyKey : pickMeta.code);
-        plain = await decryptWithKey(key, blob);
-      } else if (pickMeta.kdf === 1) {
-        const key = await deriveKeyFromCode(pickMeta.code);
-        plain = await decryptWithKey(key, blob);
-      } else if (legacyKey) {
-        plain = await decryptBytes(blob, legacyKey);
-      } else {
-        msg.className = "msg err";
-        msg.textContent = t("legacy_note");
-        $("btnFetch").disabled = false;
-        return;
-      }
-    } catch (e) { msg.className = "msg err"; msg.textContent = t("decrypt_failed"); $("btnFetch").disabled = false; return; }
-    if (pickMeta.kind === "file") {
-      const { header, bytes } = unpackFile(plain);
-      const entries = (header.bundle || header.name === "files.zip") ? parseStoredZip(bytes) : null;
-      if (entries && entries.length > 1) {
-        showFileList(entries, bytes);
-        msg.className = "msg ok"; lastPickStatus = { key: "bundle_ready", vars: { n: entries.length } }; msg.textContent = t("bundle_ready", { n: entries.length });
-      } else {
-        const single = entries && entries.length === 1 ? entries[0] : null;
-        if (single) {
-          showSingleFile(single.name, single.data.length, () => saveBytes(single.name, single.data));
-          saveBytes(single.name, single.data);
-          msg.className = "msg ok"; lastPickStatus = { key: "downloaded", vars: { name: single.name || "" } }; msg.textContent = t("downloaded", { name: single.name || "" });
-        } else {
-          showSingleFile(header.name || "download", bytes.length, () => saveBytes(header.name || "download", bytes, header.type));
-          saveBytes(header.name || "download", bytes, header.type);
-          msg.className = "msg ok"; lastPickStatus = { key: "downloaded", vars: { name: header.name || "" } }; msg.textContent = t("downloaded", { name: header.name || "" });
-        }
-      }
-    } else {
-      $("textOut").value = new TextDecoder().decode(plain);
-      $("textOut").style.display = "block";
-      $("textOutBtns").style.display = "";
-      msg.className = "msg ok"; lastPickStatus = { key: "decrypted_text" }; msg.textContent = t("decrypted_text");
-    }
-    if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
-  } catch (e) {
-    msg.className = "msg err"; msg.textContent = t("fetch_failed", { msg: e.message });
-  }
-  $("btnFetch").disabled = false;
-}
-$("btnFetch").onclick = async () => {
-  window._saveHandle = null;
-  if (pickMeta && pickMeta.size > 200 * 1024 * 1024 && window.showSaveFilePicker) {
-    try { window._saveHandle = await showSaveFilePicker({ suggestedName: "download" }); } catch (e) {}
-  }
-  doFetch();
-};
-
-let turnstileToken = "";
-function cfToken() { const tok = turnstileToken; turnstileToken = "";
-  if (window.turnstile) { try { turnstile.reset($("turnstileBox")); } catch (e) {} $("turnstileBox").style.display = "flex"; }
-  return tok; }
-function setupTurnstile(siteKey, appearance) {
-  if (!siteKey) return;
-  const box = $("turnstileBox"); box.style.display = "flex";
-  const sc = document.createElement("script");
-  sc.src = "https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit";
-  sc.onload = () => turnstile.render(box, { sitekey: siteKey, appearance: appearance || "interaction-only",
-    callback: tok => { turnstileToken = tok; box.style.display = "none"; },
-    "expired-callback": () => { turnstileToken = ""; box.style.display = "flex"; },
-    "error-callback": () => { turnstileToken = ""; box.style.display = "flex"; } });
-  document.head.appendChild(sc);
-}
-/* server-driven limits (set in the admin panel) */
-fetch("/api/config").then(r => r.json()).then(cfg => {
-  if (cfg.max_file_bytes) { maxFileBytes = cfg.max_file_bytes; }
-  if (cfg.max_single_bytes) maxSingleBytes = cfg.max_single_bytes;
-  if (cfg.max_files) maxFiles = cfg.max_files;
-  renderSizeHint();
-  if (cfg.max_text_chars != null) { maxTextChars = cfg.max_text_chars; }
-  if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key, cfg.turnstile_appearance);
-  if (cfg.donate_wechat_qr || cfg.donate_alipay_qr) {
-    $("donateBtn").style.display = "";
-    if (cfg.donate_wechat_qr) { $("donateWechat").style.display = ""; $("donateWechatImg").src = cfg.donate_wechat_qr; }
-    if (cfg.donate_alipay_qr) { $("donateAlipay").style.display = ""; $("donateAlipayImg").src = cfg.donate_alipay_qr; }
-  }
-  if (cfg.uploads_enabled === false) { $("btnSend").disabled = true; $("sendMsg").className = "msg err"; $("sendMsg").textContent = t("uploads_paused"); }
-}).catch(() => {});
-
-// WeChat/QQ webview cannot save downloads: warn before fetching anything
-if (/MicroMessenger|QQ\//i.test(navigator.userAgent)) {
-  const bar = document.createElement("div");
-  bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;background:#d6336c;color:#fff;padding:14px 16px;font-size:16px;line-height:1.5;text-align:center;font-weight:600";
-  bar.textContent = "微信内无法下载文件，请点右上角「···」→「在浏览器打开」，再输入取件码取件";
-  document.body.appendChild(bar);
-  document.body.style.paddingTop = "64px";
-}
-document.body.appendChild($("donateModal")); document.body.appendChild($("donateBtn"));
-$("donateBtn").onclick = () => { $("donateModal").style.display = "flex"; };
-$("donateClose").onclick = () => { $("donateModal").style.display = "none"; };
-$("donateModal").onclick = e => { if (e.target === $("donateModal")) $("donateModal").style.display = "none"; };
-applyLang();
-parseFragment();
-</script>
+<script src="/static/app.js?v=4"></script>
 </body>
-<!-- icon-v3 -->
 </html>

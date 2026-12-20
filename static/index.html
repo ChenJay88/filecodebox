@@ -8,7 +8,7 @@
 <link rel="icon" href="/favicon.ico?v=3" sizes="16x16 32x32 48x48">
 <link rel="icon" href="/static/favicon-32.png?v=3" type="image/png" sizes="32x32">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3">
-<meta name="description" content="加密文件与文字传输：浏览器端加密，取件码取件，服务器只存密文。">
+<meta name="description" content="加密文件与文字传输：浏览器端加密，取件码取件；高强度加密模式下密钥只在链接里。">
 <style>
   * { margin:0; padding:0; box-sizing:border-box; -webkit-tap-highlight-color:transparent; }
   html { -webkit-text-size-adjust:100%; overflow-x:hidden; }
@@ -342,7 +342,7 @@ const I18N = {
   title: "文件快递柜",
   hero_h1: "传文件<em>不用加好友</em>",
   hero_p: "上传 → 拿到 6 位取件码 → 对方凭码取件",
-  feat1_t: "加密", feat1_d: "端到端加密保护",
+  feat1_t: "加密", feat1_d: "浏览器端加密",
   feat2_t: "限时", feat2_d: "自动过期清理",
   feat3_t: "免注册", feat3_d: "无需登录即可使用",
   tab_send: "寄 件", tab_pick: "取 件", seg_file: "文件", seg_text: "文字",
@@ -354,7 +354,7 @@ const I18N = {
   result_note: "上传成功后会自动把链接和取件码复制到剪贴板（浏览器拦下时点上面的复制按钮）。对方点开链接就能直接下载，也可以只凭取件码在本页「取件」里输码取件。取件码就是钥匙，别发到公开场合。",
   btn_again: "再寄一件", btn_reset: "重置", btn_lookup: "查 询", btn_fetch: "取件下载", copy_text: "复制文字",
   pick_note: "通过取件链接打开本页时会自动取件：文件会直接开始下载，文字会直接显示出来。",
-  how1_t: "加密", how1_d: "内容先在你的浏览器里加密，密钥由取件码派生；服务器只存密文，解不开内容。",
+  how1_t: "加密", how1_d: "内容先在你的浏览器里加密，服务器只存密文。勾选高强度加密后，密钥只在链接里，连服务器也解不开。",
   how2_t: "传输", how2_d: "密文分片、多连接并行上传，长距离线路也尽量跑满；服务器只保存密文。",
   how3_t: "清理", how3_d: "到期自动删除；阅后即焚的件被取走一次后立即销毁，不留副本。",
   footer_left: "文件快递柜 · 服务器只存密文", footer_tg: "加入 Telegram 频道", footer_line: "wjkdg.com / filecodebox.com · 安全 · 快速 · 免费",

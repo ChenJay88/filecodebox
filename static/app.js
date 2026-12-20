@@ -616,6 +616,12 @@ async function v3DownloadFile(url, ctSize, key, onProgress) {
     try { writable = await window._saveHandle.createWritable(); window._saveHandle = null; }
     catch (e) { writable = null; }
   }
+  if (!writable && ctSize > 200 * 1024 * 1024 && window._saveDir) {
+    try {
+      const fh = await window._saveDir.getFileHandle(header.name || "download", { create: true });
+      writable = await fh.createWritable();
+    } catch (e) { writable = null; }
+  }
   const plainParts = writable ? null : new Array(n);
   if (writable) {
     await writable.write({ type: "write", position: 0, data: first.slice(headLen) });
@@ -928,7 +934,7 @@ async function doLookup(auto) {
   if (auto) {
     // Large single v3 file on browsers with File System Access API: pause for one click
     // so showSaveFilePicker gets a user gesture and streams straight to disk.
-    if (pickMeta.v3 && pickMeta.file_count === 1 && pickMeta.size > 200 * 1024 * 1024 && window.showSaveFilePicker) {
+    if (pickMeta.v3 && pickMeta.size > 200 * 1024 * 1024 && window.showSaveFilePicker) {
       $("btnFetch").style.display = "";
       msg.className = "msg ok";
       lastPickStatus = { key: "large_click_fetch" };
@@ -1154,10 +1160,14 @@ async function doFetch() {
   $("btnFetch").disabled = false;
 }
 $("btnFetch").onclick = async () => {
-  window._saveHandle = null;
-  if (pickMeta && pickMeta.v3 && pickMeta.file_count === 1 && pickMeta.size > 200 * 1024 * 1024 && window.showSaveFilePicker) {
+  window._saveHandle = null; window._saveDir = null;
+  if (pickMeta && pickMeta.v3 && pickMeta.size > 200 * 1024 * 1024) {
     try {
-      window._saveHandle = await showSaveFilePicker({ suggestedName: "download" });
+      if (pickMeta.file_count > 1 && window.showDirectoryPicker) {
+        window._saveDir = await showDirectoryPicker();
+      } else if (window.showSaveFilePicker) {
+        window._saveHandle = await showSaveFilePicker({ suggestedName: "download" });
+      }
     } catch (e) {
       if (e && e.name === "AbortError") return;
     }

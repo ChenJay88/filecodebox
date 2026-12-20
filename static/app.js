@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "4";
+const I18N_VER = "13";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const MAX_FILE = 10 * 1024 * 1024 * 1024; // fallback until /api/config answers; matches backend default
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
@@ -267,6 +267,10 @@ async function zipFiles(fs) {
 }
 
 /* copy buttons with fallback and error feedback */
+let pendingAutoCopyCleanup = null;
+function clearPendingAutoCopy() {
+  if (pendingAutoCopyCleanup) { pendingAutoCopyCleanup(); pendingAutoCopyCleanup = null; }
+}
 async function copyTextSafe(text, el) {
   if (navigator.clipboard && navigator.clipboard.writeText) {
     try { await navigator.clipboard.writeText(text); return true; } catch (e) {}
@@ -274,10 +278,55 @@ async function copyTextSafe(text, el) {
   if (el && el.select) {
     try { el.focus(); el.select(); if (document.execCommand("copy")) return true; } catch (e) {}
   }
+  // Off-screen textarea fallback for execCommand when no input element was passed
+  try {
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.setAttribute("readonly", "");
+    ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
+    document.body.appendChild(ta);
+    ta.focus();
+    ta.select();
+    const ok = document.execCommand("copy");
+    ta.remove();
+    if (ok) return true;
+  } catch (e) {}
   return false;
+}
+function scheduleAutoCopy(text, okKey) {
+  clearPendingAutoCopy();
+  let done = false;
+  async function tryNow() {
+    if (done) return;
+    const ok = await copyTextSafe(text);
+    if (!ok || done) return;
+    done = true;
+    clearPendingAutoCopy();
+    if ($("sendResult").style.display !== "none") {
+      $("sendMsg").className = "msg ok";
+      lastSendStatusKey = okKey;
+      $("sendMsg").textContent = t(okKey);
+    }
+  }
+  const onFocus = () => { setTimeout(tryNow, 50); };
+  const onPointer = e => {
+    if (e.target && e.target.closest && e.target.closest("[data-copy], #btnAgain, #btnReset")) {
+      clearPendingAutoCopy();
+      return;
+    }
+    tryNow();
+  };
+  window.addEventListener("focus", onFocus);
+  document.addEventListener("pointerdown", onPointer, true);
+  pendingAutoCopyCleanup = () => {
+    done = true;
+    window.removeEventListener("focus", onFocus);
+    document.removeEventListener("pointerdown", onPointer, true);
+  };
 }
 document.querySelectorAll("[data-copy]").forEach(btn => {
   btn.onclick = async () => {
+    clearPendingAutoCopy();
     const id = btn.getAttribute("data-copy");
     const el = $(id);
     if (el.select) el.select();
@@ -585,75 +634,402 @@ async function v3Upload(files, code, key, onProgress) {
   if (done.status !== 200) { const e = new Error("direct3 complete failed"); e.res = done; throw e; }
   return done.json;
 }
-async function v3DownloadFile(url, ctSize, key, onProgress) {
-  const n = Math.max(1, Math.ceil((ctSize - 12) / (V3_CHUNK + 16)));
-  const headResp = await fetch(url, { headers: { Range: "bytes=0-11" } });
-  if (!headResp.ok) throw new Error("HTTP " + headResp.status);
-  const baseIv = new Uint8Array(await headResp.arrayBuffer());
-  async function fetchChunk(i) {
-    const start = i === 0 ? 12 : 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
-    const end = Math.min(ctSize - 1, start + (i === 0 ? V3_CHUNK - 12 + 16 : V3_CHUNK + 16) - 1);
-    let lastErr = null;
-    for (let tt = 0; tt < 3; tt++) {
-      try {
-        const r = await fetch(url, { headers: { Range: "bytes=" + start + "-" + end } });
-        if (r.status !== 206 && !(i === 0 && r.status === 200)) throw new Error("range HTTP " + r.status);
-        let ct = new Uint8Array(await r.arrayBuffer());
-        if (r.status === 200) ct = ct.subarray(start, end + 1);
-        return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
-      } catch (err) { lastErr = err; await new Promise(r => setTimeout(r, 600 * (tt + 1))); }
+async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, state) {
+  const need = end - start + 1;
+  let lastErr = null;
+  for (let tt = 0; tt < 4; tt++) {
+    const useFb = !!(fallbackUrl && ((state && state.useFallback) || tt >= 2));
+    const target = useFb ? fallbackUrl : url;
+    const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    try {
+      if (onChunkBytes) onChunkBytes(0);
+      const r = await fetch(target, { headers: { Range: "bytes=" + start + "-" + end }, signal: ac ? ac.signal : undefined });
+      if (r.status === 206 || (r.status === 200 && ctSize === need)) {
+        if (r.body && r.body.getReader && onChunkBytes) {
+          const reader = r.body.getReader();
+          const out = new Uint8Array(need);
+          let off = 0;
+          try {
+            while (off < need) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const take = Math.min(value.length, need - off);
+              out.set(value.subarray(0, take), off);
+              off += take;
+              onChunkBytes(off);
+            }
+          } catch (readErr) {
+            if (ac) try { ac.abort(); } catch (_) {}
+            throw readErr;
+          }
+          if (off !== need) throw new Error("short range " + off + "/" + need);
+          return out;
+        }
+        const buf = new Uint8Array(await r.arrayBuffer());
+        if (buf.length !== need) throw new Error("short range " + buf.length + "/" + need);
+        if (onChunkBytes) onChunkBytes(need);
+        return buf;
+      }
+      if (r.status === 200) {
+        if (start === 0 && r.body && r.body.getReader) {
+          // Cold CDN edge ignored Range on chunk 0: read only the first `need` bytes and abort immediately.
+          const reader = r.body.getReader();
+          const out = new Uint8Array(need);
+          let off = 0;
+          try {
+            while (off < need) {
+              const { done, value } = await reader.read();
+              if (done) break;
+              const take = Math.min(value.length, need - off);
+              out.set(value.subarray(0, take), off);
+              off += take;
+              if (onChunkBytes) onChunkBytes(off);
+            }
+          } finally {
+            try { await reader.cancel(); } catch (_) {}
+            if (ac) try { ac.abort(); } catch (_) {}
+          }
+          if (off === need) return out;
+          throw new Error("short stream " + off + "/" + need);
+        }
+        if (ac) try { ac.abort(); } catch (_) {}
+        if (r.body && r.body.cancel) { try { await r.body.cancel(); } catch (_) {} }
+        // Sticky fallback to direct R2 presigned URL (guaranteed 206) so subsequent chunks don't stall.
+        if (!useFb && fallbackUrl && state) state.useFallback = true;
+        throw new Error("range ignored (HTTP 200)");
+      }
+      if (ac) try { ac.abort(); } catch (_) {}
+      throw new Error("range HTTP " + r.status);
+    } catch (err) {
+      if (ac) try { ac.abort(); } catch (_) {}
+      if (onChunkBytes) onChunkBytes(0);
+      lastErr = err;
+      if (!useFb && fallbackUrl && state && tt >= 1) state.useFallback = true;
+      await new Promise(r => setTimeout(r, 300 * (tt + 1)));
     }
-    throw lastErr || new Error("v3 download failed");
   }
-  const first = await fetchChunk(0);
+  throw lastErr || new Error("v3 range failed");
+}
+async function v3PeekFile(url, fallbackUrl, ctSize, key) {
+  const n = Math.max(1, Math.ceil(ctSize / (V3_CHUNK + 16)));
+  const end0 = Math.min(ctSize - 1, V3_CHUNK + 15);
+  const raw0 = await v3FetchRange(url, fallbackUrl, 0, end0, ctSize);
+  if (raw0.length < 28) throw new Error("corrupt chunk 0");
+  const baseIv = raw0.slice(0, 12);
+  const ct0 = raw0.subarray(12);
+  let first;
+  try {
+    first = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, 0) }, key, ct0));
+  } catch (e) {
+    throw userError(t("decrypt_failed"));
+  }
   const hlen = new DataView(first.buffer, first.byteOffset).getUint32(0, false);
   const header = JSON.parse(new TextDecoder().decode(first.slice(4, 4 + hlen)));
   const headLen = 4 + hlen;
-  let doneBytes = first.length + 16;
-  onProgress(Math.min(1, doneBytes / ctSize));
-  let writable = null;
-  if (ctSize > 200 * 1024 * 1024 && window._saveHandle) {
-    try { writable = await window._saveHandle.createWritable(); window._saveHandle = (window._saveHandles || []).shift() || null; }
-    catch (e) { writable = null; }
+  const plainSize = Math.max(0, ctSize - 12 - 16 * n - headLen);
+  return { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen, plainSize };
+}
+/* ---------- Service Worker native streaming download (zero RAM OOM, zero folder-picker errors) ---------- */
+let swRegPromise = null;
+async function ensureSW() {
+  if (!("serviceWorker" in navigator)) return null;
+  try {
+    if (!swRegPromise) {
+      swRegPromise = navigator.serviceWorker.register("/sw.js?v=1", { scope: "/" }).catch(() => null);
+    }
+    const reg = await swRegPromise;
+    if (!reg) return null;
+    if (navigator.serviceWorker.controller) return navigator.serviceWorker.controller;
+    // Wait briefly for clients.claim() on first visit
+    await new Promise(resolve => {
+      const timer = setTimeout(resolve, 2500);
+      const onCtrl = () => { clearTimeout(timer); navigator.serviceWorker.removeEventListener("controllerchange", onCtrl); resolve(); };
+      navigator.serviceWorker.addEventListener("controllerchange", onCtrl);
+      if (navigator.serviceWorker.controller) onCtrl();
+    });
+    return navigator.serviceWorker.controller || null;
+  } catch (e) {
+    return null;
   }
-  if (!writable && ctSize > 200 * 1024 * 1024 && window.showSaveFilePicker) {
-    try {
-      const fh = await showSaveFilePicker({ suggestedName: header.name || "download" });
-      writable = await fh.createWritable();
-    } catch (e) { writable = null; }
+}
+async function swStartDownload(filename, size, mime) {
+  const sw = await ensureSW();
+  if (!sw) return null;
+  const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
+  const mc = new MessageChannel();
+  let cancelled = false;
+  let outstanding = 0;
+  let pullWaiters = [];
+  let readyResolve = null;
+  const readyPromise = new Promise((res, rej) => {
+    readyResolve = res;
+    setTimeout(() => rej(new Error("SW timeout")), 2500);
+  });
+
+  function wakeWaiters(err) {
+    const ws = pullWaiters;
+    pullWaiters = [];
+    ws.forEach(w => err ? w.rej(err) : w.res());
+  }
+
+  mc.port1.onmessage = ev => {
+    const m = ev.data;
+    if (!m) return;
+    if (m.type === "ready" && readyResolve) {
+      const r = readyResolve; readyResolve = null; r();
+    } else if (m.type === "pull") {
+      outstanding = Math.max(0, outstanding - 1);
+      if (outstanding < 2) wakeWaiters(null);
+    } else if (m.type === "cancel") {
+      cancelled = true;
+      const err = new Error("Download cancelled");
+      err.name = "AbortError";
+      wakeWaiters(err);
+    }
+  };
+
+  sw.postMessage({ type: "register", id, filename, size, mime: mime || "application/octet-stream" }, [mc.port2]);
+  try {
+    await readyPromise;
+  } catch (e) {
+    try { mc.port1.close(); } catch (_) {}
+    return null;
+  }
+
+  const iframe = document.createElement("iframe");
+  iframe.style.display = "none";
+  iframe.src = "/_dl/" + id + "/" + encodeURIComponent(filename);
+  document.body.appendChild(iframe);
+
+  const keepalive = setInterval(() => {
+    if (!cancelled) { try { mc.port1.postMessage({ type: "ping" }); } catch (_) {} }
+  }, 10000);
+
+  return {
+    isCancelled: () => cancelled,
+    async write(u8) {
+      if (cancelled) { const e = new Error("Download cancelled"); e.name = "AbortError"; throw e; }
+      const copy = (u8.byteOffset === 0 && u8.byteLength === u8.buffer.byteLength) ? u8 : u8.slice();
+      outstanding++;
+      mc.port1.postMessage({ type: "chunk", data: copy.buffer }, [copy.buffer]);
+      if (outstanding >= 2 && !cancelled) {
+        await new Promise((res, rej) => pullWaiters.push({ res, rej }));
+      }
+    },
+    close() {
+      clearInterval(keepalive);
+      try { mc.port1.postMessage({ type: "end" }); } catch (_) {}
+      try { mc.port1.close(); } catch (_) {}
+      setTimeout(() => { try { iframe.remove(); } catch (_) {} }, 5000);
+    },
+    abort(reason) {
+      cancelled = true;
+      clearInterval(keepalive);
+      try { mc.port1.postMessage({ type: "abort", reason: reason || "error" }); } catch (_) {}
+      try { mc.port1.close(); } catch (_) {}
+      setTimeout(() => { try { iframe.remove(); } catch (_) {} }, 1000);
+    }
+  };
+}
+async function v3StreamToSW(peek, key, swSink, onProgress) {
+  const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen } = peek;
+  const rangeState = { useFallback: false };
+  let pushedBytes = first.length + 28;
+  let readyBytes = 0;
+  const inFlight = new Map();
+  let maxFrac = 0, lastPaint = 0;
+  function reportProgress(force) {
+    const now = Date.now();
+    if (!force && now - lastPaint < 120) return;
+    lastPaint = now;
+    let cur = pushedBytes + readyBytes;
+    inFlight.forEach(v => { cur += v; });
+    const frac = Math.min(0.999, Math.max(maxFrac, cur / ctSize));
+    maxFrac = frac;
+    onProgress(frac);
+  }
+  // Slice chunk 0 so peek.first stays reusable if user retries
+  await swSink.write(first.slice(headLen));
+  reportProgress(true);
+  if (n <= 1) {
+    swSink.close();
+    onProgress(1);
+    return { header, streamed: true, size: peek.plainSize };
+  }
+
+  const WINDOW = 4;
+  const ready = new Map();
+  let nextFetch = 1, nextPush = 1, aborted = false, fatalErr = null;
+  let windowWaiters = [];
+  let pumpRunning = false;
+  let pumpPromise = Promise.resolve();
+
+  function wakeWindow() {
+    const ws = windowWaiters;
+    windowWaiters = [];
+    ws.forEach(fn => fn());
+  }
+
+  function triggerPump() {
+    if (pumpRunning || aborted) return pumpPromise;
+    pumpRunning = true;
+    pumpPromise = (async () => {
+      try {
+        while (!aborted && ready.has(nextPush)) {
+          const chunk = ready.get(nextPush);
+          ready.delete(nextPush);
+          const cLen = chunk.length + 16;
+          readyBytes = Math.max(0, readyBytes - cLen);
+          pushedBytes += cLen;
+          nextPush++;
+          wakeWindow();
+          await swSink.write(chunk);
+          reportProgress(false);
+        }
+      } catch (e) {
+        aborted = true;
+        fatalErr = e;
+        wakeWindow();
+      } finally {
+        pumpRunning = false;
+        if (!aborted && ready.has(nextPush)) triggerPump();
+      }
+    })();
+    return pumpPromise;
+  }
+
+  async function worker() {
+    while (!aborted) {
+      if (swSink.isCancelled()) {
+        aborted = true;
+        const e = new Error("Download cancelled"); e.name = "AbortError";
+        fatalErr = e; wakeWindow(); return;
+      }
+      if (nextFetch >= n) return;
+      if (nextFetch >= nextPush + WINDOW) {
+        await new Promise(res => windowWaiters.push(res));
+        continue;
+      }
+      const i = nextFetch++;
+      if (i >= n) return;
+      const start = 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
+      const end = Math.min(ctSize - 1, start + (V3_CHUNK + 16) - 1);
+      const ct = await v3FetchRange(url, fallbackUrl, start, end, ctSize, loaded => {
+        inFlight.set(i, loaded);
+        reportProgress(false);
+      }, rangeState);
+      inFlight.delete(i);
+      if (aborted) return;
+      let plain;
+      try {
+        plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
+      } catch (e) {
+        throw new Error("chunk " + i + " decrypt failed (" + (e.name || "OperationError") + ")");
+      }
+      if (aborted) return;
+      ready.set(i, plain);
+      readyBytes += plain.length + 16;
+      reportProgress(false);
+      triggerPump();
+    }
+  }
+
+  try {
+    await Promise.all(Array.from({ length: Math.min(3, n - 1) }, worker));
+    await triggerPump();
+    if (fatalErr) throw fatalErr;
+    swSink.close();
+    onProgress(1);
+    return { header, streamed: true, size: peek.plainSize };
+  } catch (e) {
+    aborted = true;
+    wakeWindow();
+    swSink.abort((e && e.message) || "error");
+    throw e;
+  }
+}
+
+async function v3StreamDownload(peek, key, saveHandle, onProgress) {
+  const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen } = peek;
+  const rangeState = { useFallback: false };
+  let doneBytes = first.length + 28;
+  const inFlight = new Map();
+  let maxFrac = 0, lastPaint = 0;
+  function reportProgress(force) {
+    const now = Date.now();
+    if (!force && now - lastPaint < 120) return;
+    lastPaint = now;
+    let cur = doneBytes;
+    inFlight.forEach(v => { cur += v; });
+    const frac = Math.min(0.999, Math.max(maxFrac, cur / ctSize));
+    maxFrac = frac;
+    onProgress(frac);
+  }
+  reportProgress(true);
+  let writable = null;
+  if (saveHandle) {
+    writable = await saveHandle.createWritable();
+  }
+  let writeChain = Promise.resolve();
+  function queueWrite(position, data) {
+    writeChain = writeChain.then(() => writable.write({ type: "write", position, data }));
+    return writeChain;
   }
   const plainParts = writable ? null : new Array(n);
   if (writable) {
-    await writable.write({ type: "write", position: 0, data: first.slice(headLen) });
+    await queueWrite(0, first.slice(headLen));
   } else {
     plainParts[0] = first.slice(headLen);
   }
-  let next = 1;
+  async function fetchChunk(i) {
+    const start = 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
+    const end = Math.min(ctSize - 1, start + (V3_CHUNK + 16) - 1);
+    const ct = await v3FetchRange(url, fallbackUrl, start, end, ctSize, loaded => {
+      inFlight.set(i, loaded);
+      reportProgress(false);
+    }, rangeState);
+    inFlight.delete(i);
+    try {
+      return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
+    } catch (e) {
+      throw new Error("chunk " + i + " decrypt failed (" + (e.name || "OperationError") + ")");
+    }
+  }
+  let next = 1, aborted = false;
   async function worker() {
-    while (true) {
+    while (!aborted) {
       const i = next++; if (i >= n) return;
       const plain = await fetchChunk(i);
+      if (aborted) return;
       if (writable) {
         const plainOffset = (V3_CHUNK - 12) + (i - 1) * V3_CHUNK;
-        await writable.write({ type: "write", position: plainOffset - headLen, data: plain });
+        await queueWrite(plainOffset - headLen, plain);
       } else {
         plainParts[i] = plain;
       }
       doneBytes += plain.length + 16;
-      onProgress(Math.min(1, doneBytes / ctSize));
+      reportProgress(false);
     }
   }
   try {
-    await Promise.all(Array.from({ length: Math.min(8, Math.max(1, n - 1)) }, worker));
+    await Promise.all(Array.from({ length: Math.min(4, Math.max(1, n - 1)) }, worker));
+    await writeChain;
   } catch (e) {
+    aborted = true;
     if (writable) { try { await writable.abort(); } catch (_) {} }
     throw e;
   }
   if (writable) {
     await writable.close();
-    return { header, blob: null, streamed: true, size: ctSize };
+    onProgress(1);
+    return { header, blob: null, streamed: true, size: peek.plainSize };
   }
-  return { header, blob: new Blob(plainParts, { type: header.type || "application/octet-stream" }) };
+  onProgress(1);
+  return { header, blob: new Blob(plainParts, { type: header.type || "application/octet-stream" }), size: peek.plainSize };
+}
+async function v3DownloadFile(url, fallbackUrl, ctSize, key, onProgress) {
+  const peek = await v3PeekFile(url, fallbackUrl, ctSize, key);
+  return v3StreamDownload(peek, key, null, onProgress);
 }
 function saveBlob(name, blob) {
   const url = URL.createObjectURL(blob);
@@ -749,10 +1125,12 @@ $("btnSend").onclick = async () => {
     renderOutNote();
     $("sendResult").style.display = "block";
     const shareStr = done.secret ? t("share_text_strong", { link }) : t("share_text", { link, code: done.code });
+    const okCopyKey = done.secret ? "auto_copied_strong" : "auto_copied";
     const copied = await copyTextSafe(shareStr);
     msg.className = "msg ok";
-    lastSendStatusKey = copied ? (done.secret ? "auto_copied_strong" : "auto_copied") : "copy_manual";
+    lastSendStatusKey = copied ? okCopyKey : "copy_manual";
     msg.textContent = t(lastSendStatusKey);
+    if (!copied) scheduleAutoCopy(shareStr, okCopyKey);
     $("sendResult").scrollIntoView({ behavior: "smooth", block: "center" });
   } catch (e) {
     msg.className = "msg err"; msg.textContent = e.message;
@@ -761,6 +1139,7 @@ $("btnSend").onclick = async () => {
   $("progWrap").style.display = "none"; $("progBar").style.width = "0";
 };
 function resetSend() {
+  clearPendingAutoCopy();
   lastResult = null; lastSendStatusKey = null;
   $("sendResult").style.display = "none"; $("sendMsg").textContent = "";
   $("progWrap").style.display = "none"; $("progBar").style.width = "0";
@@ -795,7 +1174,34 @@ function saveBytes(name, bytes, type) {
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 4000);
 }
-function makeFileRow(name, size, onDownload) {
+function safeFileName(name) {
+  const s = String(name || "download").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim();
+  return s || "download";
+}
+function savePickerOpts(name, mimeType) {
+  const suggestedName = safeFileName(name);
+  const opts = { suggestedName };
+  const m = suggestedName.match(/(\.[A-Za-z0-9]{1,10})$/);
+  if (m) {
+    const ext = m[1].toLowerCase();
+    const mime = /^[a-z0-9.+-]+\/[a-z0-9.+-]+$/i.test(mimeType || "") ? mimeType : "application/octet-stream";
+    opts.types = [{ description: ext.slice(1).toUpperCase(), accept: { [mime]: [ext] } }];
+  }
+  return opts;
+}
+function uniqueFileName(name, used) {
+  const base = safeFileName(name);
+  if (!used.has(base)) { used.add(base); return base; }
+  const i = base.lastIndexOf(".");
+  for (let k = 1; ; k++) {
+    const cand = i > 0 ? base.slice(0, i) + " (" + k + ")" + base.slice(i) : base + " (" + k + ")";
+    if (!used.has(cand)) { used.add(cand); return cand; }
+  }
+}
+function isMobileInAppBrowser() {
+  return /MicroMessenger|QQ\//i.test(navigator.userAgent) && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
+}
+function makeFileRow(name, size, onDownload, withBar) {
   const row = document.createElement("div");
   row.className = "file-row";
   const info = document.createElement("div");
@@ -805,11 +1211,21 @@ function makeFileRow(name, size, onDownload) {
   const sizeEl = document.createElement("div");
   sizeEl.className = "file-size"; sizeEl.textContent = fmtSize(size);
   info.appendChild(nameEl); info.appendChild(sizeEl);
+  if (withBar) {
+    const bar = document.createElement("div");
+    bar.style.cssText = "height:8px;background:#FFF3D6;border:1.5px solid #22252D;border-radius:999px;margin-top:6px;overflow:hidden";
+    const fill = document.createElement("div");
+    fill.style.cssText = "height:100%;width:0%;background:#2EC4B6;transition:width .18s";
+    bar.appendChild(fill);
+    info.appendChild(bar);
+    row._bar = fill;
+  }
   const btn = document.createElement("button");
   btn.className = "btn download-btn"; btn.type = "button";
   btn.textContent = t("download_btn");
   btn.setAttribute("aria-label", t("download_btn") + " " + (name || ""));
   btn.onclick = onDownload;
+  row._btn = btn;
   row.appendChild(info); row.appendChild(btn);
   return row;
 }
@@ -932,17 +1348,7 @@ async function doLookup(auto) {
   catch (e) { msg.className = "msg err"; msg.textContent = t("err_lookup_bad_json"); return; }
   renderPickInfo();
   if (auto) {
-    // Large single v3 file on browsers with File System Access API: pause for one click
-    // so showSaveFilePicker gets a user gesture and streams straight to disk.
-    if (pickMeta.v3 && pickMeta.size > 200 * 1024 * 1024 && window.showSaveFilePicker) {
-      $("btnFetch").style.display = "";
-      msg.className = "msg ok";
-      lastPickStatus = { key: "large_click_fetch" };
-      msg.textContent = t("large_click_fetch");
-      $("btnFetch").scrollIntoView({ behavior: "smooth", block: "center" });
-    } else {
-      doFetch();
-    }
+    doFetch();
   } else {
     $("btnFetch").style.display = "";
     $("btnFetch").scrollIntoView({ behavior: "smooth", block: "center" });
@@ -1022,7 +1428,7 @@ async function fetchCipher(meta, onProgress) {
 
 async function doFetch() {
   const msg = $("pickMsg");
-  if (/MicroMessenger|QQ\//i.test(navigator.userAgent) && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent) && pickMeta && pickMeta.kind === "file") {
+  if (isMobileInAppBrowser() && pickMeta && pickMeta.kind === "file") {
     msg.className = "msg err";
     lastPickStatus = { key: "wechat_block", err: true };
     msg.textContent = t("wechat_block");
@@ -1051,55 +1457,171 @@ async function doFetch() {
       const ur = await fetch("/api/fetch/" + pickMeta.code + "/urls");
       const uj = ur.ok ? await ur.json() : null;
       if (!uj || !uj.direct) throw new Error(ur.status === 404 ? t("err_not_found") : "direct urls unavailable");
+      const fbUrls = uj.fallback_urls || [];
+      const totalCt = uj.sizes.reduce((a, b) => a + b, 0);
+      const LARGE_THRESHOLD = 200 * 1024 * 1024;
+      if (totalCt > LARGE_THRESHOLD) {
+        // Pre-warm Service Worker during chunk-0 peek so native browser streaming is ready.
+        const swWarm = ensureSW();
+        const peeks = [];
+        for (let i = 0; i < uj.urls.length; i++) {
+          msg.textContent = t("peeking_files", { pct: Math.round((i / uj.urls.length) * 100) });
+          peeks.push(await v3PeekFile(uj.urls[i], fbUrls[i] || "", uj.sizes[i], key));
+        }
+        await swWarm;
+        const box = $("fileList"); box.innerHTML = "";
+        const burnCode = pickMeta.burn ? pickMeta.code : null;
+        const doneFlags = new Array(peeks.length).fill(false);
+        const rows = [];
+        let batchBusy = false;
+
+        async function downloadOne(pk, idx, allowPicker) {
+          const row = rows[idx];
+          const btn = row._btn;
+          const fname = safeFileName(pk.header.name);
+          btn.disabled = true;
+          btn.textContent = "0%";
+          if (row._bar) row._bar.style.width = "0%";
+          msg.className = "msg";
+          msg.textContent = "";
+          lastPickStatus = null;
+          try {
+            // Primary path: Service Worker native browser download (straight to Downloads,
+            // real filename & extension, ~32MB RAM, zero folder-picker system-file errors!).
+            const swSink = await swStartDownload(fname, pk.plainSize, pk.header.type);
+            let res;
+            const onFileProg = frac => {
+              const pct = frac >= 1 ? 100 : Math.min(99, Math.floor(frac * 100));
+              btn.textContent = pct + "%";
+              if (row._bar) row._bar.style.width = (Math.min(1, frac) * 100).toFixed(1) + "%";
+            };
+            if (swSink) {
+              res = await v3StreamToSW(pk, key, swSink, onFileProg);
+            } else {
+              // Fallback when SW unavailable (e.g. private browsing): single-file picker or Blob
+              let handle = null;
+              if (allowPicker && window.showSaveFilePicker) {
+                try {
+                  handle = await showSaveFilePicker(savePickerOpts(pk.header.name, pk.header.type));
+                } catch (e) {
+                  if (e && e.name === "AbortError") {
+                    btn.disabled = false; btn.textContent = t("download_btn");
+                    return "aborted";
+                  }
+                  handle = null;
+                }
+              }
+              res = await v3StreamDownload(pk, key, handle, onFileProg);
+              if (!res.streamed) saveBlob(fname, res.blob);
+            }
+            if (row._bar) row._bar.style.width = "100%";
+            btn.textContent = t("saved_btn");
+            btn.disabled = false;
+            doneFlags[idx] = true;
+            if (burnCode && doneFlags.every(Boolean)) {
+              postJSON("/api/fetch/" + burnCode + "/burned", {}).catch(() => {});
+            }
+            return "ok";
+          } catch (err) {
+            btn.disabled = false;
+            btn.textContent = t("download_btn");
+            if (err && err.name === "AbortError") return "aborted";
+            msg.className = "msg err";
+            msg.textContent = err && err.userMsg ? err.message : t("fetch_failed", { msg: (err && (err.message || err.name)) || String(err) });
+            return "error";
+          }
+        }
+
+        peeks.forEach((pk, idx) => {
+          const row = makeFileRow(pk.header.name, pk.plainSize, async () => {
+            if (batchBusy) return;
+            await downloadOne(pk, idx, true);
+          }, true);
+          rows.push(row);
+          box.appendChild(row);
+        });
+
+        if (peeks.length > 1) {
+          const all = document.createElement("button");
+          all.className = "btn block"; all.style.marginTop = "10px";
+          all.textContent = t("download_all");
+          all.onclick = async () => {
+            if (batchBusy) return;
+            batchBusy = true;
+            all.disabled = true;
+            const swReady = !!(await ensureSW());
+            const queue = peeks.map((_, i) => i).filter(i => !doneFlags[i]);
+            let anyError = false;
+            try {
+              if (swReady) {
+                // Stream up to 2 files concurrently directly to native Downloads manager
+                const concurrency = Math.min(2, queue.length);
+                let qPos = 0;
+                async function batchWorker() {
+                  while (qPos < queue.length) {
+                    const idx = queue[qPos++];
+                    const st = await downloadOne(peeks[idx], idx, false);
+                    if (st === "error") anyError = true;
+                  }
+                }
+                await Promise.all(Array.from({ length: concurrency }, batchWorker));
+              } else {
+                for (const idx of queue) {
+                  const st = await downloadOne(peeks[idx], idx, false);
+                  if (st === "error") { anyError = true; break; }
+                  await new Promise(r => setTimeout(r, 700));
+                }
+              }
+              if (!anyError && doneFlags.every(Boolean)) {
+                msg.className = "msg ok";
+                lastPickStatus = { key: "saved_all", vars: { n: peeks.length } };
+                msg.textContent = t("saved_all", { n: peeks.length });
+              }
+            } finally {
+              batchBusy = false;
+              all.disabled = doneFlags.every(Boolean);
+            }
+          };
+          box.appendChild(all);
+        }
+
+        box.style.display = "";
+        box.scrollIntoView({ behavior: "smooth", block: "center" });
+        msg.className = "msg ok";
+        const readyKey = peeks.length > 1 ? "large_click_fetch" : "large_click_fetch_single";
+        lastPickStatus = { key: readyKey };
+        msg.textContent = t(readyKey);
+        if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
+        $("btnFetch").disabled = false;
+        return;
+      }
       const entries = [];
-      const box0 = $("fileList"); box0.innerHTML = ""; box0.style.display = "";
-      const rows = uj.urls.map((u, i) => {
-        const row = makeFileRow("文件 " + (i + 1), uj.sizes[i], () => {});
-        row.querySelector(".download-btn").textContent = "0%";
-        const bar = document.createElement("div");
-        bar.style.cssText = "height:8px;background:#eee;border-radius:4px;margin-top:6px;overflow:hidden";
-        bar.innerHTML = '<div style="height:100%;width:0%;background:#ff5c8a;transition:width .3s"></div>';
-        row.querySelector(".file-info").appendChild(bar);
-        row._bar = bar.firstChild;
-        row.querySelector(".download-btn").disabled = true;
-        box0.appendChild(row);
-        return row;
-      });
       for (let i = 0; i < uj.urls.length; i++) {
-        const got = await v3DownloadFile(uj.urls[i], uj.sizes[i], key, frac => {
-          rows[i].querySelector(".download-btn").textContent = Math.round(frac * 100) + "%";
-          if (rows[i]._bar) rows[i]._bar.style.width = Math.round(frac * 100) + "%";
+        msg.textContent = t("fetching", { pct: Math.round(i / uj.urls.length * 100) });
+        const got = await v3DownloadFile(uj.urls[i], fbUrls[i] || "", uj.sizes[i], key, frac => {
           msg.textContent = t("fetching", { pct: Math.round((i + frac) / uj.urls.length * 100) });
         });
-        rows[i].querySelector(".file-name").textContent = got.header.name || "download";
-        rows[i].querySelector(".download-btn").textContent = got.streamed ? "已保存" : t("download_btn");
-        rows[i].querySelector(".download-btn").disabled = !!got.streamed;
-        if (!got.streamed) rows[i].querySelector(".download-btn").onclick = () => saveBlob(got.header.name, got.blob);
         entries.push(got);
       }
       if (entries.length === 1) {
         const en = entries[0];
-        if (en.streamed) {
-          showSingleFile(en.header.name, en.size, () => {});
-          msg.className = "msg ok";
-          lastPickStatus = { key: "saved_file", vars: { name: en.header.name || "" } };
-          msg.textContent = t("saved_file", { name: en.header.name || "" });
-        } else {
-          showSingleFile(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob));
-          saveBlob(en.header.name, en.blob);
-          msg.className = "msg ok";
-          lastPickStatus = { key: "downloaded", vars: { name: en.header.name || "" } };
-          msg.textContent = t("downloaded", { name: en.header.name || "" });
-        }
+        showSingleFile(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob));
+        saveBlob(en.header.name, en.blob);
+        msg.className = "msg ok";
+        lastPickStatus = { key: "downloaded", vars: { name: en.header.name || "" } };
+        msg.textContent = t("downloaded", { name: en.header.name || "" });
       } else {
-        const box = $("fileList");
+        const box = $("fileList"); box.innerHTML = "";
+        entries.forEach(en => {
+          box.appendChild(makeFileRow(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob)));
+        });
         const all = document.createElement("button");
         all.className = "btn block"; all.style.marginTop = "8px";
         all.textContent = t("download_all");
         all.onclick = async () => {
           all.disabled = true;
           for (const en of entries) {
-            if (!en.streamed) saveBlob(en.header.name, en.blob);
+            saveBlob(en.header.name, en.blob);
             await new Promise(r => setTimeout(r, 700));
           }
           all.disabled = false;
@@ -1169,26 +1691,12 @@ async function doFetch() {
     }
     if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
   } catch (e) {
-    msg.className = "msg err"; msg.textContent = t("fetch_failed", { msg: (e.name ? e.name + ": " : "") + (e.message || String(e)) });
+    msg.className = "msg err";
+    msg.textContent = e && e.userMsg ? e.message : t("fetch_failed", { msg: (e && (e.message || e.name)) || String(e) });
   }
   $("btnFetch").disabled = false;
 }
-$("btnFetch").onclick = async () => {
-  window._saveHandle = null; window._saveHandles = [];
-  if (pickMeta && pickMeta.v3 && pickMeta.size > 200 * 1024 * 1024) {
-    try {
-      if (window.showSaveFilePicker) {
-        for (let i = 0; i < (pickMeta.file_count || 1); i++) {
-          window._saveHandles.push(await showSaveFilePicker({ suggestedName: "download" + (i ? "-" + (i + 1) : "") }));
-        }
-        window._saveHandle = window._saveHandles.shift();
-      }
-    } catch (e) {
-      if (e && e.name === "AbortError") return;
-    }
-  }
-  doFetch();
-};
+$("btnFetch").onclick = doFetch;
 
 /* donate modal & image zoom (CSP-safe: no inline onclick) */
 document.body.appendChild($("donateModal")); document.body.appendChild($("donateBtn"));
@@ -1210,7 +1718,7 @@ async function init() {
     document.body.classList.remove("i18n-pending");
   }
 
-  if (/MicroMessenger|QQ\//i.test(navigator.userAgent) && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent)) {
+  if (isMobileInAppBrowser()) {
     const bar = document.createElement("div");
     bar.id = "wechatBanner";
     bar.style.cssText = "position:fixed;top:0;left:0;right:0;z-index:9999;background:#d6336c;color:#fff;padding:14px 16px;font-size:16px;line-height:1.5;text-align:center;font-weight:600";
@@ -1238,6 +1746,7 @@ async function init() {
     }
   }).catch(() => {});
 
+  ensureSW();
   parseFragment();
 }
 init();

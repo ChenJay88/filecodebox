@@ -149,6 +149,8 @@ def db():
 
 def init_db():
     with db() as conn:
+        if (conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower() != "wal":
+            conn.execute("PRAGMA journal_mode=WAL")
         conn.execute(
             """CREATE TABLE IF NOT EXISTS items (
                 code TEXT PRIMARY KEY,
@@ -168,6 +170,24 @@ def init_db():
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL
             )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS pickup_fails (
+                ip_hash TEXT NOT NULL,
+                ts INTEGER NOT NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pickup_fails_ip_ts ON pickup_fails (ip_hash, ts)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS login_fails (
+                ip TEXT NOT NULL,
+                ts INTEGER NOT NULL
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_login_fails_ip_ts ON login_fails (ip, ts)"
         )
         # migrations for databases created by v1
         cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
@@ -1035,7 +1055,7 @@ def delete_item(code):
         conn.execute("DELETE FROM items WHERE code = ?", (code,))
 
 
-def get_item(code):
+def get_item(code, include_burned=False):
     with db() as conn:
         row = conn.execute("SELECT * FROM items WHERE code = ?", (code,)).fetchone()
     if row is None:
@@ -1043,6 +1063,8 @@ def get_item(code):
     if row["expires"] <= int(time.time()):
         delete_item(code)
         return "expired"
+    if not include_burned and row["burn"] and row["downloads"] > 0:
+        return None
     return row
 
 
@@ -1063,7 +1085,7 @@ def security_headers(resp):
     resp.headers["X-Frame-Options"] = "DENY"
     resp.headers["Referrer-Policy"] = "no-referrer"
     resp.headers["Content-Security-Policy"] = (
-        "default-src 'self'; script-src 'self' 'unsafe-inline' 'wasm-unsafe-eval' https://challenges.cloudflare.com; "
+        "default-src 'self'; script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; "
         "style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; "
         "connect-src 'self' https:; frame-src https://challenges.cloudflare.com; "
         "object-src 'none'; base-uri 'self'; form-action 'self'"
@@ -1881,11 +1903,18 @@ def fetch_direct_urls(code):
         manifest = json.loads(row["files"])
         urls = [_s3_presign_url(cfg, "GET", f["key"], expires=300 if row["burn"] else 3600) for f in manifest]
         with db() as conn:
-            conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
             if row["burn"]:
-                # burn-after-read: issuing the links consumes the item.
-                # Shorten expiry so cleanup deletes objects soon after.
-                conn.execute("UPDATE items SET expires = ? WHERE code = ?", (int(time.time()) + 600, code))
+                # Burn-after-read: atomically consume on first link issuance so
+                # concurrent or repeated /urls calls cannot renew or re-fetch it.
+                cur = conn.execute(
+                    "UPDATE items SET downloads = downloads + 1, expires = MIN(expires, ?) "
+                    "WHERE code = ? AND downloads = 0",
+                    (int(time.time()) + 360, code),
+                )
+                if cur.rowcount == 0:
+                    return jsonify({"error": "not_found"}), 404
+            else:
+                conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
         return jsonify({"direct": True, "urls": urls,
                         "sizes": [f["size"] for f in manifest], "burn": bool(row["burn"])})
     except StorageError:
@@ -1897,13 +1926,14 @@ def fetch_burned(code):
     if _pickup_blocked():
         return jsonify({"error": "too_many_attempts"}), 429
     code = code.upper()
-    row = get_item(code)
+    row = get_item(code, include_burned=True)
     if row is None:
         _pickup_failed()
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"ok": True})
-    if row["burn"]:
+    # Only delete burn items whose download links were actually issued.
+    if row["burn"] and row["downloads"] > 0:
         delete_item(code)
     return jsonify({"ok": True})
 
@@ -1911,19 +1941,20 @@ def fetch_burned(code):
 
 # pickup brute-force guard: failed code lookups per IP (DB, shared by workers)
 def _pickup_blocked():
-    now = int(time.time())
+    cutoff = int(time.time()) - 60
     with db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS pickup_fails (ip_hash TEXT, ts INTEGER)")
-        conn.execute("DELETE FROM pickup_fails WHERE ts < ?", (now - 60,))
-        conn.commit()
-        c = conn.execute("SELECT COUNT(*) AS c FROM pickup_fails WHERE ip_hash = ?", (client_ip_hash(),)).fetchone()["c"]
+        c = conn.execute(
+            "SELECT COUNT(*) AS c FROM pickup_fails WHERE ip_hash = ? AND ts >= ?",
+            (client_ip_hash(), cutoff),
+        ).fetchone()["c"]
     return c >= 10
 
 def _pickup_failed():
     with db() as conn:
-        conn.execute("CREATE TABLE IF NOT EXISTS pickup_fails (ip_hash TEXT, ts INTEGER)")
-        conn.execute("INSERT INTO pickup_fails (ip_hash, ts) VALUES (?, ?)", (client_ip_hash(), int(time.time())))
-        conn.commit()
+        conn.execute(
+            "INSERT INTO pickup_fails (ip_hash, ts) VALUES (?, ?)",
+            (client_ip_hash(), int(time.time())),
+        )
 
 @app.route("/api/item/<code>")
 def item_info(code):
@@ -1961,7 +1992,7 @@ def fetch(code):
         _pickup_failed()
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
-        abort(410)
+        return jsonify({"error": "expired"}), 410
     total = row["size"]
     status = 200
     start, end = 0, total - 1
@@ -1987,9 +2018,9 @@ def fetch(code):
     try:
         stream = storage_stream(row["backend"], row["storage_key"] or (code + ".bin"), start, end)
     except FileNotFoundError:
-        abort(404)
+        return jsonify({"error": "not_found"}), 404
     except StorageError:
-        abort(502)
+        return jsonify({"error": "storage_error"}), 502
     if count_download and not row["burn"]:
         with db() as conn:
             conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
@@ -2043,31 +2074,31 @@ def admin_required(fn):
 @app.route("/api/admin/login", methods=["POST"])
 def admin_login():
     # behind nginx/Cloudflare remote_addr is always 127.0.0.1; key the
-    # failure counter by the real client IP so one person's typos cannot
-    # lock everyone out
+    # failure counter by the real client IP in SQLite so all workers share it
     ip = (
         request.headers.get("X-Real-IP")
         or (request.headers.get("X-Forwarded-For") or "").split(",")[0].strip()
         or request.remote_addr
         or "?"
     )
-    now = time.time()
-    if len(_login_failures) > 2000:
-        for k in list(_login_failures.keys()):
-            if not any(now - t < 600 for t in _login_failures[k]):
-                _login_failures.pop(k, None)
-    fails = [t for t in _login_failures.get(ip, []) if now - t < 600]
-    if len(fails) >= 10:
+    now = int(time.time())
+    with db() as conn:
+        fail_count = conn.execute(
+            "SELECT COUNT(*) AS c FROM login_fails WHERE ip = ? AND ts >= ?",
+            (ip, now - 600),
+        ).fetchone()["c"]
+    if fail_count >= 10:
         return jsonify({"error": "too_many_attempts"}), 429
     data = request.get_json(silent=True) or {}
     pw = data.get("password", "")
     if pw and check_password_hash(get_setting("admin_password_hash"), pw):
         session["admin"] = True
         session.permanent = True
-        _login_failures.pop(ip, None)
+        with db() as conn:
+            conn.execute("DELETE FROM login_fails WHERE ip = ?", (ip,))
         return jsonify({"ok": True, "must_change_password": get_setting("admin_must_change_password") == "1"})
-    fails.append(now)
-    _login_failures[ip] = fails
+    with db() as conn:
+        conn.execute("INSERT INTO login_fails (ip, ts) VALUES (?, ?)", (ip, now))
     return jsonify({"error": "bad_password"}), 403
 
 
@@ -2246,6 +2277,8 @@ def cleanup_loop():
         try:
             with db() as conn:
                 rows = conn.execute("SELECT code FROM items WHERE expires <= ?", (now,)).fetchall()
+                conn.execute("DELETE FROM pickup_fails WHERE ts < ?", (now - 120,))
+                conn.execute("DELETE FROM login_fails WHERE ts < ?", (now - 1200,))
             for r in rows:
                 delete_item(r["code"])
             for name in os.listdir(TMP_DIR):

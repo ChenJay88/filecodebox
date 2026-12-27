@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """SQLite WAL database layer, additive migrations, and settings CRUD."""
+import logging
 import os
 import secrets
 import sqlite3
@@ -35,11 +36,18 @@ def db():
         conn.close()
 
 
+_log = logging.getLogger("filecodebox")
+
+
 def _chmod_private(path, mode):
     try:
         os.chmod(path, mode)
-    except OSError:
-        pass
+    except FileNotFoundError:
+        pass  # e.g. -wal/-shm not created yet
+    except OSError as exc:
+        # Non-fatal (NAS/SMB/FUSE mounts may reject chmod); warn so the
+        # operator can fix ownership/permissions at the mount level.
+        _log.warning("could not chmod %o %s: %s", mode, path, exc)
 
 
 def _add_column(conn, sql):
@@ -263,6 +271,29 @@ def _init_db_locked(conn):
         "CREATE INDEX IF NOT EXISTS idx_p2p_signals_room ON p2p_signals (room_code, target_role, id)"
     )
 
+    # Scoped API tokens (admin/mcp/cli scopes, optional expiry/revocation).
+    # Legacy single admin token remains in settings for rollback compat.
+    conn.execute(
+        """CREATE TABLE IF NOT EXISTS api_tokens (
+            id TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            token_hash TEXT UNIQUE NOT NULL,
+            scopes TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            expires_at INTEGER,
+            revoked_at INTEGER,
+            last_used_at INTEGER
+        )"""
+    )
+    conn.execute(
+        "CREATE INDEX IF NOT EXISTS idx_api_tokens_hash ON api_tokens (token_hash)"
+    )
+    # Snapshot ICE policy on the room so both peers agree even if the
+    # admin flips p2p_force_relay mid-room.
+    cols = {r[1] for r in conn.execute("PRAGMA table_info(p2p_rooms)")}
+    if "ice_policy" not in cols:
+        _add_column(conn, "ALTER TABLE p2p_rooms ADD COLUMN ice_policy TEXT NOT NULL DEFAULT 'all'")
+
     # Multi-worker safe MCP single-use upload tickets
     conn.execute(
         """CREATE TABLE IF NOT EXISTS mcp_tickets (
@@ -369,7 +400,31 @@ def _init_db_locked(conn):
                 conn.execute(
                     "UPDATE settings SET value = '0' WHERE key = 'admin_must_change_password'"
                 )
-                print(f"[filecodebox] admin password reset via {fname}", flush=True)
+                # Rescue reset must revoke everything the old password
+                # authorized: legacy + scoped API tokens and all sessions.
+                conn.execute(
+                    "UPDATE settings SET value = '' WHERE key = 'admin_api_token_hash'"
+                )
+                try:
+                    conn.execute(
+                        "UPDATE api_tokens SET revoked_at = ? WHERE revoked_at IS NULL",
+                        (int(time.time()),),
+                    )
+                except Exception:
+                    pass  # pre-scoped-token schema
+                row = conn.execute(
+                    "SELECT value FROM settings WHERE key = 'admin_session_epoch'"
+                ).fetchone()
+                try:
+                    epoch = int(row[0]) if row else 0
+                except (TypeError, ValueError):
+                    epoch = 0
+                conn.execute(
+                    "INSERT INTO settings (key, value) VALUES ('admin_session_epoch', ?) "
+                    "ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                    (str(epoch + 1),),
+                )
+                _log.warning("admin password reset via %s; API tokens and sessions revoked", fname)
             os.remove(pwfile)
         except OSError:
             pass
@@ -558,6 +613,13 @@ def release_code_reservation(code, owner=None):
             )
 
 
+def pickup_code_length():
+    """Configured generated-code length, clamped 6-10 (never weaker
+    than the historical 6; lookup paths stay length-agnostic so old
+    6-char codes keep working after raising it)."""
+    return max(6, min(setting_int("pickup_code_length", 6), 10))
+
+
 def new_code():
     """Allocate a random unused code, checking every code table including
     unexpired reservations (L23).
@@ -573,7 +635,7 @@ def new_code():
     long upload must reserve_code() it instead of relying on new_code()."""
     with db() as conn:
         for _ in range(200):
-            code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+            code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(pickup_code_length()))
             if not code_in_use(conn, code):
                 return code
     raise RuntimeError("Unable to allocate unique pickup code")

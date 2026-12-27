@@ -1,7 +1,10 @@
 # -*- coding: utf-8 -*-
 """Configuration, defaults, and settings helpers for FileCodeBox."""
+import logging
 import os
 import time
+
+_log = logging.getLogger("filecodebox")
 
 
 def _load_app_version():
@@ -14,7 +17,7 @@ def _load_app_version():
                 return ver
     except OSError:
         pass
-    return "2.2.2"
+    return "2.2.3"
 
 
 APP_VERSION = _load_app_version()
@@ -91,6 +94,8 @@ DEFAULT_SETTINGS = {
     "sftp_host_key": "",
     # Features & integrations
     "p2p_enabled": "1",
+    "p2p_force_relay": "0",  # 1 = iceTransportPolicy relay (requires TURN)
+    "pickup_code_length": "6",  # generated code length, clamped 6-10
     "p2p_ice_servers": "stun:stun.miwifi.com:3478,stun:stun.qq.com:3478,stun:stun.cloudflare.com:3478",
     "collect_enabled": "1",
     "cli_enabled": "0",  # plaintext, no Turnstile: opt-in only
@@ -140,8 +145,10 @@ class Paths:
                 os.makedirs(d, exist_ok=True)
                 try:
                     os.chmod(d, 0o700)
-                except OSError:
-                    pass
+                except OSError as exc:
+                    # Non-fatal: some mounts (NAS/SMB/FUSE) reject chmod.
+                    # Tightening is defense-in-depth; never block startup.
+                    _log.warning("could not chmod 700 %s: %s", d, exc)
 
 
 paths = Paths()

@@ -141,12 +141,17 @@ function requireSubtle() {
   return crypto.subtle;
 }
 
+function codeLength() {
+  const n = parseInt(siteConfig && siteConfig.pickup_code_length, 10);
+  return Number.isFinite(n) ? Math.max(6, Math.min(10, n)) : 6;
+}
 function genCode() {
+  const len = codeLength();
   let out = "";
-  while (out.length < 6) {
-    const a = new Uint8Array(12);
+  while (out.length < len) {
+    const a = new Uint8Array(16);
     crypto.getRandomValues(a);
-    for (const b of a) { if (b < 248 && out.length < 6) out += CODE_ALPHABET[b % CODE_ALPHABET.length]; }
+    for (const b of a) { if (b < 248 && out.length < len) out += CODE_ALPHABET[b % CODE_ALPHABET.length]; }
   }
   return out;
 }
@@ -169,14 +174,45 @@ async function deriveKeyFromCode(code) {
     { name: "PBKDF2", salt: TEXT_ENC.encode("wjkdg.com:" + code), iterations: 600000, hash: "SHA-256" },
     base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
-async function deriveKeyArgon2(code) {
-  requireSubtle();
-  const res = await argon2.hash({
+let _argonWorker = null, _argonSeq = 0, _argonQueue = Promise.resolve();
+function _argonHashMain(code) {
+  if (typeof argon2 === "undefined" || typeof WebAssembly === "undefined") {
+    throw userError(t("err_insecure_context"));
+  }
+  return argon2.hash({
     pass: code, salt: "wjkdg.com:" + code,
     time: 3, mem: 65536, hashLen: 32, parallelism: 1,
     type: argon2.ArgonType.Argon2id
+  }).then(res => res.hash);
+}
+function _argonHashWorker(code) {
+  return new Promise((resolve, reject) => {
+    if (!_argonWorker) _argonWorker = new Worker("/static/crypto-worker.js");
+    const id = ++_argonSeq;
+    const onMsg = ev => {
+      if (!ev.data || ev.data.id !== id) return;
+      _argonWorker.removeEventListener("message", onMsg);
+      if (ev.data.error) reject(new Error(ev.data.error));
+      else resolve(new Uint8Array(ev.data.hash));
+    };
+    _argonWorker.addEventListener("message", onMsg);
+    _argonWorker.onerror = e => { _argonWorker = null; reject(e); };
+    _argonWorker.postMessage({ id, code });
   });
-  return crypto.subtle.importKey("raw", res.hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+async function deriveKeyArgon2(code) {
+  requireSubtle();
+  // Serialize derivations (one 64MiB Argon2 at a time), in a Worker when
+  // available; fall back to main thread only if the worker cannot start.
+  const run = async () => {
+    let hash;
+    try { hash = await _argonHashWorker(code); }
+    catch (_) { hash = await _argonHashMain(code); }
+    return crypto.subtle.importKey("raw", hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+  };
+  const result = _argonQueue.then(run, run);
+  _argonQueue = result.catch(() => {});
+  return result;
 }
 async function encryptWithKey(key, plain) {
   requireSubtle();
@@ -1024,35 +1060,72 @@ async function ensureSW() {
 async function swStartDownload(filename, size, mime) {
   const sw = await ensureSW();
   if (!sw) return null;
-  const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
-  const mc = new MessageChannel();
-  let cancelled = false, outstanding = 0, pullWaiters = [], readyResolve = null;
+  let id, mc;
+  try {
+    id = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
+    mc = new MessageChannel();
+  } catch (_) { return null; }
+  let cancelled = false, outstanding = 0, pullWaiters = [], readyResolve = null, startedResolve = null;
+  let lastPong = Date.now(), iframe = null, keepalive = null;
   const readyPromise = new Promise((res, rej) => {
     readyResolve = res;
     setTimeout(() => rej(new Error("SW timeout")), 2500);
   });
+  const startedPromise = new Promise((res, rej) => {
+    startedResolve = res;
+    setTimeout(() => rej(new Error("SW start timeout")), 5000);
+  });
+  function cleanupDom() {
+    if (keepalive) { clearInterval(keepalive); keepalive = null; }
+    if (iframe) { const f = iframe; iframe = null; setTimeout(() => { try { f.remove(); } catch (_) {} }, 1000); }
+  }
   function wakeWaiters(err) {
     const ws = pullWaiters; pullWaiters = [];
     ws.forEach(w => err ? w.rej(err) : w.res());
+  }
+  function fail(err) {
+    if (cancelled) return;
+    cancelled = true;
+    wakeWaiters(err);
+    cleanupDom();
   }
   mc.port1.onmessage = ev => {
     const m = ev.data;
     if (!m) return;
     if (m.type === "ready" && readyResolve) { const r = readyResolve; readyResolve = null; r(); }
-    else if (m.type === "pull") { outstanding = Math.max(0, outstanding - 1); if (outstanding < 2) wakeWaiters(null); }
-    else if (m.type === "cancel") { cancelled = true; const err = new Error("Download cancelled"); err.name = "AbortError"; wakeWaiters(err); }
+    else if (m.type === "started") { lastPong = Date.now(); if (startedResolve) { const r = startedResolve; startedResolve = null; r(); } }
+    else if (m.type === "pong") { lastPong = Date.now(); }
+    else if (m.type === "pull") { lastPong = Date.now(); outstanding = Math.max(0, outstanding - 1); if (outstanding < 2) wakeWaiters(null); }
+    else if (m.type === "cancel" || m.type === "abort") {
+      const err = new Error("Download cancelled"); err.name = "AbortError"; fail(err);
+    }
   };
-  sw.postMessage({ type: "register", id, filename, size, mime: mime || "application/octet-stream" }, [mc.port2]);
-  try { await readyPromise; }
-  catch (e) { try { mc.port1.close(); } catch (_) {} return null; }
+  try {
+    sw.postMessage({ type: "register", id, filename, size, mime: mime || "application/octet-stream" }, [mc.port2]);
+    await readyPromise;
+  } catch (e) { try { mc.port1.close(); } catch (_) {} return null; }
 
-  const iframe = document.createElement("iframe");
+  iframe = document.createElement("iframe");
   iframe.style.display = "none";
   iframe.src = "/_dl/" + id + "/" + encodeURIComponent(filename);
   document.body.appendChild(iframe);
-  const keepalive = setInterval(() => {
-    if (!cancelled) { try { mc.port1.postMessage({ type: "ping" }); } catch (_) {} }
+  keepalive = setInterval(() => {
+    if (cancelled) return;
+    try { mc.port1.postMessage({ type: "ping" }); } catch (_) {}
+    // Dead-SW watchdog: no pong/pull for 30s while producing => fail the
+    // pending write instead of blocking forever on a dead port.
+    if (Date.now() - lastPong > 30000) {
+      const err = new Error("Download stalled"); err.name = "AbortError"; fail(err);
+    }
   }, 10000);
+  try { await startedPromise; }
+  catch (e) {
+    cancelled = true; cleanupDom();
+    try { mc.port1.postMessage({ type: "abort", reason: "no_start" }); } catch (_) {}
+    try { mc.port1.close(); } catch (_) {}
+    return null;
+  }
+  if (cancelled) return null;
 
   return {
     isCancelled: () => cancelled,
@@ -1066,17 +1139,15 @@ async function swStartDownload(filename, size, mime) {
       }
     },
     close() {
-      clearInterval(keepalive);
       try { mc.port1.postMessage({ type: "end" }); } catch (_) {}
       try { mc.port1.close(); } catch (_) {}
-      setTimeout(() => { try { iframe.remove(); } catch (_) {} }, 5000);
+      cleanupDom();
     },
     abort(reason) {
       cancelled = true;
-      clearInterval(keepalive);
       try { mc.port1.postMessage({ type: "abort", reason: reason || "error" }); } catch (_) {}
       try { mc.port1.close(); } catch (_) {}
-      setTimeout(() => { try { iframe.remove(); } catch (_) {} }, 1000);
+      cleanupDom();
     }
   };
 }
@@ -1542,32 +1613,35 @@ function showFileList(entries, zipBytes) {
 
 /* ---------- Pickup: OTP + hash routing + encrypted & plaintext + auto P2P/Collect routing ---------- */
 const otpCells = Array.from(document.querySelectorAll(".otp-cell"));
+function showOtpCells(n) {
+  otpCells.forEach((c, i) => { c.style.display = i < n ? "" : "none"; });
+}
 function syncCode() {
   $("inCode").value = otpCells.map(c => c.value.toUpperCase()).join("");
   otpCells.forEach(c => c.classList.toggle("filled", !!c.value));
 }
 function setCode(v) {
-  v = (v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 6);
+  v = (v || "").toUpperCase().replace(/[^A-Z0-9]/g, "").slice(0, 10); showOtpCells(Math.max(codeLength(), v.length));
   otpCells.forEach((c, i) => c.value = v[i] || "");
   syncCode();
 }
 function tryHandlePastedLink(text) {
-  const mColMgr = (text || "").match(/#collect-manage\/([A-Za-z0-9]{6})\.([A-Za-z0-9\-_]+)/);
+  const mColMgr = (text || "").match(/#collect-manage\/([A-Za-z0-9]{6,10})\.([A-Za-z0-9\-_]+)/);
   if (mColMgr && window.FCB && window.FCB.openCollectManage) {
     window.FCB.openCollectManage(mColMgr[1].toUpperCase(), mColMgr[2]);
     return true;
   }
-  const mCol = (text || "").match(/#collect\/([A-Za-z0-9]{6})/);
+  const mCol = (text || "").match(/#collect\/([A-Za-z0-9]{6,10})/);
   if (mCol && window.FCB && window.FCB.openCollectDrop) {
     window.FCB.openCollectDrop(mCol[1].toUpperCase());
     return true;
   }
-  const mP2p = (text || "").match(/#p2p\/([A-Za-z0-9]{6})/);
+  const mP2p = (text || "").match(/#p2p\/([A-Za-z0-9]{6,10})/);
   if (mP2p && window.FCB && window.FCB.openP2pReceive) {
     window.FCB.openP2pReceive(mP2p[1].toUpperCase());
     return true;
   }
-  const m = (text || "").match(/#([A-Za-z0-9]{6})(?:\.([A-Za-z0-9\-_]+))?/);
+  const m = (text || "").match(/#([A-Za-z0-9]{6,10})(?:\.([A-Za-z0-9\-_]+))?/);
   if (!m) return false;
   setCode(m[1]);
   legacyKey = m[2] || "";
@@ -1579,17 +1653,17 @@ otpCells.forEach((cell, i) => {
   cell.addEventListener("input", () => {
     let v = cell.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
     if (v.length > 1) {
-      const rest = (otpCells.slice(0, i).map(c => c.value).join("") + v).slice(0, 6);
-      setCode(rest); otpCells[Math.min(rest.length, 5)].focus(); return;
+      const rest = (otpCells.slice(0, i).map(c => c.value).join("") + v).slice(0, 10);
+      setCode(rest); otpCells[Math.min(rest.length, otpCells.length - 1)].focus(); return;
     }
     cell.value = v; syncCode();
-    if (v && i < 5) otpCells[i + 1].focus();
+    if (v && i < otpCells.length - 1) { showOtpCells(Math.max(codeLength(), i + 2)); otpCells[i + 1].focus(); }
     if (otpCells.every(c => c.value)) $("btnLookup").focus();
   });
   cell.addEventListener("keydown", e => {
     if (e.key === "Backspace" && !cell.value && i > 0) { otpCells[i - 1].focus(); otpCells[i - 1].value = ""; syncCode(); e.preventDefault(); }
     if (e.key === "ArrowLeft" && i > 0) otpCells[i - 1].focus();
-    if (e.key === "ArrowRight" && i < 5) otpCells[i + 1].focus();
+    if (e.key === "ArrowRight" && i < otpCells.length - 1) otpCells[i + 1].focus();
     if (e.key === "Enter") doLookup(false);
   });
   cell.addEventListener("paste", e => {
@@ -1627,22 +1701,22 @@ function parseFragment() {
   // Secrets/tokens live in the fragment: strip it from the address bar
   // (and history) as soon as it has been read.
   history.replaceState(null, "", location.pathname + location.search);
-  const mColMgr = h.match(/^collect-manage\/([A-Za-z0-9]{6})\.([A-Za-z0-9\-_]+)$/);
+  const mColMgr = h.match(/^collect-manage\/([A-Za-z0-9]{6,10})\.([A-Za-z0-9\-_]+)$/);
   if (mColMgr && window.FCB && window.FCB.openCollectManage) {
     window.FCB.openCollectManage(mColMgr[1].toUpperCase(), mColMgr[2]);
     return;
   }
-  const mCol = h.match(/^collect\/([A-Za-z0-9]{6})$/);
+  const mCol = h.match(/^collect\/([A-Za-z0-9]{6,10})$/);
   if (mCol && window.FCB && window.FCB.openCollectDrop) {
     window.FCB.openCollectDrop(mCol[1].toUpperCase());
     return;
   }
-  const mP2p = h.match(/^p2p\/([A-Za-z0-9]{6})$/);
+  const mP2p = h.match(/^p2p\/([A-Za-z0-9]{6,10})$/);
   if (mP2p && window.FCB && window.FCB.openP2pReceive) {
     window.FCB.openP2pReceive(mP2p[1].toUpperCase());
     return;
   }
-  const m = h.match(/^([A-Za-z0-9]{6})(?:\.([A-Za-z0-9\-_]+))?$/);
+  const m = h.match(/^([A-Za-z0-9]{6,10})(?:\.([A-Za-z0-9\-_]+))?$/);
   if (m) {
     setCode(m[1]); legacyKey = m[2] || "";
     switchMainTab("pick"); doLookup(true);
@@ -1657,7 +1731,7 @@ async function doLookup(auto) {
   lastPickStatus = null;
   $("btnFetch").style.display = "none"; $("textOut").style.display = "none"; $("textOutBtns").style.display = "none"; $("fileList").style.display = "none";
   pickMeta = null;
-  if (!/^[A-Z0-9]{6}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("code_incomplete", { n: 6 - code.length }); return; }
+  if (!/^[A-Z0-9]{6,10}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("code_incomplete", { n: Math.max(1, codeLength() - code.length) }); return; }
   let r;
   try { r = await fetch("/api/item/" + code); }
   catch (e) { msg.className = "msg err"; msg.textContent = t("err_network"); return; }
@@ -2107,6 +2181,7 @@ async function init() {
 
   fetch("/api/config").then(r => r.json()).then(cfg => {
     siteConfig = cfg || siteConfig;
+    showOtpCells(codeLength());
     if (cfg.max_file_bytes) maxFileBytes = cfg.max_file_bytes;
     if (cfg.max_single_bytes) maxSingleBytes = cfg.max_single_bytes;
     if (cfg.max_files) maxFiles = cfg.max_files;

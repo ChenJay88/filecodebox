@@ -1,6 +1,6 @@
 # 文件快递柜 · FileCodeBox
 
-浏览器端加密的文件与文字快传工具（v2.2.1）：普通/高强度两种加密模式、全后端流式大文件传输、离线二维码扫码快取、WebRTC P2P 直传、反向收集箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
+浏览器端加密的文件与文字快传工具（v2.2.3）：普通/高强度两种加密模式、全后端流式大文件传输、离线二维码扫码快取、WebRTC P2P 直传、反向收集箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
 
 线上实例：[wjkdg.com](https://wjkdg.com) / [filecodebox.com](https://filecodebox.com)
 
@@ -13,7 +13,7 @@
   - **高强度模式（真端到端）**：额外生成 12 位链接专属密钥（`#CODE.secret`，只在链接 fragment 里、永不发送给服务器），连服务器也解不开；取件必须用完整链接。
 - **全后端 GB 级流式直传与零内存解密落盘**：S3/R2 走浏览器直传；本机磁盘 / WebDAV / FTP·FTPS / SFTP 同样走 8 MiB 服务端分片流式加密（突破 500 MB 内存限制，单文件最高 10 GB、总计最高 30 GB）；下载通过自定义 Service Worker（`sw.js` 背压流式落盘，~32 MB 内存不 OOM）支持全部 5 种存储后端。
 - **灵活有效期与取件次数限制**：支持 10 分钟 / 1 小时 / 6 小时 / 1 天 / 7 天 / 30 天到期自动清理，支持自定义最大取件次数（1/3/5/10/50 次或无限次）及阅后即焚（1 次即毁）。
-- **WebRTC P2P 直传**：双方同时在线时通过多 Worker 安全的 SSE 信令建立点对点连接，文件不经过服务器存储；NAT 受限时可一键切换加密存柜，接收方自动跳转取件。**注意：WebRTC 会向对方及 STUN 服务器暴露双方真实 IP。**
+- **WebRTC P2P 直传**：双方同时在线时通过多 Worker 安全的 SSE 信令建立点对点连接，文件不经过服务器存储；NAT 受限时可一键切换加密存柜，接收方自动跳转取件。**注意：WebRTC 会向对方及 STUN 服务器暴露双方真实 IP**；后台配置 TURN 后可开启「强制 TURN 中继」（`iceTransportPolicy=relay`）隐藏双方 IP（静态 TURN 凭据会下发给房间创建/加入者，请轮换并给 coturn 设配额）。取件码长度可在后台设置为 6–10 位（默认 6，存量码不受影响）；普通模式仍建议敏感内容使用高强度模式。
 - **加密收件箱（Inbox，端到端）**：箱主浏览器生成 ECDH P-256 密钥对，公钥存服务器、私钥只在管理链接 fragment 里；投递者用临时 ECDH + AES-256-GCM 加密文件与文件名后投递，服务器全程只见密文。适合收敏感材料。
 - **反向收集箱（Collect Box，明文）**：适合老师收作业、团队收材料——投递者写隔离（不可见他人文件，支持限制后缀/份数/附言），箱主凭私有管理链接查看、封箱或一键服务端流式打包 ZIP 下载。**注意：Collect 是明文投递，服务器可以读取提交内容**，与上面的加密收件箱不同；后缀限制只是体验约束、不是安全边界。
 - **CLI 终端快传 + MCP 2.0 + Webhook**（CLI/MCP 为**明文**通道，服务器可读内容；CLI 默认关闭、需管理员在后台显式开启，MCP 默认要求 Bearer 令牌）：
@@ -35,7 +35,7 @@ services:
     container_name: filecodebox
     restart: unless-stopped
     ports:
-      - "3003:8000"
+      - "127.0.0.1:3003:8000"  # only expose via reverse proxy; LAN-only NAS may use "3003:8000" + firewall
     volumes:
       - ./data:/data
     environment:
@@ -44,7 +44,7 @@ services:
       # - TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12
 ```
 
-> 升级注意：容器现以非 root（uid/gid 10001）运行。存量部署升级前先执行一次 `chown -R 10001:10001 ./data`；应用启动时会把 data/blob/tmp 目录收紧为 700、数据库文件 600。
+> 升级/首次部署注意：容器以非 root（uid/gid 10001，不支持 PUID/PGID）运行。启动前先 `mkdir -p ./data && chown -R 10001:10001 ./data`（目录不存在时 Docker 以 root 创建、容器写不进去，不要依赖自动生成；也不要用 `chmod 777` 代替）。应用启动时会尝试把 data/blobs/tmp 收紧为 700、数据库文件 600，挂载盘拒绝 chmod 时仅告警不阻断启动，请自行核查属主。**数据目录必须在宿主机本地 SSD/NVMe（或 NAS 本地卷）上：SQLite WAL 不能放在 NFS/SMB/CIFS、云同步盘或 FUSE 上，也不要两个容器共享同一 data 目录。** 生产硬化（read_only/cap_drop/日志轮转/healthcheck/stop_grace_period）见仓库 `docker-compose.yml`，生产 nginx 示例见 `docs/INSTALL.md`。
 
 启动后访问：
 - 前台：`http://localhost:3003`
@@ -57,11 +57,12 @@ git clone https://github.com/ChenJay88/filecodebox.git
 cd filecodebox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 16 --timeout 300 app:app
-# 与 Docker 镜像一致：每 worker 16 线程，SSE 全局上限默认 12/进程
-# (FCB_SSE_MAX_GLOBAL) 必须小于 --threads，否则信令长连接会占满线程。
-# --timeout 300 是 worker 心跳超时（gthread 下长传输不触发）；反代侧
-# 大文件请配 proxy_request_buffering off 与足够大的 proxy_read/send_timeout。
+DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 40 --timeout 1800 app:app
+# 与 Docker 镜像一致：每 worker 40 线程。长连接各自有上限（SSE 默认
+# 12/进程、MCP 长轮询 4/进程），占满后仍有充足线程处理普通访问。
+# --timeout 1800 覆盖慢速 10GB 流式传输；不要加 --max-requests，
+# 避免 worker 回收与长传输竞态。反代侧大文件请配
+# proxy_request_buffering off 与足够大的 proxy_read/send_timeout。
 ```
 
 ## 终端快传（CLI）示例
@@ -79,7 +80,7 @@ curl -fsSLOJ "https://your-host/raw/$code"  # -J 按服务端 Content-Dispositio
 
 ## MCP 2.0（AI Agent 接入）
 
-在支持 Streamable HTTP MCP 的客户端添加地址 `https://your-host/mcp`。如开启了 `mcp_require_token` 或关闭了公开上传，请在后台「安全与反代网络」生成 API Bearer 令牌并配置 `Authorization: Bearer <token>`。
+在支持 Streamable HTTP MCP 的客户端添加地址 `https://your-host/mcp`。如开启了 `mcp_require_token` 或关闭了公开上传，请在后台「安全与反代网络」生成 API Bearer 令牌并配置 `Authorization: Bearer <token>`。**推荐使用作用域令牌**（后台可创建 `mcp` / `cli` / `admin` 作用域、带过期时间、可单独吊销）：`mcp` 令牌只能用 MCP、`cli` 令牌只能获得 CLI 上传特权，都不能访问后台 API；旧版单令牌仍为全量 admin 作用域。改密码或救援重置会吊销全部令牌。
 
 ## 目录结构
 
@@ -107,3 +108,9 @@ tests/                  # pytest 全量自动化测试套件
 ## License
 
 MIT
+
+## 运维说明
+
+- 健康检查：`GET /healthz` 存活（进程在即 200，Docker HEALTHCHECK 用它）、`GET /api/health` 就绪（DB + tmp/blobs 可写）。
+- 结构化日志：`FCB_LOG_FORMAT=json` 输出单行 JSON（字段白名单 + 令牌脱敏），`FCB_LOG_LEVEL=INFO` 可见请求日志（只记路由模板，不记取件码/票据）；默认 text/WARNING。Gunicorn access log 仍为文本。
+- 路线图（未实现）：ASGI 迁移、可选 Redis、分片断点续传——当前以 2 worker × 40 线程 + 长连接分项上限（SSE 12/进程、MCP 长轮询 4/进程）承压。

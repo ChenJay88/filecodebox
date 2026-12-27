@@ -42,7 +42,7 @@ def test_health_and_public_config(client):
     # PWA manifest, Service Worker, and offline QR script served cleanly
     assert client.get("/manifest.json").status_code == 200
     qr = client.get("/static/qr.js?v=22")
-    assert qr.status_code == 200 and "immutable" in qr.headers.get("Cache-Control", "")
+    assert qr.status_code == 200 and "must-revalidate" in qr.headers.get("Cache-Control", "")
     sw = client.get("/sw.js")
     assert sw.status_code == 200
     assert sw.headers.get("Service-Worker-Allowed") == "/"

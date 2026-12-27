@@ -46,6 +46,7 @@ from fcb.db import (
     effective_max_bytes,
     effective_single_bytes,
     get_setting,
+    pickup_code_length,
     setting_int,
 )
 from fcb.routes.public import (
@@ -361,7 +362,7 @@ def inbox_create():
             if cnt >= per_day:
                 return jsonify({"error": "rate_limited"}), 429
         for _ in range(200):
-            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(pickup_code_length()))
             if not code_in_use(conn, cand):
                 code = cand
                 break

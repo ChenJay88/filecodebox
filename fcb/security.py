@@ -25,6 +25,7 @@ from fcb.db import (
     effective_max_bytes,
     get_setting,
     needs_setup,
+    pickup_code_length,
     set_settings,
     setting_int,
 )
@@ -664,7 +665,9 @@ def validate_requested_code(requested_code, owner=None, reserve_ttl=None):
     upload; the same owner re-validating (complete time) succeeds, a
     different owner gets code_taken. Returns None on success or a
     (response, status) error tuple, as before."""
-    if len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code):
+    if not (pickup_code_length() <= len(requested_code) <= 10) or any(
+        c not in CODE_ALPHABET for c in requested_code
+    ):
         return jsonify({"error": "bad_code"}), 400
     if reserve_ttl and owner:
         if not reserve_code(requested_code, owner, reserve_ttl):
@@ -956,15 +959,92 @@ def hash_token(raw_token):
     return hashlib.sha256(raw_token.encode("utf-8")).hexdigest()
 
 
-def verify_admin_bearer():
+TOKEN_SCOPES = ("admin", "mcp", "cli")
+
+
+def _bearer_token():
     auth = (request.headers.get("Authorization") or "").strip()
     if not auth.lower().startswith("bearer "):
-        return False
-    token = auth[7:].strip()
-    stored_hash = get_setting("admin_api_token_hash")
-    if not token or not stored_hash:
-        return False
-    return hmac.compare_digest(hash_token(token), stored_hash)
+        return ""
+    return auth[7:].strip()
+
+
+def auth_principal():
+    """Resolve the caller to {kind, token_id, scopes} (cached on g).
+
+    Session cookie = full admin. Legacy single token (settings hash) =
+    admin scope, kept for rollback compatibility. Scoped api_tokens rows
+    carry only their granted scopes; expired/revoked rows never match.
+    """
+    cached = getattr(g, "_auth_principal", None)
+    if cached is not None:
+        return cached
+    principal = {"kind": "anon", "token_id": None, "scopes": frozenset()}
+    if admin_session_ok():
+        principal = {"kind": "session", "token_id": None, "scopes": frozenset({"admin"})}
+    else:
+        raw = _bearer_token()
+        if raw:
+            digest = hash_token(raw)
+            stored_hash = get_setting("admin_api_token_hash")
+            if stored_hash and hmac.compare_digest(digest, stored_hash):
+                principal = {"kind": "token", "token_id": "legacy",
+                             "scopes": frozenset({"admin"})}
+            else:
+                try:
+                    with db() as conn:
+                        row = conn.execute(
+                            "SELECT id, scopes, expires_at, revoked_at, last_used_at "
+                            "FROM api_tokens WHERE token_hash = ?",
+                            (digest,),
+                        ).fetchone()
+                        now = int(time.time())
+                        if row and not row["revoked_at"] and (
+                            not row["expires_at"] or row["expires_at"] > now
+                        ):
+                            scopes = frozenset(
+                                s for s in (row["scopes"] or "").split(",")
+                                if s in TOKEN_SCOPES
+                            )
+                            if scopes:
+                                principal = {"kind": "token", "token_id": row["id"],
+                                             "scopes": scopes}
+                                # Throttled last-used (avoid a write per call).
+                                if not row["last_used_at"] or now - row["last_used_at"] > 60:
+                                    conn.execute(
+                                        "UPDATE api_tokens SET last_used_at = ? WHERE id = ?",
+                                        (now, row["id"]),
+                                    )
+                except Exception:
+                    # Pre-scoped-token schema: legacy path above still works.
+                    pass
+            if principal["kind"] == "anon":
+                _log.warning("auth.token_rejected path=%s", request.path)
+    g._auth_principal = principal
+    return principal
+
+
+def has_scope(scope):
+    scopes = auth_principal()["scopes"]
+    return "admin" in scopes or scope in scopes
+
+
+def verify_admin_bearer():
+    return has_scope("admin") and auth_principal()["kind"] == "token"
+
+
+def revoke_all_api_tokens():
+    """Revoke legacy + scoped tokens (password change / rescue reset)."""
+    set_settings({"admin_api_token_hash": ""})
+    try:
+        with db() as conn:
+            conn.execute(
+                "UPDATE api_tokens SET revoked_at = ? WHERE revoked_at IS NULL",
+                (int(time.time()),),
+            )
+    except Exception:
+        pass
+
 
 
 def admin_epoch():
@@ -991,9 +1071,7 @@ def start_admin_session():
 
 
 def is_admin_authenticated():
-    if admin_session_ok():
-        return True
-    return verify_admin_bearer()
+    return has_scope("admin")
 
 
 def admin_required(fn):

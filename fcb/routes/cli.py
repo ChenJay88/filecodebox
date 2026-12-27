@@ -31,6 +31,7 @@ from fcb.routes.public import (
 from fcb.security import (
     build_content_disposition,
     client_ip_hash,
+    has_scope,
     is_admin_authenticated,
     pickup_blocked,
     pickup_failed,
@@ -137,7 +138,7 @@ def _format_upload_response(fmt, code, filename, size, expires_at, max_downloads
 def _handle_cli_upload(raw_filename=None):
     if get_setting("cli_enabled") != "1":
         return jsonify({"error": "cli_disabled"}), 403
-    is_admin = is_admin_authenticated()
+    is_admin = has_scope("cli")
     if get_setting("uploads_enabled") != "1" and not is_admin:
         return jsonify({"error": "uploads_disabled"}), 403
 

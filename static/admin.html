@@ -174,6 +174,17 @@
       </div>
       <div class="token-box" id="tokenReveal"></div>
       <div class="msg" id="msgToken"></div>
+      <h3 style="margin-top:14px">Scoped API tokens (least privilege)</h3>
+      <p class="note">mcp/cli tokens cannot access admin APIs or mint tokens. Legacy token above is full admin scope.</p>
+      <div class="row">
+        <input type="text" id="scopedTokenName" placeholder="name (e.g. claude-mcp)" maxlength="64">
+        <label class="check"><input type="checkbox" id="scopeMcp" checked> mcp</label>
+        <label class="check"><input type="checkbox" id="scopeCli"> cli</label>
+        <label class="check"><input type="checkbox" id="scopeAdmin"> admin</label>
+        <input type="number" id="scopedTokenDays" placeholder="expiry days (optional)" min="1" max="365" style="width:150px">
+        <button class="btn" id="btnCreateScopedToken">Create scoped token</button>
+      </div>
+      <div id="scopedTokenList" class="note" style="margin-top:8px"></div>
     </div>
 
     <!-- Features & Integrations (P2P / Collect / CLI / MCP / Webhook) -->
@@ -193,6 +204,9 @@
       </div>
       <label class="f"><span data-i18n="adm_p2p_ice">P2P STUN/TURN ICE servers (comma-separated)</span>
         <input type="text" id="setP2pIce"></label>
+      <label class="check"><input type="checkbox" id="setP2pForceRelay"> <span>Force TURN relay (iceTransportPolicy=relay, hides peer IPs; requires a turn:/turns: server above). Note: static TURN credentials are issued to room creators/joiners — rotate them and set coturn quotas.</span></label>
+      <label class="f"><span>Pickup code length (6-10, generated codes; existing codes keep working)</span>
+        <input type="number" id="setCodeLength" min="6" max="10" step="1"></label>
 
       <h2 style="margin-top:16px" data-i18n="adm_sec_webhook">Webhook Notifications</h2>
       <label class="check"><input type="checkbox" id="setWhEnabled"> <span data-i18n="adm_wh_enabled">Enable Webhook events</span></label>

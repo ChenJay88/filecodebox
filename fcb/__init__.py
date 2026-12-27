@@ -9,6 +9,7 @@ from flask import Flask, abort, g, jsonify, request
 from flask.sessions import SecureCookieSessionInterface
 
 from fcb.cleanup import start_cleanup_thread
+from fcb.logging_setup import configure_logging
 from fcb.config import ABS_MAX_BYTES, paths
 from fcb.db import effective_max_bytes, effective_single_bytes, init_db
 from fcb.routes.admin import admin_bp
@@ -109,6 +110,7 @@ class AdaptiveSessionInterface(SecureCookieSessionInterface):
 
 
 def create_app(data_dir=None, start_cleanup=True):
+    configure_logging()
     if data_dir:
         paths.configure(data_dir, create=True)
     else:
@@ -134,6 +136,15 @@ def create_app(data_dir=None, start_cleanup=True):
     app.register_blueprint(collect_bp)
     app.register_blueprint(cli_bp)
     app.register_blueprint(mcp_bp)
+
+    @app.before_request
+    def _request_id():
+        import secrets as _secrets
+        import time as _time
+
+        rid = (request.headers.get("X-Request-ID") or "").strip()
+        g.request_id = rid[:64] if rid and all(c.isalnum() or c in "-_" for c in rid) else _secrets.token_hex(8)
+        g._req_started = _time.time()
 
     @app.before_request
     def _limit_request_body():
@@ -180,6 +191,21 @@ def create_app(data_dir=None, start_cleanup=True):
 
     @app.after_request
     def security_headers(resp):
+        resp.headers.setdefault("X-Request-ID", getattr(g, "request_id", ""))
+        if request.path not in ("/api/health", "/healthz") and not request.path.startswith("/static/"):
+            import time as _time
+
+            _log.info(
+                "request",
+                extra={
+                    "event": "http.request",
+                    "request_id": getattr(g, "request_id", None),
+                    "method": request.method,
+                    "route": request.url_rule.rule if request.url_rule else "unmatched",
+                    "status": resp.status_code,
+                    "duration_ms": round((_time.time() - getattr(g, "_req_started", _time.time())) * 1000, 1),
+                },
+            )
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
@@ -196,14 +222,22 @@ def create_app(data_dir=None, start_cleanup=True):
             "frame-src 'self' https://challenges.cloudflare.com; "
             "object-src 'none'; base-uri 'self'; form-action 'self'"
         )
-        if request.path.startswith("/static/") and request.args.get("v"):
-            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        if request.path == "/sw.js":
+            # Service worker must never be cached: a stale SW after upgrade
+            # can pin old crypto/protocol code against a new backend.
+            resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+            resp.headers["Pragma"] = "no-cache"
+            resp.headers["Expires"] = "0"
         elif request.path.startswith("/static/") or request.path in (
             "/favicon.ico",
             "/favicon.svg",
             "/apple-touch-icon.png",
         ):
-            resp.headers["Cache-Control"] = "public, max-age=604800"
+            # Zero-build frontend: version query strings are hand-bumped and
+            # easy to forget, so always revalidate (ETag/Last-Modified make
+            # unchanged assets a cheap 304) instead of immutable caching
+            # that can pair old JS with a new backend after upgrade.
+            resp.headers["Cache-Control"] = "public, max-age=0, must-revalidate"
         elif _is_api_path():
             resp.headers.setdefault("Cache-Control", "no-store")
         else:

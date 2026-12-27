@@ -42,6 +42,7 @@ from fcb.db import (
     effective_max_bytes,
     effective_single_bytes,
     get_setting,
+    pickup_code_length,
     new_code,
     setting_int,
 )
@@ -56,6 +57,7 @@ from fcb.routes.public import (
 from fcb.security import (
     client_ip_hash,
     hash_token,
+    has_scope,
     is_admin_authenticated,
     pickup_blocked,
     pickup_failed,
@@ -111,7 +113,7 @@ MAX_PICKUP_B64_BYTES = 4 * 1024 * 1024
 MAX_PARCEL_ITEMS = 20
 TICKET_TTL_SECONDS = 600
 # Long-poll concurrency cap (per process): check_drop_slot holds a
-# gunicorn thread for up to 25s, so bound it well below --threads (16)
+# gunicorn thread for up to 25s, so bound it well below --threads (40)
 # like the SSE cap; excess callers get an immediate 429.
 MAX_DROP_SLOT_POLLS = 4
 _drop_slot_sem = threading.BoundedSemaphore(MAX_DROP_SLOT_POLLS)
@@ -764,7 +766,7 @@ def _call_create_drop_slot(args, is_admin=False):
         if recent >= 30:
             return None, (429, "rate_limited")
         for _ in range(200):
-            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(pickup_code_length()))
             if not code_in_use(conn, cand):
                 drop_code = cand
                 break
@@ -898,7 +900,7 @@ def mcp_endpoint():
 
     is_admin = is_admin_authenticated()
     require_token = (get_setting("mcp_require_token") == "1") or (get_setting("uploads_enabled") != "1")
-    if require_token and not is_admin:
+    if require_token and not has_scope("mcp"):  # scoped mcp token ok; admin exemptions stay admin-only
         return jsonify({"error": "unauthorized"}), 401
 
     if (request.content_length or 0) > MAX_MCP_BODY_BYTES:

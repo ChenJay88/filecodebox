@@ -18,9 +18,9 @@ Security notes (bug-audit 2026-12-28):
 - SSE thread-pool protection (second audit, item 2): each stream pins a
   gunicorn thread, so besides the per-room/per-IP caps there is a global
   per-process cap (FCB_SSE_MAX_GLOBAL, default 12) sized to leave
-  headroom in the Dockerfile's 16 threads/worker for normal requests and
+  headroom in the Dockerfile's 40 threads/worker for normal requests and
   the healthcheck, and a single stream is ended cleanly after
-  FCB_SSE_MAX_STREAM_SECONDS (default 240s, below gunicorn --timeout 300)
+  FCB_SSE_MAX_STREAM_SECONDS (default 240s, below gunicorn --timeout)
   with an ``event: reconnect`` frame. The frontend then reconnects with
   a FRESH ticket (the 120s ticket would be expired by then, so plain
   EventSource auto-reconnect could never succeed) resuming from the
@@ -41,7 +41,7 @@ import urllib.parse
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from fcb.config import ABS_MAX_BYTES, CODE_ALPHABET
-from fcb.db import code_in_use, db, get_setting
+from fcb.db import code_in_use, db, get_setting, pickup_code_length
 from fcb.security import (
     client_ip_hash,
     hash_token,
@@ -113,10 +113,10 @@ def _env_int(name, default, lo, hi):
 # healthcheck. Per-process: N workers => N x this many streams total,
 # but each worker still keeps (threads - cap) threads free.
 MAX_SSE_GLOBAL = _env_int("FCB_SSE_MAX_GLOBAL", 12, 1, 10000)
-# Single-stream lifetime cap, below gunicorn --timeout (300s): the
+# Single-stream lifetime cap, below gunicorn --timeout: the
 # server ends the stream with an `event: reconnect` frame and the
 # client reconnects with a fresh ticket + after=<last id>.
-SSE_MAX_STREAM_SECONDS = _env_int("FCB_SSE_MAX_STREAM_SECONDS", 240, 5, 290)
+SSE_MAX_STREAM_SECONDS = _env_int("FCB_SSE_MAX_STREAM_SECONDS", 240, 5, 1700)
 
 _ICE_URL_RE = re.compile(
     r"^(stun|stuns|turn|turns):"
@@ -215,6 +215,21 @@ def _ice_servers():
     return out
 
 
+def _ice_policy():
+    """Force-relay policy; fail closed if relay is on but no TURN exists
+    (admin save validation prevents this, belt-and-braces at issuance)."""
+    if get_setting("p2p_force_relay") != "1":
+        return "all"
+    servers = _ice_servers()
+    urls = []
+    for e in servers:
+        u = e.get("urls")
+        urls.extend(u if isinstance(u, list) else [u])
+    if not any(isinstance(u, str) and u.startswith(("turn:", "turns:")) for u in urls):
+        return None
+    return "relay"
+
+
 def _get_token():
     # Header only: ?token= leaks into logs/history. SSE uses a short-lived
     # scoped ticket from /events-ticket instead of the room token.
@@ -283,6 +298,9 @@ def create_p2p_room():
         )
         total_size += sz
 
+    ice_policy = _ice_policy()
+    if ice_policy is None:
+        return jsonify({"error": "force_relay_requires_turn"}), 503
     now = int(time.time())
     ip_hash = client_ip_hash()
     sender_token = secrets.token_urlsafe(32)
@@ -303,7 +321,7 @@ def create_p2p_room():
             if ip_active >= MAX_ROOMS_PER_IP:
                 return jsonify({"error": "rate_limited"}), 429
         for _ in range(200):
-            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(pickup_code_length()))
             if not code_in_use(conn, cand):
                 code = cand
                 break
@@ -311,8 +329,8 @@ def create_p2p_room():
             return jsonify({"error": "p2p_busy"}), 503
         conn.execute(
             "INSERT INTO p2p_rooms "
-            "(code, sender_token_hash, files_json, total_size, state, created, expires, ip_hash) "
-            "VALUES (?,?,?,?,?,?,?,?)",
+            "(code, sender_token_hash, files_json, total_size, state, created, expires, ip_hash, ice_policy) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 code,
                 hash_token(sender_token),
@@ -322,6 +340,7 @@ def create_p2p_room():
                 now,
                 expires,
                 ip_hash,
+                ice_policy,
             ),
         )
     return jsonify(
@@ -331,6 +350,7 @@ def create_p2p_room():
             "files": clean_files,
             "total_size": total_size,
             "ice_servers": _ice_servers(),
+            "ice_transport_policy": ice_policy,
             "expires": expires,
         }
     )
@@ -356,6 +376,7 @@ def join_p2p_room(code):
     receiver_token = secrets.token_urlsafe(32)
     outcome = None
     fallback = None
+    ice_policy = "all"
     files = []
     total_size = 0
     with db() as conn:
@@ -391,6 +412,10 @@ def join_p2p_room(code):
                 _push_signal(conn, code, "sender", {"type": "peer_joined"})
                 files = json.loads(room["files_json"] or "[]")
                 total_size = room["total_size"]
+                try:
+                    ice_policy = room["ice_policy"] or "all"
+                except (IndexError, KeyError):
+                    ice_policy = "all"
     if outcome == "fallback":
         # Not a pickup failure: the code exists, and counting it would let
         # a third party lock out the legitimate receiver (M1).
@@ -408,6 +433,7 @@ def join_p2p_room(code):
             "files": files,
             "total_size": total_size,
             "ice_servers": _ice_servers(),
+            "ice_transport_policy": ice_policy if ice_policy in ("all", "relay") else "all",
         }
     )
 

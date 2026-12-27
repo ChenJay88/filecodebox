@@ -279,7 +279,7 @@
 
     let pc, dc, es;
     try {
-      pc = new RTCPeerConnection({ iceServers: normalizeIceServers(iceServers) });
+      pc = new RTCPeerConnection({ iceServers: normalizeIceServers(iceServers), iceTransportPolicy: res.json.ice_transport_policy === "relay" ? "relay" : "all" });
       dc = pc.createDataChannel("fcb-files", { ordered: true });
       dc.binaryType = "arraybuffer";
       dc.bufferedAmountLowThreshold = 1024 * 1024;
@@ -491,7 +491,7 @@
     code = (code || "").trim().toUpperCase();
     const msg = $("p2pRecvMsg");
     msg.className = "msg"; msg.textContent = "";
-    if (!/^[A-Z0-9]{6}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("err_bad_code"); return; }
+    if (!/^[A-Z0-9]{6,10}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("err_bad_code"); return; }
     if (typeof RTCPeerConnection === "undefined") { msg.className = "msg err"; msg.textContent = t("p2p_unsupported"); return; }
     cleanupP2p(false);
     $("btnP2pJoin").disabled = true;
@@ -541,17 +541,17 @@
       }
       joined = {
         code, token: res.json.receiver_token, iceServers: res.json.ice_servers,
-        manifest
+        icePolicy: res.json.ice_transport_policy, manifest
       };
     } else {
       showP2pManifest(joined.manifest);
     }
-    const { token, iceServers, manifest } = joined;
+    const { token, iceServers, icePolicy, manifest } = joined;
     const grandTotal = manifest.total;
 
     let pc, es;
     try {
-      pc = new RTCPeerConnection({ iceServers: normalizeIceServers(iceServers) });
+      pc = new RTCPeerConnection({ iceServers: normalizeIceServers(iceServers), iceTransportPolicy: res.json.ice_transport_policy === "relay" ? "relay" : "all" });
       p2pState = { role: "receiver", code, token, pc, dc: null, es: null };
       es = await openP2pEvents(code, token);
       if (!p2pState || p2pState.pc !== pc) { try { es.close(); } catch (_) {} return; }
@@ -808,7 +808,7 @@
     const msg = $("colDropMsg");
     if (!keepMsg) { msg.className = "msg"; msg.textContent = ""; }
     $("colDropBoxInfo").style.display = "none";
-    if (!/^[A-Z0-9]{6}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("err_bad_code"); return false; }
+    if (!/^[A-Z0-9]{6,10}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("err_bad_code"); return false; }
     const r = await fetch("/api/collect/" + code);
     const j = await r.json().catch(() => null);
     if (!r.ok || !j) {

@@ -51,6 +51,7 @@ from fcb.db import (
     effective_max_bytes,
     effective_single_bytes,
     get_setting,
+    pickup_code_length,
     setting_int,
 )
 from fcb.security import (
@@ -356,7 +357,7 @@ def collect_create():
             if recent >= MAX_BOXES_PER_IP_HOUR:
                 return jsonify({"error": "rate_limited"}), 429
         for _ in range(200):
-            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(pickup_code_length()))
             if not code_in_use(conn, cand):
                 drop_code = cand
                 break

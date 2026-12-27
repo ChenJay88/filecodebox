@@ -44,8 +44,11 @@ from fcb.config import (
 )
 from fcb.db import db, get_setting, get_settings, needs_setup, set_settings
 from fcb.security import (
+    TOKEN_SCOPES,
     admin_required,
     admin_session_ok,
+    auth_principal,
+    revoke_all_api_tokens,
     bump_admin_epoch,
     get_client_ip,
     hash_token,
@@ -89,6 +92,7 @@ _BOOL_SETTING_KEYS = {
     "ftp_tls",
     "allow_private_endpoints",
     "p2p_enabled",
+    "p2p_force_relay",
     "collect_enabled",
     "cli_enabled",
     "mcp_enabled",
@@ -123,6 +127,7 @@ _INT_SETTING_KEYS = (
     "plain_max_bytes_per_ip_day_mb",
     "ftp_port",
     "sftp_port",
+    "pickup_code_length",
 )
 
 
@@ -130,10 +135,13 @@ _INT_SETTING_KEYS = (
 def admin_me():
     setup = needs_setup()
     logged_in = False if setup else is_admin_authenticated()
+    principal = auth_principal() if logged_in else {"kind": "anon", "scopes": frozenset()}
     out = {
         "logged_in": logged_in,
         "needs_setup": setup,
         "must_change_password": logged_in and get_setting("admin_must_change_password") == "1",
+        "auth_kind": principal["kind"],
+        "scopes": sorted(principal["scopes"]),
     }
     if admin_session_ok():
         if not session.get("csrf"):
@@ -474,6 +482,16 @@ def admin_settings_post():
         except ValueError as exc:
             return jsonify({"error": "ssrf_blocked", "field": "webhook_url", "detail": str(exc)}), 400
 
+    if "pickup_code_length" in pairs and not (6 <= int(pairs["pickup_code_length"]) <= 10):
+        return jsonify({"error": "pickup_code_length_out_of_range"}), 400
+    # Force-relay fails closed: relay policy without a TURN server would
+    # make every P2P connection fail (or tempt a silent fallback to all).
+    force_relay = pairs.get("p2p_force_relay", get_setting("p2p_force_relay")) == "1"
+    if force_relay:
+        ice_value = pairs.get("p2p_ice_servers", get_setting("p2p_ice_servers")) or ""
+        if "turn:" not in ice_value and "turns:" not in ice_value:
+            return jsonify({"error": "force_relay_requires_turn"}), 400
+
     set_settings(pairs)
     return jsonify({"ok": True})
 
@@ -718,10 +736,11 @@ def admin_password():
         {
             "admin_password_hash": generate_password_hash(new),
             "admin_must_change_password": "0",
-            # Password change revokes the API Bearer token too.
+            # Password change revokes API Bearer tokens too (below).
             "admin_api_token_hash": "",
         }
     )
+    revoke_all_api_tokens()
     if admin_session_ok():
         session["epoch"] = bump_admin_epoch()
         session["csrf"] = secrets.token_hex(16)
@@ -745,3 +764,97 @@ def admin_api_token():
     raw_token = "fcb_" + secrets.token_urlsafe(32)
     set_settings({"admin_api_token_hash": hash_token(raw_token)})
     return jsonify({"ok": True, "token": raw_token})
+
+# ---- Scoped API tokens ---------------------------------------------------- #
+# Least-privilege tokens for MCP/CLI clients: a leaked mcp/cli token cannot
+# rewrite settings, delete content, or mint new tokens. Management is
+# session-only (a bearer token, even admin-scoped, cannot perpetuate
+# itself); the legacy single admin token keeps working as scope "admin".
+
+def _session_only():
+    if not admin_session_ok():
+        return jsonify({"error": "session_required"}), 403
+    return None
+
+
+@admin_bp.route("/api/admin/tokens", methods=["GET"])
+@admin_required
+def admin_tokens_list():
+    err = _session_only()
+    if err:
+        return err
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT id, name, scopes, created_at, expires_at, revoked_at, last_used_at "
+            "FROM api_tokens ORDER BY created_at DESC"
+        ).fetchall()
+    return jsonify({"tokens": [
+        {
+            "id": r["id"], "name": r["name"],
+            "scopes": [s for s in (r["scopes"] or "").split(",") if s],
+            "created_at": r["created_at"], "expires_at": r["expires_at"],
+            "revoked_at": r["revoked_at"], "last_used_at": r["last_used_at"],
+        } for r in rows
+    ]})
+
+
+@admin_bp.route("/api/admin/tokens", methods=["POST"])
+@admin_required
+def admin_tokens_create():
+    err = _session_only()
+    if err:
+        return err
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
+    name = data.get("name")
+    scopes = data.get("scopes")
+    if not isinstance(name, str) or not name.strip() or len(name.strip()) > 64:
+        return jsonify({"error": "bad_name"}), 400
+    if (
+        not isinstance(scopes, list) or not scopes
+        or any(s not in TOKEN_SCOPES for s in scopes)
+    ):
+        return jsonify({"error": "bad_scopes"}), 400
+    scopes = list(dict.fromkeys(scopes))
+    expires_at = None
+    days = data.get("expires_in_days")
+    if days is not None:
+        days = strict_int(days)
+        if days is None or not (1 <= days <= 365):
+            return jsonify({"error": "bad_expiry"}), 400
+        expires_at = int(time.time()) + days * 86400
+    raw = "fcb_" + secrets.token_urlsafe(32)
+    token_id = secrets.token_hex(8)
+    now = int(time.time())
+    with db() as conn:
+        live = conn.execute(
+            "SELECT COUNT(*) AS c FROM api_tokens WHERE revoked_at IS NULL"
+        ).fetchone()["c"]
+        if live >= 50:
+            return jsonify({"error": "too_many_tokens"}), 400
+        conn.execute(
+            "INSERT INTO api_tokens (id, name, token_hash, scopes, created_at, expires_at) "
+            "VALUES (?,?,?,?,?,?)",
+            (token_id, name.strip(), hash_token(raw), ",".join(scopes), now, expires_at),
+        )
+    return jsonify({
+        "ok": True, "id": token_id, "name": name.strip(), "scopes": scopes,
+        "expires_at": expires_at, "token": raw,
+    })
+
+
+@admin_bp.route("/api/admin/tokens/<token_id>", methods=["DELETE"])
+@admin_required
+def admin_tokens_revoke(token_id):
+    err = _session_only()
+    if err:
+        return err
+    with db() as conn:
+        cur = conn.execute(
+            "UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL",
+            (int(time.time()), token_id),
+        )
+    if cur.rowcount == 0:
+        return jsonify({"error": "not_found"}), 404
+    return jsonify({"ok": True, "revoked": True})

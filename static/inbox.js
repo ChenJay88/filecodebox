@@ -488,7 +488,7 @@ async function ibRenderSubmit(code) {
 }
 
 function ibInit() {
-  const m = location.pathname.match(/^\/inbox\/([A-Za-z0-9]{6})(\/manage)?\/?$/);
+  const m = location.pathname.match(/^\/inbox\/([A-Za-z0-9]{6,10})(\/manage)?\/?$/);
   if (m) {
     switchMainTab("inbox");
     $("ibCreateView").style.display = "none";

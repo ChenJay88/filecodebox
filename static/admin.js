@@ -227,6 +227,8 @@ async function loadSettings() {
 
   $("setP2pEnabled").checked = s.p2p_enabled !== "0";
   $("setP2pIce").value = s.p2p_ice_servers || "";
+  $("setP2pForceRelay").checked = s.p2p_force_relay === "1";
+  $("setCodeLength").value = s.pickup_code_length ?? 6;
   $("setCollectEnabled").checked = s.collect_enabled !== "0";
   $("setCliEnabled").checked = s.cli_enabled !== "0";
   $("setMcpEnabled").checked = s.mcp_enabled !== "0";
@@ -306,6 +308,8 @@ document.querySelectorAll("[data-save]").forEach(btn => {
     if (kind === "integrations") saveSettings({
       p2p_enabled: $("setP2pEnabled").checked ? "1" : "0",
       p2p_ice_servers: $("setP2pIce").value,
+      p2p_force_relay: $("setP2pForceRelay").checked ? "1" : "0",
+      pickup_code_length: $("setCodeLength").value,
       collect_enabled: $("setCollectEnabled").checked ? "1" : "0",
       cli_enabled: $("setCliEnabled").checked ? "1" : "0",
       mcp_enabled: $("setMcpEnabled").checked ? "1" : "0",
@@ -366,6 +370,44 @@ $("btnRevokeToken").onclick = async () => {
     loadSettings();
   }
 };
+
+async function loadScopedTokens() {
+  const box = $("scopedTokenList");
+  if (!box) return;
+  const r = await api("/api/admin/tokens");
+  if (r.status !== 200 || !r.body) { box.textContent = ""; return; }
+  box.innerHTML = "";
+  (r.body.tokens || []).forEach(tok => {
+    const row = document.createElement("div");
+    const state = tok.revoked_at ? "revoked" : (tok.expires_at && tok.expires_at * 1000 < Date.now() ? "expired" : "active");
+    row.textContent = tok.name + " [" + tok.scopes.join(",") + "] " + state +
+      (tok.expires_at ? " expires " + new Date(tok.expires_at * 1000).toLocaleDateString() : "") +
+      (tok.last_used_at ? " last used " + new Date(tok.last_used_at * 1000).toLocaleString() : "");
+    if (!tok.revoked_at) {
+      const btn = document.createElement("button");
+      btn.className = "btn grey"; btn.textContent = "Revoke"; btn.style.marginLeft = "8px";
+      btn.onclick = async () => { await api("/api/admin/tokens/" + tok.id, { method: "DELETE" }); loadScopedTokens(); };
+      row.appendChild(btn);
+    }
+    box.appendChild(row);
+  });
+}
+$("btnCreateScopedToken").onclick = async () => {
+  const scopes = [];
+  if ($("scopeMcp").checked) scopes.push("mcp");
+  if ($("scopeCli").checked) scopes.push("cli");
+  if ($("scopeAdmin").checked) scopes.push("admin");
+  const payload = { name: $("scopedTokenName").value, scopes };
+  if ($("scopedTokenDays").value) payload.expires_in_days = Number($("scopedTokenDays").value);
+  const r = await api("/api/admin/tokens", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) });
+  if (r.status === 200 && r.body && r.body.token) {
+    $("tokenReveal").style.display = "block";
+    $("tokenReveal").textContent = r.body.token;
+    setMsg("msgToken", t("adm_token_created"), true);
+    loadScopedTokens();
+  } else setMsg("msgToken", t("adm_save_fail", { err: (r.body && r.body.error) || r.status }), false);
+};
+loadScopedTokens();
 
 /* Tests */
 /* L12: send the unsaved form values for the selected backend (exact

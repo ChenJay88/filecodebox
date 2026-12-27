@@ -8,6 +8,9 @@ const streams = new Map();
 const SHARE_CACHE = "fcb-share-target-v1";
 const MAX_SHARED_FILES = 30;
 const MAX_SHARED_BYTES = 200 * 1024 * 1024;
+const MAX_STREAMS = 4;
+const MAX_CHUNK_BYTES = 16 * 1024 * 1024;
+const STREAM_IDLE_MS = 60000;
 
 self.addEventListener("install", () => {
   self.skipWaiting();
@@ -22,9 +25,37 @@ self.addEventListener("message", event => {
   if (!data || !data.type) return;
   if (data.type === "register" && data.id && event.ports && event.ports[0]) {
     const port = event.ports[0];
+    if (streams.has(data.id) || streams.size >= MAX_STREAMS) {
+      try { port.postMessage({ type: "abort", reason: "too_many_streams" }); } catch (_) {}
+      try { port.close(); } catch (_) {}
+      return;
+    }
     let controller = null;
     let closed = false;
+    let received = 0;
+    let idleTimer = null;
+    const declaredSize = Number(data.size) || 0;
     const queue = [];
+    function armIdle() {
+      if (idleTimer) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        if (closed) return;
+        closed = true;
+        streams.delete(data.id);
+        if (controller) { try { controller.error(new Error("stream idle timeout")); } catch (_) {} }
+        try { port.postMessage({ type: "abort", reason: "idle_timeout" }); } catch (_) {}
+        try { port.close(); } catch (_) {}
+      }, STREAM_IDLE_MS);
+    }
+    function failStream(reason) {
+      if (closed) return;
+      closed = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      streams.delete(data.id);
+      if (controller) { try { controller.error(new Error(reason)); } catch (_) {} }
+      try { port.postMessage({ type: "abort", reason }); } catch (_) {}
+      try { port.close(); } catch (_) {}
+    }
 
     const stream = new ReadableStream({
       start(c) {
@@ -46,6 +77,7 @@ self.addEventListener("message", event => {
       },
       cancel() {
         closed = true;
+        if (idleTimer) clearTimeout(idleTimer);
         streams.delete(data.id);
         try { port.postMessage({ type: "cancel" }); } catch (_) {}
         try { port.close(); } catch (_) {}
@@ -57,6 +89,12 @@ self.addEventListener("message", event => {
       if (!m || closed) return;
       if (m.type === "chunk" && m.data) {
         const u8 = new Uint8Array(m.data);
+        received += u8.byteLength;
+        if (u8.byteLength > MAX_CHUNK_BYTES || (declaredSize > 0 && received > declaredSize)) {
+          failStream("size_mismatch");
+          return;
+        }
+        armIdle();
         if (controller) {
           try {
             controller.enqueue(u8);
@@ -70,6 +108,8 @@ self.addEventListener("message", event => {
           queue.push(u8);
         }
       } else if (m.type === "end") {
+        if (declaredSize > 0 && received !== declaredSize) { failStream("size_mismatch"); return; }
+        if (idleTimer) clearTimeout(idleTimer);
         if (controller) {
           closed = true;
           try { controller.close(); } catch (_) {}
@@ -86,6 +126,7 @@ self.addEventListener("message", event => {
         }
         try { port.close(); } catch (_) {}
       } else if (m.type === "ping") {
+        armIdle();
         try { port.postMessage({ type: "pong" }); } catch (_) {}
       }
     };
@@ -101,6 +142,8 @@ self.addEventListener("message", event => {
 
     streams.set(data.id, {
       stream,
+      port,
+      armIdle,
       ttlTimer,
       filename: data.filename || "download",
       size: data.size || 0,
@@ -170,6 +213,10 @@ self.addEventListener("fetch", event => {
   }
   if (entry.ttlTimer) clearTimeout(entry.ttlTimer);
   streams.delete(id);
+  if (entry.armIdle) entry.armIdle();
+  // Ack so the page knows the SW that holds the stream is alive before
+  // it starts producing (a restarted SW would have 404'd above).
+  try { entry.port.postMessage({ type: "started" }); } catch (_) {}
   const asciiName = entry.filename.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "download";
   const encoded = encodeURIComponent(entry.filename).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());
   const headers = new Headers({

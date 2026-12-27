@@ -332,7 +332,7 @@ def is_legacy_predictable_key(key):
     New keys carry a random segment. Legacy keys must never be served via
     an unsigned public URL."""
     base = (key or "").rsplit("/", 1)[-1]
-    return bool(re.fullmatch(r"[A-Z0-9]{6}\.bin", base))
+    return bool(re.fullmatch(r"[A-Z0-9]{6,10}\.bin", base))
 
 
 def s3_head(cfg, object_key):

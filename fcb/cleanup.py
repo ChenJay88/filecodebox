@@ -387,7 +387,7 @@ UNTRACKED_MULTIPART_TTL_SECONDS = 7 * 24 * 3600
 # App object-key shape (make_object_name / legacy), for orphan scans that
 # must not touch unrelated objects in a shared bucket (L20).
 _APP_KEY_RE = re.compile(
-    r"^(?:[A-Za-z0-9._-]+/)*[A-Z0-9]{6}(?:-[0-9a-f]{32}(?:-\d+)?)?\.bin$"
+    r"^(?:[A-Za-z0-9._-]+/)*[A-Z0-9]{6,10}(?:-[0-9a-f]{32}(?:-\d+)?)?\.bin$"
 )
 
 

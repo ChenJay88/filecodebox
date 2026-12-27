@@ -350,7 +350,11 @@
         <input class="otp-cell" maxlength="1" autocapitalize="characters" spellcheck="false">
         <input class="otp-cell" maxlength="1" autocapitalize="characters" spellcheck="false">
         <input class="otp-cell" maxlength="1" autocapitalize="characters" spellcheck="false">
-      </div>
+              <input class="otp-cell otp-extra" maxlength="1" autocapitalize="characters" spellcheck="false" style="display:none">
+        <input class="otp-cell otp-extra" maxlength="1" autocapitalize="characters" spellcheck="false" style="display:none">
+        <input class="otp-cell otp-extra" maxlength="1" autocapitalize="characters" spellcheck="false" style="display:none">
+        <input class="otp-cell otp-extra" maxlength="1" autocapitalize="characters" spellcheck="false" style="display:none">
+</div>
       <input type="hidden" id="inCode">
       <div style="display:flex;gap:10px">
         <button class="btn cta" id="btnLookup" style="flex:1" data-i18n="btn_lookup">Look up</button>
@@ -406,7 +410,7 @@
 
       <div id="p2pRecvView" style="display:none">
         <div class="field">
-          <input id="p2pInCode" maxlength="6" data-i18n-ph="p2p_code_ph" placeholder="6-char P2P code" style="text-transform:uppercase">
+          <input id="p2pInCode" maxlength="10" data-i18n-ph="p2p_code_ph" placeholder="6-char P2P code" style="text-transform:uppercase">
           <button id="btnP2pJoin" data-i18n="p2p_join">Connect</button>
         </div>
         <div class="progress" id="p2pRecvProgWrap"><i id="p2pRecvProgBar"></i></div>
@@ -479,7 +483,7 @@
       <!-- Drop / Submit -->
       <div id="colDropView" style="display:none">
         <div class="field">
-          <input id="colDropCodeIn" maxlength="6" data-i18n-ph="col_code_ph" placeholder="6-char drop code" style="text-transform:uppercase">
+          <input id="colDropCodeIn" maxlength="10" data-i18n-ph="col_code_ph" placeholder="6-char drop code" style="text-transform:uppercase">
           <button id="btnColLookup" data-i18n="btn_lookup">Look up</button>
         </div>
         <div id="colDropBoxInfo" style="display:none">
@@ -511,7 +515,7 @@
       <!-- Manage -->
       <div id="colManageView" style="display:none">
         <div class="form-grid">
-          <input class="inp" id="colMgrCode" maxlength="6" data-i18n-ph="col_code_ph" placeholder="Drop code" style="text-transform:uppercase">
+          <input class="inp" id="colMgrCode" maxlength="10" data-i18n-ph="col_code_ph" placeholder="Drop code" style="text-transform:uppercase">
           <input class="inp" id="colMgrToken" data-i18n-ph="col_token_ph" placeholder="Management token">
         </div>
         <button class="btn teal block" id="btnColMgrLoad" data-i18n="col_btn_load">Load submissions</button>

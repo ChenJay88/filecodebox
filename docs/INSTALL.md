@@ -62,6 +62,8 @@ services:
 - **数据只映射一个文件夹就够**：右边 `/data` 是容器里的数据目录，不要改；左边是 NAS 上的实际位置，改成你自己的路径（上面是飞牛的例子，群晖一般是 `/volume1/docker/filecodebox/data`）。文件夹不存在时启动会自动生成。
 - 上传的文件（密文）存在该文件夹的 `blobs/`，文字和取件记录在 `items.db`，不用再单独映射存文件的地方。备份也只备这一个文件夹。后台存储改成 R2/S3 后文件存云端，本地只剩数据库和临时文件，这个映射仍要保留。
 - 也可以写相对路径 `./data:/data`，它指 Compose 项目所在文件夹下的 `data`，同样自动生成；写绝对路径的好处是位置固定、好找。
+> ⚠️ **数据目录必须在 NAS 本地卷上**。数据库是 SQLite WAL 模式，不能放在 SMB/NFS 挂载、云同步盘或 FUSE 上（文件锁与 `-shm` 共享内存失效，可能损坏），也不要两个容器共享同一 `data/`。容器以 uid/gid 10001 运行（不支持 PUID/PGID）：首次启动前先建好目录并 `chown -R 10001:10001 <data目录>`；文件夹不存在时 Docker 会以 root 创建、容器写不进去，不要依赖自动生成，也不要用 `chmod 777` 代替。备份请停容器后整包 `data/`（含 `items.db-wal`/`-shm`），只拷 `items.db` 会丢未 checkpoint 的数据。
+
 - **局域网 IP+端口只能打开页面，不能上传取件**：加密靠浏览器 WebCrypto，只在 HTTPS 或 localhost 下可用，`http://192.168.x.x:3003` 点上传会报错。真要用三选一：域名+证书反代（Nginx/Caddy）、Cloudflare Tunnel（不用开端口，隧道域名自带 HTTPS）、Tailscale（`https://机器名.ts.net`，只有自己设备能进）。
 
 ### 方式 B：Docker 单命令
@@ -81,7 +83,7 @@ git clone https://github.com/ChenJay88/filecodebox.git
 cd filecodebox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 16 --timeout 300 app:app
+DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 40 --timeout 1800 app:app
 ```
 
 - 前台：`http://localhost:8000`，后台：`http://localhost:8000/admin`。注意纯 Python 监听 **8000**；3003 只是 Docker Compose 映射出来的对外端口。
@@ -98,7 +100,7 @@ After=network.target
 [Service]
 WorkingDirectory=/opt/wjkdg
 Environment=DATA_DIR=/opt/wjkdg/data
-ExecStart=/opt/wjkdg/.venv/bin/gunicorn -b 127.0.0.1:8000 -w 2 --threads 16 --timeout 300 app:app
+ExecStart=/opt/wjkdg/.venv/bin/gunicorn -b 127.0.0.1:8000 -w 2 --threads 40 --timeout 1800 app:app
 Restart=on-failure
 
 [Install]
@@ -112,22 +114,50 @@ sudo systemctl daemon-reload && sudo systemctl enable --now wjkdg
 ### 反向代理（nginx 示例）
 
 ```nginx
+# http {} 块中（SSE/WebSocket 兼容）：
+# map $http_upgrade $connection_upgrade { default upgrade; '' ""; }
+
+server {
+    listen 80;
+    server_name your-host;
+    return 301 https://$host$request_uri;
+}
+
 server {
     listen 443 ssl;
-    server_name wjkdg.com;
+    http2 on;
+    server_name your-host;
+    # ssl_certificate / ssl_certificate_key 路径略（acme.sh / certbot）
+    ssl_protocols TLSv1.2 TLSv1.3;
 
-    # 证书路径略（可用 acme.sh / certbot 申请）
+    # 覆盖单件总计 30GB + 加密开销；实际限额由后台设置控制
+    client_max_body_size 31744m;
+    client_body_timeout 3600s;   # 慢速上传分片间隔
+    send_timeout 3600s;
 
-    client_max_body_size 10240m;  # 必须 ≥ 后台里设置的单文件上限
+    # Service Worker 严格禁缓存（应用侧已设，边缘缓存勿覆盖）
+    location = /sw.js {
+        proxy_pass http://127.0.0.1:3003;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header Connection "";
+        add_header Cache-Control "no-cache, no-store, must-revalidate" always;
+    }
 
     location / {
         proxy_pass http://127.0.0.1:3003;
+        proxy_http_version 1.1;
         proxy_set_header Host $host;
         proxy_set_header X-Real-IP $remote_addr;
-        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        # 单层反代：覆写为单值防伪造。多层中继/CDN 见下方说明。
+        proxy_set_header X-Forwarded-For $remote_addr;
         proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
         proxy_request_buffering off;  # 大文件流式上传，不要先落盘缓冲
-        proxy_buffering off;
+        proxy_buffering off;          # SSE 实时推送 / 流式下载
+        proxy_cache off;
+        proxy_connect_timeout 15s;
         proxy_read_timeout 3600s;     # 10GB 慢速传输/SSE 长连接
         proxy_send_timeout 3600s;
     }
@@ -137,8 +167,10 @@ server {
 注意：
 
 - 上面 `proxy_pass` 的 3003 是 Docker 部署的对外端口；**纯 Python 部署请改成 `http://127.0.0.1:8000`**。
-- 前面还套了 Cloudflare 时不用改配置，程序会自动读 `CF-Connecting-IP` 作为真实 IP（用于上传限额和登录限速）。
-- HTTP 请做 301 跳转到 HTTPS。
+- **真实 IP / Cloudflare**：程序不读 `CF-Connecting-IP`，靠 `X-Forwarded-For` + `TRUSTED_PROXIES` 还原（从右往左剥离可信跳）。单层反代把反代来源 IP/网段填入 `TRUSTED_PROXIES`（尽量填 /32，不要填大网段）；多层中继/CDN 须每一跳都在名单内，或在入口 nginx 用 `real_ip` 模块（`set_real_ip_from` 填 Cloudflare 官方 IP 段 + 中继 IP，`real_ip_header CF-Connecting-IP` 或 `X-Forwarded-For` + `real_ip_recursive on`）归一化为单值 XFF 再传给源站。注意：后台「安全与反代网络」里填了 trusted_proxies 后会**覆盖**环境变量。Cloudflare Tunnel 时 TRUSTED 填 cloudflared 的本机来源。
+- **Cloudflare 单请求体上限**（Free/Pro 100MB、Business 200MB，超限边缘 413 且源站无日志）：浏览器分片上传（8MiB/片）与 S3/R2 预签名直传不受影响；CLI `curl -T`、MCP 票据 PUT、Collect/Inbox 单发大文件经 CF 代理会 413，请走 DNS-only（灰云）域名或分片路径。SSE/长轮询也注意 CF 空闲超时，必要时灰云直连。
+- **边缘缓存**：不要对 `/`、`/admin`、`/api/*`、取件响应开 Cache Everything（会破坏阅后即焚/次数计数甚至串话）；只可缓存 `/static/*`，应用侧已设 `max-age=0, must-revalidate` 协商缓存，升级后建议 purge 一次静态资源。
+- 上线核对：`mkdir -p ./data && chown -R 10001:10001 ./data`；确认 data 在本地盘；不要给 gunicorn 加 `--max-requests`（worker 回收与长传输竞态）；上传 500MB+ 测试文件时观察 nginx `client_body_temp` 保持为 0 即零缓冲生效。
 
 ### 首次启动
 
@@ -154,8 +186,8 @@ server {
 
 ### 寄件
 
-1. 选「传文件」（点选或拖拽，单文件上限见后台设置，默认 1024 MB）或「传文字」（粘贴文本）。
-2. 选有效期：1 小时 / 1 天 / 7 天 / 30 天；需要的话勾选「阅后即焚」（被成功取走一次后立即销毁）。
+1. 选「传文件」（点选或拖拽，单文件上限见后台设置，默认 10240 MB）或「传文字」（粘贴文本）。
+2. 选有效期：10 分钟 / 1 小时 / 6 小时 / 1 天 / 7 天 / 30 天；需要的话勾选「阅后即焚」（被成功取走一次后立即销毁）。
 3. 点「加密并生成取件码」。内容先在你的浏览器里加密，再分片上传。
 4. 成功后页面显示 **6 位取件码**和**取件链接**，并自动把两者复制到剪贴板，直接粘贴发给对方即可。
 
@@ -187,7 +219,7 @@ server {
 | 设置 | 说明 | 默认 |
 |---|---|---|
 | 允许上传 | 总开关。关掉后前台不能寄件，取件不受影响 | 开 |
-| 单个文件大小上限（多文件打包时按总和计） | 1–10240 MB（10 GB 是程序硬上限） | 1024 MB |
+| 单个文件大小上限（多文件打包时按总和计） | 1–10240 MB（10 GB 是程序硬上限） | 10240 MB |
 | 文字长度上限 | 单件文字的最大字数 | 200000 |
 | 在存总件数上限 | 0 = 不限。达到后新的上传会被拒绝（提示柜子已满） | 0 |
 | 每个 IP 每天上传上限 | 0 = 不限。按真实 IP 计数，本地时间午夜重置 | 0 |
@@ -283,7 +315,9 @@ SFTP 首次连接会自动接受服务器主机密钥（不做指纹校验）；
 
 ```
 data/
-├── items.db            # SQLite：件目记录 + 全部设置（含存储密钥、后台密码哈希）
+├── items.db            # SQLite WAL：件目记录 + 全部设置（含存储密钥、后台密码哈希）
+├── items.db-wal/-shm   # WAL 日志与共享内存（备份须与 items.db 一起，停容器整包）
+├── cleanup.lock        # 清理任务跨 worker 文件锁
 ├── blobs/              # 本机后端的密文文件
 ├── tmp/                # 上传临时文件与分片会话（自动清理）
 ├── secret_key          # 会话签名密钥
@@ -303,10 +337,16 @@ docker compose start
 
 ### 升级
 
+镜像部署（推荐钉版本 tag，升级改 tag 后拉取）：
+
 ```bash
-git pull
-docker compose up -d --build
+# 把 compose 里 image 改为目标版本，如 52799chen/filecodebox:2.2.3
+docker compose pull
+docker compose up -d
+curl -fsS http://127.0.0.1:3003/healthz
 ```
+
+源码部署：`git pull && docker compose up -d --build`；或用仓库 `update.sh`（会自动备份 data/，但假定数据在 `./data`，NAS 绝对路径部署不适用）。升级/恢复备份后执行一次 `chown -R 10001:10001 ./data`。
 
 数据库结构会自动迁移，老数据不受影响。
 
@@ -324,7 +364,7 @@ docker compose up -d --build
 几乎都是没上 HTTPS。WebCrypto 只在 HTTPS 或 `localhost` 下可用，给域名配好证书并强制跳转 HTTPS。
 
 **上传大文件报 413**
-两处限制取更小值：nginx 的 `client_max_body_size` 和后台「单个文件大小上限」。把 nginx 的值调到不小于后台设置（示例里是 10240m）。
+三处限制取更小值：Cloudflare 代理单请求体上限（Free/Pro 100MB，源站无日志）、nginx 的 `client_max_body_size`（示例 31744m）、后台「单个文件大小上限」。浏览器分片上传不受 CF 上限影响，CLI/MCP 单发大文件请走 DNS-only 域名。
 
 **后台登录提示「尝试次数太多」**
 同一 IP 连续输错 10 次会锁定 10 分钟。等一会儿再试；如果前面套了代理/CDN，确认真实 IP 头有传进来（见反代示例），否则所有访客共用一个计数。

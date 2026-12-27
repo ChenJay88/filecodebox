@@ -29,6 +29,7 @@ from fcb.db import (
     effective_max_files,
     effective_single_bytes,
     get_setting,
+    pickup_code_length,
     new_code,
     release_code_reservation,
     setting_int,
@@ -144,7 +145,7 @@ def _requested_code(data):
     if not isinstance(raw, str):
         return "", (jsonify({"error": "bad_code"}), 400)
     code = raw.strip().upper()
-    if len(code) != 6 or any(c not in CODE_ALPHABET for c in code):
+    if not (pickup_code_length() <= len(code) <= 10) or any(c not in CODE_ALPHABET for c in code):
         return "", (jsonify({"error": "bad_code"}), 400)
     return code, None
 
@@ -352,7 +353,9 @@ def _store_and_insert(
 @public_bp.route("/sw.js")
 def service_worker():
     resp = send_from_directory(current_app.static_folder, "sw.js", mimetype="application/javascript")
-    resp.headers["Cache-Control"] = "no-cache"
+    resp.headers["Cache-Control"] = "no-cache, no-store, must-revalidate"
+    resp.headers["Pragma"] = "no-cache"
+    resp.headers["Expires"] = "0"
     resp.headers["Service-Worker-Allowed"] = "/"
     return resp
 
@@ -405,13 +408,24 @@ def apple_touch_icon():
     return send_from_directory(current_app.static_folder, "apple-touch-icon.png")
 
 
+@public_bp.route("/healthz")
+def healthz():
+    """Liveness only (process up, no DB/storage probe): Docker
+    HEALTHCHECK uses this so a storage outage degrades instead of
+    restart-looping the container."""
+    return jsonify({"ok": True, "version": APP_VERSION})
+
+
 @public_bp.route("/api/health")
 def health():
+    """Readiness: DB reachable + tmp/blob dirs writable. Remote storage
+    backends are deliberately not probed (flapping/cost/credentials)."""
     try:
         with db() as conn:
             conn.execute("SELECT 1").fetchone()
-        if not os.path.isdir(paths.tmp_dir) or not os.access(paths.tmp_dir, os.W_OK):
-            return jsonify({"ok": False, "error": "storage_unwritable"}), 503
+        for d in (paths.tmp_dir, paths.blob_dir):
+            if not os.path.isdir(d) or not os.access(d, os.W_OK):
+                return jsonify({"ok": False, "error": "storage_unwritable"}), 503
     except Exception:
         return jsonify({"ok": False, "error": "db_unavailable"}), 503
     return jsonify({"ok": True, "version": APP_VERSION})
@@ -438,6 +452,7 @@ def public_config():
             "donate_wechat_qr": get_setting("donate_wechat_qr") or "",
             "donate_alipay_qr": get_setting("donate_alipay_qr") or "",
             "p2p_enabled": get_setting("p2p_enabled") == "1",
+            "pickup_code_length": pickup_code_length(),
             "collect_enabled": get_setting("collect_enabled") == "1",
             "inbox_enabled": True,
             "cli_enabled": get_setting("cli_enabled") == "1",
@@ -508,7 +523,8 @@ def upload():
         return jsonify({"error": "bad_kdf"}), 400
     requested_code = (request.form.get("code") or "").strip().upper()
     if requested_code and (
-        len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code)
+        not (pickup_code_length() <= len(requested_code) <= 10)
+        or any(c not in CODE_ALPHABET for c in requested_code)
     ):
         return jsonify({"error": "bad_code"}), 400
     if not header_checked:

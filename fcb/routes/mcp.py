@@ -46,6 +46,7 @@ from fcb.db import (
 )
 from fcb.routes.collect import _normalize_exts
 from fcb.routes.public import (
+    CodeTakenError,
     _atomic_consume_download,
     _parse_max_downloads,
     _store_and_insert,
@@ -395,6 +396,13 @@ def _call_share_text(args, is_admin):
             max_downloads=max_dl, encrypted=0,
             meta={"name": "note.txt", "mime": "text/plain; charset=utf-8", "source": "mcp"},
         )
+    except StorageError as exc:
+        # Structured JSON-RPC error, not an unhandled 500 (mirrors parcel).
+        import logging
+        logging.getLogger("filecodebox").warning("mcp share_text storage_error: %s", exc)
+        return None, (502, "storage_error")
+    except CodeTakenError:
+        return None, (409, "code_taken")
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)
@@ -433,6 +441,13 @@ def _call_share_file(args, is_admin):
             max_downloads=max_dl, encrypted=0,
             meta={"name": filename, "mime": mime, "source": "mcp"},
         )
+    except StorageError as exc:
+        # Structured JSON-RPC error, not an unhandled 500 (mirrors parcel).
+        import logging
+        logging.getLogger("filecodebox").warning("mcp share_file storage_error: %s", exc)
+        return None, (502, "storage_error")
+    except CodeTakenError:
+        return None, (409, "code_taken")
     finally:
         if os.path.exists(tmp):
             os.remove(tmp)

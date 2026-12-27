@@ -71,6 +71,7 @@ from fcb.security import (
 )
 from fcb.storage import (
     StorageError,
+    prefixed_key,
     rotate_key_async,
     s3_cfg,
     s3_head,
@@ -426,7 +427,10 @@ def inbox_submit_init(code):
     if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
         return jsonify({"direct": False, "upload_ticket": issue_upload_ticket()})
     session_id = secrets.token_hex(8)
-    key = "%s/inbox-%s-%s.bin" % (cfg["prefix"], row["code"], secrets.token_hex(16))
+    # prefixed_key: empty s3_prefix must not yield "/inbox-..." (double
+    # slash in the presigned URL breaks SigV4 on some S3-compatible stores).
+    key = prefixed_key(cfg["prefix"],
+                       "inbox-%s-%s.bin" % (row["code"], secrets.token_hex(16)))
     try:
         if size <= V3_PART_SIZE + 12:
             url = s3_presign_url(cfg, "PUT", key, expires=900, content_length=size,

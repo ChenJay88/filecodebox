@@ -149,8 +149,15 @@ def make_object_name(code, suffix=""):
     return f"{code}-{rand}{tag}.bin"
 
 
-def _prefixed_key(prefix, filename):
+def prefixed_key(prefix, filename):
+    """Join an object-storage prefix and filename. An empty prefix must
+    NOT yield a leading slash ("/inbox-..."): the presigned URL then has
+    a double slash, which some S3-compatible stores reject at SigV4
+    verification. All manual prefix joins must go through here."""
     return (prefix + "/" if prefix else "") + filename
+
+
+_prefixed_key = prefixed_key
 
 
 # ---- S3-compatible -------------------------------------------------------- #

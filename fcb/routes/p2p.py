@@ -15,10 +15,22 @@ Security notes (bug-audit 2026-12-28):
   in-process registry. Tickets stay reusable within their 120s TTL, but
   the number of live streams they can hold open is bounded. The registry
   is per-process: with N workers the effective cap is N x the values here.
+- SSE thread-pool protection (second audit, item 2): each stream pins a
+  gunicorn thread, so besides the per-room/per-IP caps there is a global
+  per-process cap (FCB_SSE_MAX_GLOBAL, default 12) sized to leave
+  headroom in the Dockerfile's 16 threads/worker for normal requests and
+  the healthcheck, and a single stream is ended cleanly after
+  FCB_SSE_MAX_STREAM_SECONDS (default 240s, below gunicorn --timeout 300)
+  with an ``event: reconnect`` frame. The frontend then reconnects with
+  a FRESH ticket (the 120s ticket would be expired by then, so plain
+  EventSource auto-reconnect could never succeed) resuming from the
+  last event id via ``after=``. If you change --threads, keep
+  FCB_SSE_MAX_GLOBAL comfortably below it.
 """
 import hmac
 import inspect
 import json
+import os
 import re
 import secrets
 import sqlite3
@@ -86,7 +98,25 @@ MAX_SIGNALS_PER_ROOM = 200
 VALID_SIGNAL_TYPES = {"offer", "answer", "ice", "done", "reject"}
 MAX_ICE_SERVERS = 10
 MAX_SSE_PER_ROOM = 4
-MAX_SSE_PER_IP = 20
+MAX_SSE_PER_IP = 8
+
+
+def _env_int(name, default, lo, hi):
+    try:
+        return max(lo, min(hi, int(os.environ.get(name, "") or default)))
+    except (TypeError, ValueError):
+        return default
+
+
+# Global per-process SSE cap: must stay below the gunicorn --threads
+# count (Dockerfile: 16) so signaling can never starve uploads/pickup/
+# healthcheck. Per-process: N workers => N x this many streams total,
+# but each worker still keeps (threads - cap) threads free.
+MAX_SSE_GLOBAL = _env_int("FCB_SSE_MAX_GLOBAL", 12, 1, 10000)
+# Single-stream lifetime cap, below gunicorn --timeout (300s): the
+# server ends the stream with an `event: reconnect` frame and the
+# client reconnects with a fresh ticket + after=<last id>.
+SSE_MAX_STREAM_SECONDS = _env_int("FCB_SSE_MAX_STREAM_SECONDS", 240, 5, 290)
 
 _ICE_URL_RE = re.compile(
     r"^(stun|stuns|turn|turns):"
@@ -502,21 +532,29 @@ def p2p_events_ticket(code):
 _sse_lock = threading.Lock()
 _sse_by_room = {}
 _sse_by_ip = {}
+_sse_total = 0
 
 
 def _sse_acquire(code, ip_hash):
+    global _sse_total
     with _sse_lock:
+        if _sse_total >= MAX_SSE_GLOBAL:
+            return False
         if _sse_by_room.get(code, 0) >= MAX_SSE_PER_ROOM:
             return False
         if _sse_by_ip.get(ip_hash, 0) >= MAX_SSE_PER_IP:
             return False
+        _sse_total += 1
         _sse_by_room[code] = _sse_by_room.get(code, 0) + 1
         _sse_by_ip[ip_hash] = _sse_by_ip.get(ip_hash, 0) + 1
         return True
 
 
 def _sse_release(code, ip_hash):
+    global _sse_total
     with _sse_lock:
+        if _sse_total > 0:
+            _sse_total -= 1
         for table, key in ((_sse_by_room, code), (_sse_by_ip, ip_hash)):
             left = table.get(key, 0) - 1
             if left > 0:
@@ -565,7 +603,8 @@ def p2p_events(code):
 
     def stream():
         nonlocal last_id
-        last_ping = time.monotonic()
+        started = time.monotonic()
+        last_ping = started
         try:
             yield f"event: ready\ndata: {json.dumps({'role': role})}\n\n"
             while True:
@@ -596,6 +635,15 @@ def p2p_events(code):
                         pass
 
                 if once:
+                    return
+                # Thread-pool protection: end the stream cleanly before
+                # gunicorn's worker timeout; the client reconnects with
+                # a fresh ticket resuming from last_id (after=). A plain
+                # close would make EventSource retry the same URL whose
+                # 120s ticket has expired, so signal it explicitly.
+                if time.monotonic() - started >= SSE_MAX_STREAM_SECONDS:
+                    yield ("event: reconnect\n"
+                           f"data: {json.dumps({'type': 'reconnect', 'after': last_id})}\n\n")
                     return
                 # M20: an admin disabling P2P also terminates live streams.
                 if enabled is not None and enabled[0] != "1":

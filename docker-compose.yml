@@ -14,6 +14,9 @@ services:
       # - TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12,10.0.0.0/8
       # Optional: auto (default, sets Secure on HTTPS), 1 (always Secure), 0 (LAN HTTP)
       # - COOKIE_SECURE=auto
+      # Optional: P2P SSE caps per worker process (keep global below gunicorn --threads=16)
+      # - FCB_SSE_MAX_GLOBAL=12
+      # - FCB_SSE_MAX_STREAM_SECONDS=240
     # Resource caps + log rotation (adjust to host size).
     mem_limit: 2g
     cpus: 2.0

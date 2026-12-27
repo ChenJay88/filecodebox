@@ -177,3 +177,26 @@ def test_mcp_upload_ticket_origin_csrf_and_bearer_auth(admin_client, app):
 
     # Replay fails with 404
     assert c.put(f"/mcp/upload/{ticket}", data=b"replay").status_code == 404
+
+
+def test_mcp_notifications_return_202_and_ticket_disk_guard(client, monkeypatch):
+    from fcb.routes import mcp as mcp_mod
+    from flask import jsonify
+
+    # MCP 2.0 Streamable HTTP spec: notification without id -> 202 Accepted, empty body
+    n = client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/initialized"})
+    assert n.status_code == 202 and n.data == b""
+
+    # ping with id -> 200 JSON-RPC result
+    p = _mcp(client, "ping")
+    assert p.status_code == 200 and p.get_json()["result"] == {}
+
+    # Upload ticket respects disk_guard_error
+    tk = _mcp(
+        client,
+        "tools/call",
+        {"name": "create_upload_ticket", "arguments": {"filename": "huge.bin"}},
+    ).get_json()["result"]["structuredContent"]["ticket"]
+    monkeypatch.setattr(mcp_mod, "disk_guard_error", lambda size, already_on_disk=0: (jsonify({"error": "disk_full"}), 429))
+    r = client.put(f"/mcp/upload/{tk}", data=b"0123456789")
+    assert r.status_code == 429 and r.get_json()["error"] == "disk_full"

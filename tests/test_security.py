@@ -99,7 +99,26 @@ def test_adaptive_session_cookie_secure(app):
     assert "HttpOnly" in cookie_http
     assert "Secure" not in cookie_http
 
-    # HTTPS via reverse proxy -> Secure flag automatically enforced
+    # Spoofed X-Forwarded-Proto from UNTRUSTED remote_addr must NOT flip Secure
+    c_spoof = app.test_client()
+    r_spoof = c_spoof.post(
+        "/api/admin/login",
+        json={"password": "StrongPassword!2026"},
+        headers={"X-Forwarded-Proto": "https"},
+    )
+    assert "Secure" not in r_spoof.headers.get("Set-Cookie", "")
+
+    # Native HTTPS request -> Secure flag automatically enforced even without trusted_proxies
+    c_tls = app.test_client()
+    r_tls = c_tls.post(
+        "/api/admin/login",
+        base_url="https://localhost",
+        json={"password": "StrongPassword!2026"},
+    )
+    assert "Secure" in r_tls.headers.get("Set-Cookie", "")
+
+    # HTTPS via trusted reverse proxy -> Secure flag automatically enforced
+    set_settings({"trusted_proxies": "127.0.0.1"})
     c2 = app.test_client()
     r_https = c2.post(
         "/api/admin/login",
@@ -108,6 +127,57 @@ def test_adaptive_session_cookie_secure(app):
     )
     cookie_https = r_https.headers.get("Set-Cookie", "")
     assert "Secure" in cookie_https
+
+
+def test_admin_validates_donate_urls_and_s3_public_domain(admin_client):
+    for bad_payload in [
+        {"donate_wechat_qr": "javascript:alert(1)"},
+        {"donate_alipay_qr": "data:text/html,<script>alert(1)</script>"},
+        {"donate_wechat_qr": "//evil.example/qr.png"},
+        {"donate_alipay_qr": "https://example.com/a b.png"},
+        {"s3_public_domain": "https://user:pass@cdn.example.com"},
+        {"s3_public_domain": "cdn.example.com?x=1"},
+        {"s3_public_domain": "javascript:alert(1)"},
+    ]:
+        r = admin_client.post("/api/admin/settings", json=bad_payload)
+        assert r.status_code == 400, (bad_payload, r.get_json())
+
+    ok = admin_client.post(
+        "/api/admin/settings",
+        json={
+            "donate_wechat_qr": "https://cdn.example.com/wechat.png",
+            "donate_alipay_qr": "/static/alipay.png",
+            "s3_public_domain": "dl.example.com",
+        },
+    )
+    assert ok.status_code == 200
+
+
+def test_zip_stream_prevents_zip_slip_and_colliding_dedupe():
+    import io
+    import zipfile
+    from fcb.zip_stream import stream_zip_entries
+
+    raw = b"".join(
+        stream_zip_entries(
+            [
+                ("../../etc/passwd", [b"1"]),
+                ("a.txt", [b"2"]),
+                ("a (1).txt", [b"3"]),
+                ("a.txt", [b"4"]),
+                ("a.txt", [b"5"]),
+            ]
+        )
+    )
+    with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+        names = zf.namelist()
+        assert len(names) == len(set(names)) == 5
+        assert all(".." not in n and not n.startswith("/") for n in names)
+        assert zf.read("etc/passwd") == b"1"
+        assert zf.read("a.txt") == b"2"
+        assert zf.read("a (1).txt") == b"3"
+        assert zf.read("a (2).txt") == b"4"
+        assert zf.read("a (3).txt") == b"5"
 
 
 def test_secret_masking_and_clear(admin_client):

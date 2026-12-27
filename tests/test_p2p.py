@@ -79,3 +79,28 @@ def test_p2p_full_signaling_and_fallback_flow(client):
         client.delete(f"/api/p2p/room/{code}", headers={"X-P2P-Token": s_tok}).status_code == 200
     )
     assert client.get(f"/api/item/{code}").status_code == 404
+
+
+def test_p2p_per_ip_room_rate_limit(client):
+    created = []
+    for i in range(20):
+        r = client.post(
+            "/api/p2p/room",
+            json={"files": [{"name": f"f{i}.bin", "size": 128}]},
+        )
+        assert r.status_code == 200
+        created.append(r.get_json())
+
+    # 21st concurrent room from same IP rejected with 429
+    blocked = client.post("/api/p2p/room", json={"files": [{"name": "extra.bin", "size": 128}]})
+    assert blocked.status_code == 429 and blocked.get_json()["error"] == "rate_limited"
+
+    # Closing one room immediately frees a slot
+    first = created[0]
+    assert (
+        client.delete(
+            f"/api/p2p/room/{first['code']}", headers={"X-P2P-Token": first["sender_token"]}
+        ).status_code
+        == 200
+    )
+    assert client.post("/api/p2p/room", json={"files": [{"name": "ok.bin", "size": 64}]}).status_code == 200

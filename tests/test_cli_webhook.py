@@ -27,7 +27,7 @@ def test_cli_put_upload_formats_and_raw_pickup(client):
     raw = client.get(f"/raw/{code}")
     assert raw.status_code == 200 and raw.data == b"hello from curl!\n"
 
-    # JSON format + burn after read
+    # JSON format + burn after read + HEAD must NOT burn!
     rj = client.put(
         "/upload/once.bin?format=json",
         data=b"one-time-payload",
@@ -35,8 +35,49 @@ def test_cli_put_upload_formats_and_raw_pickup(client):
     )
     assert rj.status_code == 200
     c2 = rj.get_json()["code"]
+    hd = client.head(f"/raw/{c2}")
+    assert hd.status_code == 200 and int(hd.headers["Content-Length"]) == len(b"one-time-payload")
+    assert client.get(f"/api/item/{c2}").get_json()["downloads"] == 0
     assert client.get(f"/raw/{c2}").data == b"one-time-payload"
     assert client.get(f"/raw/{c2}").status_code == 404
+
+    # cli_enabled=0 disables both /upload and /raw
+    from fcb.db import set_settings
+    set_settings({"cli_enabled": "0"})
+    assert client.put("/upload/blocked.txt", data=b"x").status_code == 403
+    assert client.get(f"/raw/{code}").status_code == 403
+    set_settings({"cli_enabled": "1"})
+
+
+def test_webhook_rejects_embedded_credentials_and_pins_dns(monkeypatch):
+    import socket
+    from fcb.security import resolve_and_validate_outbound_url
+
+    try:
+        resolve_and_validate_outbound_url("https://user:pass@example.com/hook", allow_private=False, strict_dns=True)
+        assert False, "should reject embedded URL credentials"
+    except ValueError as exc:
+        assert "credentials" in str(exc)
+
+    # Mock DNS resolution to a public IP -> returns pinned IP; private IP -> blocked
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", 443))],
+    )
+    url, pinned = resolve_and_validate_outbound_url("https://hooks.example.com/evt", allow_private=False, strict_dns=True)
+    assert url == "https://hooks.example.com/evt" and pinned == "93.184.216.34"
+
+    monkeypatch.setattr(
+        socket,
+        "getaddrinfo",
+        lambda host, port, type=0: [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("169.254.169.254", 80))],
+    )
+    try:
+        resolve_and_validate_outbound_url("http://rebind.example.com/evt", allow_private=False, strict_dns=True)
+        assert False, "should reject private DNS answer"
+    except ValueError as exc:
+        assert "private_ip_denied" in str(exc)
 
 
 def test_raw_pickup_refuses_e2ee_without_consuming_downloads(client):

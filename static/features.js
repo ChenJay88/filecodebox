@@ -3,7 +3,13 @@
 (function () {
   const F = window.FCB;
   if (!F) return;
-  const { $, t, fmtSize, fmtTime, postJSON, authFields, saveBlob, safeFileName, swStartDownload, switchMainTab, setCode, doLookup } = F;
+  const { $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, saveBlob, safeFileName, swStartDownload, switchMainTab, setCode, doLookup } = F;
+
+  function mapApiErr(res, fallbackKey) {
+    const code = (res && res.json && res.json.error) || "";
+    if (ERR_KEYS && ERR_KEYS[code]) return t(ERR_KEYS[code]);
+    return t(fallbackKey);
+  }
 
   /* =========================================================================
    * 1. WebRTC P2P Direct Transfer (SSE signaling + DataChannel + locker fallback)
@@ -73,7 +79,7 @@
     });
     if (res.status !== 200 || !res.json) {
       $("btnP2pStart").disabled = false;
-      msg.className = "msg err"; msg.textContent = t("p2p_create_failed"); return;
+      msg.className = "msg err"; msg.textContent = mapApiErr(res, "p2p_create_failed"); return;
     }
     const { code, sender_token: token, ice_servers: iceServers } = res.json;
     $("p2pOutCode").innerHTML = code.split("").map(c => "<span>" + c + "</span>").join("");
@@ -90,6 +96,8 @@
 
     const es = new EventSource("/api/p2p/room/" + code + "/events?token=" + encodeURIComponent(token));
     p2pState = { role: "sender", code, token, pc, dc, es };
+    const pendingIce = [];
+    let sigChain = Promise.resolve();
 
     pc.onicecandidate = ev => {
       if (ev.candidate) p2pSendSignal(code, token, "ice", ev.candidate.toJSON()).catch(() => {});
@@ -99,6 +107,25 @@
         msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
       }
     };
+
+    function waitForBufferDrain() {
+      return new Promise(resolve => {
+        let settled = false;
+        const done = () => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(tm);
+          dc.onbufferedamountlow = null;
+          dc.removeEventListener("close", done);
+          dc.removeEventListener("error", done);
+          resolve();
+        };
+        const tm = setTimeout(done, 80);
+        dc.onbufferedamountlow = done;
+        dc.addEventListener("close", done, { once: true });
+        dc.addEventListener("error", done, { once: true });
+      });
+    }
 
     dc.onopen = async () => {
       msg.className = "msg ok"; msg.textContent = t("p2p_sending", { pct: 0 });
@@ -112,9 +139,11 @@
           for (let off = 0; off < f.size; off += P2P_CHUNK) {
             if (dc.readyState !== "open") throw new Error("channel closed");
             while (dc.bufferedAmount > 1024 * 1024) {
-              await new Promise(r => { dc.onbufferedamountlow = r; setTimeout(r, 50); });
+              if (dc.readyState !== "open") throw new Error("channel closed");
+              await waitForBufferDrain();
             }
             const buf = await f.slice(off, Math.min(f.size, off + P2P_CHUNK)).arrayBuffer();
+            if (dc.readyState !== "open") throw new Error("channel closed");
             dc.send(buf);
             sentTotal += buf.byteLength;
             const pct = Math.min(100, Math.round(sentTotal / totalBytes * 100));
@@ -131,23 +160,31 @@
       }
     };
 
-    es.onmessage = async ev => {
+    es.onmessage = ev => {
       let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
-      if (m.type === "peer_joined") {
-        msg.className = "msg ok"; msg.textContent = t("p2p_connecting");
-        const offer = await pc.createOffer();
-        await pc.setLocalDescription(offer);
-        await p2pSendSignal(code, token, "offer", offer);
-      } else if (m.type === "answer" && m.data) {
-        await pc.setRemoteDescription(new RTCSessionDescription(m.data));
-      } else if (m.type === "ice" && m.data) {
-        try { await pc.addIceCandidate(new RTCIceCandidate(m.data)); } catch (_) {}
-      } else if (m.type === "done") {
-        msg.className = "msg ok"; msg.textContent = t("p2p_sent_done");
-        cleanupP2p(false);
-      } else if (m.type === "closed") {
-        cleanupP2p(false);
-      }
+      sigChain = sigChain.then(async () => {
+        if (!p2pState || p2pState.pc !== pc) return;
+        if (m.type === "peer_joined") {
+          msg.className = "msg ok"; msg.textContent = t("p2p_connecting");
+          const offer = await pc.createOffer();
+          await pc.setLocalDescription(offer);
+          await p2pSendSignal(code, token, "offer", offer);
+        } else if (m.type === "answer" && m.data) {
+          await pc.setRemoteDescription(new RTCSessionDescription(m.data));
+          while (pendingIce.length) {
+            const c = pendingIce.shift();
+            try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) {}
+          }
+        } else if (m.type === "ice" && m.data) {
+          if (!pc.remoteDescription) pendingIce.push(m.data);
+          else { try { await pc.addIceCandidate(new RTCIceCandidate(m.data)); } catch (_) {} }
+        } else if (m.type === "done") {
+          msg.className = "msg ok"; msg.textContent = t("p2p_sent_done");
+          cleanupP2p(false);
+        } else if (m.type === "closed") {
+          cleanupP2p(false);
+        }
+      }).catch(() => {});
     };
   };
 
@@ -213,12 +250,14 @@
     const pc = new RTCPeerConnection({ iceServers: iceServers || [] });
     const es = new EventSource("/api/p2p/room/" + code + "/events?token=" + encodeURIComponent(token));
     p2pState = { role: "receiver", code, token, pc, dc: null, es };
+    const pendingIce = [];
+    let sigChain = Promise.resolve();
 
     pc.onicecandidate = ev => {
       if (ev.candidate) p2pSendSignal(code, token, "ice", ev.candidate.toJSON()).catch(() => {});
     };
 
-    let curMeta = null, curParts = [], curSwSink = null, recvTotal = 0;
+    let curMeta = null, curParts = [], curSwSink = null, recvTotal = 0, completedAll = false;
     const grandTotal = Math.max(1, totalBytes || 1);
     pc.ondatachannel = ev => {
       const dc = ev.channel;
@@ -226,9 +265,11 @@
       p2pState.dc = dc;
       $("p2pRecvProgWrap").style.display = "block";
       msg.className = "msg ok"; msg.textContent = t("p2p_receiving", { pct: 0 });
-      dc.onmessage = async mev => {
-        if (typeof mev.data === "string") {
-          const ctrl = JSON.parse(mev.data);
+      let recvChain = Promise.resolve();
+
+      async function handleDcMsg(data) {
+        if (typeof data === "string") {
+          const ctrl = JSON.parse(data);
           if (ctrl.t === "file-start") {
             curMeta = ctrl; curParts = []; curSwSink = null;
             if (ctrl.size > 100 * 1024 * 1024) {
@@ -244,13 +285,14 @@
             }
             curParts = []; curMeta = null;
           } else if (ctrl.t === "all-done") {
+            completedAll = true;
             $("p2pRecvProgBar").style.width = "100%";
             msg.className = "msg ok"; msg.textContent = t("p2p_recv_done");
             p2pSendSignal(code, token, "done", {}).catch(() => {});
             cleanupP2p(false);
           }
         } else {
-          const u8 = new Uint8Array(mev.data);
+          const u8 = new Uint8Array(data);
           recvTotal += u8.byteLength;
           if (curSwSink) await curSwSink.write(u8);
           else curParts.push(u8);
@@ -258,25 +300,49 @@
           $("p2pRecvProgBar").style.width = pct + "%";
           msg.textContent = t("p2p_receiving", { pct });
         }
+      }
+
+      dc.onmessage = mev => {
+        const payload = mev.data;
+        recvChain = recvChain.then(() => handleDcMsg(payload)).catch(() => {
+          if (curSwSink) { try { curSwSink.abort("recv_error"); } catch (_) {} curSwSink = null; }
+          msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
+        });
       };
+      const onDrop = () => {
+        if (!completedAll) {
+          if (curSwSink) { try { curSwSink.abort("channel_closed"); } catch (_) {} curSwSink = null; }
+          msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
+        }
+      };
+      dc.onclose = onDrop;
+      dc.onerror = onDrop;
     };
 
-    es.onmessage = async ev => {
+    es.onmessage = ev => {
       let m; try { m = JSON.parse(ev.data); } catch (_) { return; }
-      if (m.type === "offer" && m.data) {
-        await pc.setRemoteDescription(new RTCSessionDescription(m.data));
-        const ans = await pc.createAnswer();
-        await pc.setLocalDescription(ans);
-        await p2pSendSignal(code, token, "answer", ans);
-      } else if (m.type === "ice" && m.data) {
-        try { await pc.addIceCandidate(new RTCIceCandidate(m.data)); } catch (_) {}
-      } else if (m.type === "fallback" && m.fallback_code) {
-        cleanupP2p(false);
-        msg.className = "msg ok"; msg.textContent = t("p2p_fallback_redirect");
-        location.hash = "#" + m.fallback_code;
-      } else if (m.type === "closed") {
-        cleanupP2p(false);
-      }
+      sigChain = sigChain.then(async () => {
+        if (!p2pState || p2pState.pc !== pc) return;
+        if (m.type === "offer" && m.data) {
+          await pc.setRemoteDescription(new RTCSessionDescription(m.data));
+          while (pendingIce.length) {
+            const c = pendingIce.shift();
+            try { await pc.addIceCandidate(new RTCIceCandidate(c)); } catch (_) {}
+          }
+          const ans = await pc.createAnswer();
+          await pc.setLocalDescription(ans);
+          await p2pSendSignal(code, token, "answer", ans);
+        } else if (m.type === "ice" && m.data) {
+          if (!pc.remoteDescription) pendingIce.push(m.data);
+          else { try { await pc.addIceCandidate(new RTCIceCandidate(m.data)); } catch (_) {} }
+        } else if (m.type === "fallback" && m.fallback_code) {
+          cleanupP2p(false);
+          msg.className = "msg ok"; msg.textContent = t("p2p_fallback_redirect");
+          location.hash = "#" + m.fallback_code;
+        } else if (m.type === "closed") {
+          cleanupP2p(false);
+        }
+      }).catch(() => {});
     };
   }
   $("btnP2pJoin").onclick = () => joinP2p($("p2pInCode").value);
@@ -342,7 +408,7 @@
     });
     $("btnColCreate").disabled = false;
     if (res.status !== 200 || !res.json) {
-      msg.className = "msg err"; msg.textContent = t("col_create_failed"); return;
+      msg.className = "msg err"; msg.textContent = mapApiErr(res, "col_create_failed"); return;
     }
     const { drop_code: code, manage_token: token, expires_at } = res.json;
     lastCreatedBox = { code, token, title, expires_at };
@@ -358,17 +424,17 @@
   };
 
   let activeDropCode = "";
-  async function lookupCollectBox(code) {
+  async function lookupCollectBox(code, keepMsg) {
     code = (code || "").trim().toUpperCase();
     const msg = $("colDropMsg");
-    msg.className = "msg"; msg.textContent = "";
+    if (!keepMsg) { msg.className = "msg"; msg.textContent = ""; }
     $("colDropBoxInfo").style.display = "none";
-    if (!/^[A-Z0-9]{6}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("err_bad_code"); return; }
+    if (!/^[A-Z0-9]{6}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("err_bad_code"); return false; }
     const r = await fetch("/api/collect/" + code);
     const j = await r.json().catch(() => null);
     if (!r.ok || !j) {
       msg.className = "msg err"; msg.textContent = t(r.status === 410 ? "err_expired" : "err_not_found");
-      return;
+      return false;
     }
     activeDropCode = j.drop_code;
     $("colDropTitle").textContent = j.title;
@@ -379,10 +445,12 @@
     $("colDropMeta").textContent = t("col_drop_meta", {
       cur: j.submitted_count, max: j.max_files, exts, time: fmtTime(j.expires)
     });
-    $("btnColSubmit").disabled = j.is_closed || j.submitted_count >= j.max_files;
+    const canSubmit = !j.is_closed && j.submitted_count < j.max_files;
+    $("btnColSubmit").disabled = !canSubmit;
     $("colDropBoxInfo").style.display = "";
+    return canSubmit;
   }
-  $("btnColLookup").onclick = () => lookupCollectBox($("colDropCodeIn").value);
+  $("btnColLookup").onclick = () => lookupCollectBox($("colDropCodeIn").value, false);
 
   $("btnColSubmit").onclick = async () => {
     const msg = $("colDropMsg");
@@ -402,16 +470,22 @@
       if (!r.ok) {
         const errCode = (j && j.error) || "";
         msg.className = "msg err";
-        msg.textContent = t(errCode === "ext_not_allowed" ? "col_err_ext" : errCode === "box_closed" ? "col_err_closed" : errCode === "box_full" ? "col_err_full" : "col_submit_failed");
+        msg.textContent = t(
+          errCode === "ext_not_allowed" ? "col_err_ext" :
+          errCode === "box_closed" ? "col_err_closed" :
+          errCode === "box_full" ? "col_err_full" :
+          (ERR_KEYS && ERR_KEYS[errCode]) || "col_submit_failed"
+        );
+        $("btnColSubmit").disabled = errCode === "box_closed" || errCode === "box_full";
       } else {
         $("colSubmitFile").value = ""; $("colSubmitText").value = "";
         msg.className = "msg ok"; msg.textContent = t("col_submitted_ok");
-        await lookupCollectBox(activeDropCode);
+        await lookupCollectBox(activeDropCode, true);
       }
     } catch (_) {
       msg.className = "msg err"; msg.textContent = t("err_network");
+      $("btnColSubmit").disabled = false;
     }
-    $("btnColSubmit").disabled = false;
   };
 
   let activeMgr = null;
@@ -436,6 +510,7 @@
       cur: j.box.submitted_count, max: j.box.max_files, size: fmtSize(j.box.total_size), time: fmtTime(j.box.expires)
     });
     const list = $("colMgrList"); list.innerHTML = "";
+    $("btnColZip").disabled = !j.submissions.length;
     if (!j.submissions.length) {
       const p = document.createElement("p"); p.className = "note"; p.textContent = t("col_empty_subs");
       list.appendChild(p);
@@ -462,8 +537,8 @@
         const delBtn = document.createElement("button");
         delBtn.className = "btn danger small"; delBtn.textContent = t("col_del_item");
         delBtn.onclick = async () => {
-          await fetch("/api/collect/manage/" + code + "/sub/" + s.id, { method: "DELETE", headers: { "X-Collect-Token": token } });
-          loadCollectManage(code, token);
+          const dr = await fetch("/api/collect/manage/" + code + "/sub/" + s.id, { method: "DELETE", headers: { "X-Collect-Token": token } });
+          if (dr.ok) loadCollectManage(code, token);
         };
         row.appendChild(info); row.appendChild(dlBtn); row.appendChild(delBtn);
         list.appendChild(row);
@@ -479,16 +554,17 @@
   };
   $("btnColToggle").onclick = async () => {
     if (!activeMgr) return;
-    await fetch("/api/collect/manage/" + activeMgr.code + "/toggle", {
+    const tr = await fetch("/api/collect/manage/" + activeMgr.code + "/toggle", {
       method: "POST",
       headers: { "Content-Type": "application/json", "X-Collect-Token": activeMgr.token },
       body: JSON.stringify({})
     });
-    loadCollectManage(activeMgr.code, activeMgr.token);
+    if (tr.ok) loadCollectManage(activeMgr.code, activeMgr.token);
   };
   $("btnColDestroy").onclick = async () => {
     if (!activeMgr || !confirm(t("col_confirm_destroy"))) return;
-    await fetch("/api/collect/manage/" + activeMgr.code, { method: "DELETE", headers: { "X-Collect-Token": activeMgr.token } });
+    const dr = await fetch("/api/collect/manage/" + activeMgr.code, { method: "DELETE", headers: { "X-Collect-Token": activeMgr.token } });
+    if (!dr.ok) return;
     $("colMgrContent").style.display = "none";
     $("colMgrMsg").className = "msg ok"; $("colMgrMsg").textContent = t("col_destroyed_ok");
     activeMgr = null;

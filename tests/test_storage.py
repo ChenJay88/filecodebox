@@ -88,3 +88,33 @@ def test_cleanup_lock_prevents_concurrent_passes(app):
         assert run_cleanup_once() is False
     # After lock release, cleanup runs normally
     assert run_cleanup_once() is True
+
+
+def test_webdav_redirect_strips_auth_on_scheme_downgrade(monkeypatch):
+    from fcb import storage as st
+
+    seen_calls = []
+
+    class FakeResp:
+        def __init__(self, status):
+            self.status = status
+
+        def read(self, n=-1):
+            return b""
+
+        def close(self):
+            pass
+
+    def fake_http_open(url, method, headers, body_file=None, body_len=None, timeout=300):
+        seen_calls.append((url, dict(headers)))
+        if len(seen_calls) == 1:
+            return 302, {"location": "http://dav.example.com/files/obj.bin"}, FakeResp(302)
+        return 200, {}, FakeResp(200)
+
+    monkeypatch.setattr(st, "_http_open", fake_http_open)
+    cfg = {"url": "https://dav.example.com/dav", "username": "alice", "password": "secret", "prefix": ""}
+    status, _h, resp = st._dav_open(cfg, "GET", "obj.bin")
+    resp.close()
+    assert status == 200
+    assert "Authorization" in seen_calls[0][1]
+    assert "Authorization" not in seen_calls[1][1]

@@ -5,9 +5,10 @@ import os
 import re
 import secrets
 import shutil
+import sqlite3
 import time
 
-from flask import Blueprint, current_app, jsonify, request, send_from_directory
+from flask import Blueprint, Response, current_app, jsonify, request, send_from_directory, stream_with_context
 
 from fcb.cleanup import delete_item
 from fcb.config import (
@@ -52,8 +53,13 @@ from fcb.storage import (
     storage_stream,
 )
 from fcb.webhooks import emit_webhook_event
+from fcb.zip_stream import stream_zip_entries
 
 public_bp = Blueprint("public", __name__)
+
+
+class CodeTakenError(Exception):
+    pass
 
 UPLOAD_CHUNK_MAX = 10 * 1024 * 1024          # supports 8MiB + 16B GCM tag + 12B IV + safety
 V3_PART_SIZE = 8 * 1024 * 1024 + 16          # 8 MiB plain + 16B GCM tag (R2/S3 >= 5 MiB)
@@ -137,28 +143,32 @@ def _store_and_insert(
     storage_key = storage_save(backend, code, tmp_path)
     now = int(time.time())
     max_dl = _parse_max_downloads(max_downloads, burn)
-    with db() as conn:
-        conn.execute(
-            "INSERT INTO items "
-            "(code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf, encrypted, max_downloads, crypto_ver, meta)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (
-                code,
-                kind,
-                size,
-                now,
-                now + expires_in,
-                1 if burn else 0,
-                backend,
-                storage_key,
-                ip_hash,
-                kdf,
-                1 if encrypted else 0,
-                max_dl,
-                crypto_ver,
-                json.dumps(meta, ensure_ascii=False) if meta is not None else None,
-            ),
-        )
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO items "
+                "(code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf, encrypted, max_downloads, crypto_ver, meta)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (
+                    code,
+                    kind,
+                    size,
+                    now,
+                    now + expires_in,
+                    1 if burn else 0,
+                    backend,
+                    storage_key,
+                    ip_hash,
+                    kdf,
+                    1 if encrypted else 0,
+                    max_dl,
+                    crypto_ver,
+                    json.dumps(meta, ensure_ascii=False) if meta is not None else None,
+                ),
+            )
+    except sqlite3.IntegrityError:
+        storage_delete(backend, storage_key)
+        raise CodeTakenError("code_taken")
     emit_webhook_event(
         "share.created",
         {
@@ -336,6 +346,8 @@ def upload():
                 ip_hash,
                 max_downloads=max_downloads,
             )
+        except CodeTakenError:
+            return jsonify({"error": "code_taken"}), 409
         except StorageError as e:
             return jsonify({"error": "storage_error", "detail": str(e)}), 502
         return jsonify(result)
@@ -432,19 +444,27 @@ def upload_part():
         return jsonify({"error": "missing_chunk"}), 400
     path = os.path.join(sdir, f"part-{index:05d}")
     size = 0
-    with open(path, "wb") as out:
-        while True:
-            data = chunk.stream.read(1024 * 256)
-            if not data:
-                break
-            size += len(data)
-            if size > UPLOAD_CHUNK_MAX:
-                out.close()
-                os.remove(path)
-                return jsonify({"error": "chunk_too_large"}), 413
-            out.write(data)
-    part_names = [n for n in os.listdir(sdir) if n.startswith("part-")]
-    received_bytes = sum(os.path.getsize(os.path.join(sdir, n)) for n in part_names)
+    try:
+        with open(path, "wb") as out:
+            while True:
+                data = chunk.stream.read(1024 * 256)
+                if not data:
+                    break
+                size += len(data)
+                if size > UPLOAD_CHUNK_MAX:
+                    out.close()
+                    os.remove(path)
+                    return jsonify({"error": "chunk_too_large"}), 413
+                out.write(data)
+        part_names = [n for n in os.listdir(sdir) if n.startswith("part-")]
+        received_bytes = 0
+        for n in part_names:
+            try:
+                received_bytes += os.path.getsize(os.path.join(sdir, n))
+            except OSError:
+                pass
+    except FileNotFoundError:
+        return jsonify({"error": "no_session"}), 404
     if received_bytes > meta["total_size"]:
         shutil.rmtree(sdir, ignore_errors=True)
         return jsonify({"error": "too_large"}), 413
@@ -498,6 +518,8 @@ def upload_complete():
             max_downloads=meta.get("max_downloads", 0),
         )
         return jsonify(result)
+    except CodeTakenError:
+        return jsonify({"error": "code_taken"}), 409
     except StorageError as e:
         return jsonify({"error": "storage_error", "detail": str(e)}), 502
     finally:
@@ -592,25 +614,28 @@ def upload_v3_part():
         return jsonify({"error": "missing_chunk"}), 400
     part_path = os.path.join(sdir, f"f{fi:03d}-p{pi:05d}")
     size = 0
-    with open(part_path, "wb") as out:
-        while True:
-            buf = chunk.stream.read(1024 * 256)
-            if not buf:
-                break
-            size += len(buf)
-            if size > UPLOAD_CHUNK_MAX:
-                out.close()
-                os.remove(part_path)
-                return jsonify({"error": "chunk_too_large"}), 413
-            out.write(buf)
-    # Guard disk usage against oversized aggregate parts
-    received = 0
-    for name in os.listdir(sdir):
-        if name.startswith("f"):
-            try:
-                received += os.path.getsize(os.path.join(sdir, name))
-            except OSError:
-                pass
+    try:
+        with open(part_path, "wb") as out:
+            while True:
+                buf = chunk.stream.read(1024 * 256)
+                if not buf:
+                    break
+                size += len(buf)
+                if size > UPLOAD_CHUNK_MAX:
+                    out.close()
+                    os.remove(part_path)
+                    return jsonify({"error": "chunk_too_large"}), 413
+                out.write(buf)
+        # Guard disk usage against oversized aggregate parts
+        received = 0
+        for name in os.listdir(sdir):
+            if name.startswith("f"):
+                try:
+                    received += os.path.getsize(os.path.join(sdir, name))
+                except OSError:
+                    pass
+    except FileNotFoundError:
+        return jsonify({"error": "no_session"}), 404
     if received > meta["total_size"]:
         shutil.rmtree(sdir, ignore_errors=True)
         return jsonify({"error": "too_large"}), 413
@@ -724,6 +749,10 @@ def upload_v3_complete():
                 "max_downloads": max_dl,
             }
         )
+    except sqlite3.IntegrityError:
+        for sf in saved_files:
+            storage_delete(backend, sf["key"])
+        return jsonify({"error": "code_taken"}), 409
     except ValueError:
         for sf in saved_files:
             storage_delete(backend, sf["key"])
@@ -881,13 +910,15 @@ def upload_direct_complete():
                     return jsonify({"error": "bad_etag"}), 400
                 xml_parts.append(f'<Part><PartNumber>{idx}</PartNumber><ETag>"{clean}"</ETag></Part>')
             xml_parts.append("</CompleteMultipartUpload>")
-            s3_small(
+            _h, body = s3_small(
                 cfg,
                 "POST",
                 meta["key"],
                 query={"uploadId": meta["s3_upload_id"]},
                 data="".join(xml_parts).encode(),
             )
+            if b"<Error>" in body:
+                raise StorageError("S3 multipart complete failed")
         actual_size = s3_head_size(cfg, meta["key"])
         if actual_size != meta["total_size"]:
             try:
@@ -945,6 +976,9 @@ def upload_direct_complete():
                 "max_downloads": max_dl,
             }
         )
+    except sqlite3.IntegrityError:
+        storage_delete("s3", meta["key"])
+        return jsonify({"error": "code_taken"}), 409
     except (StorageError, FileNotFoundError) as e:
         return jsonify({"error": "storage_error", "detail": str(e)}), 502
     finally:
@@ -1013,7 +1047,7 @@ def upload_direct3_init():
     try:
         for i, sz in enumerate(sizes):
             key = s3_object_key(cfg, code, suffix=str(i))
-            if sz <= V3_PART_SIZE + 12:
+            if sz <= V3_PART_SIZE:
                 url = s3_presign_url(cfg, "PUT", key, expires=3600)
                 files_meta.append(
                     {"key": key, "size": sz, "multipart": False, "s3_upload_id": "", "num_parts": 1}
@@ -1104,13 +1138,15 @@ def upload_direct3_complete():
                         return jsonify({"error": "bad_etag"}), 400
                     xml.append(f'<Part><PartNumber>{n}</PartNumber><ETag>"{clean}"</ETag></Part>')
                 xml.append("</CompleteMultipartUpload>")
-                s3_small(
+                _h, body = s3_small(
                     cfg,
                     "POST",
                     fm["key"],
                     query={"uploadId": fm["s3_upload_id"]},
                     data="".join(xml).encode(),
                 )
+                if b"<Error>" in body:
+                    raise StorageError("S3 multipart complete failed")
             if s3_head_size(cfg, fm["key"]) != fm["size"]:
                 raise StorageError("size_mismatch")
         err = validate_requested_code(meta["code"])
@@ -1165,6 +1201,10 @@ def upload_direct3_complete():
                 "max_downloads": max_dl,
             }
         )
+    except sqlite3.IntegrityError:
+        for fm in meta["files"]:
+            storage_delete("s3", fm["key"])
+        return jsonify({"error": "code_taken"}), 409
     except (StorageError, FileNotFoundError) as e:
         return jsonify({"error": "storage_error", "detail": str(e)}), 502
     finally:
@@ -1354,6 +1394,7 @@ def fetch_direct_urls(code):
 
     urls = []
     fallback_urls = None
+    dl_token = issue_download_token(code, ttl=ttl)
     if row["backend"] == "s3":
         cfg = s3_cfg()
         if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
@@ -1366,7 +1407,6 @@ def fetch_direct_urls(code):
         except StorageError:
             return jsonify({"direct": False})
     else:
-        dl_token = issue_download_token(code, ttl=ttl)
         urls = [f"/api/fetch/{code}/file/{i}?dl_token={dl_token}" for i in range(len(manifest))]
 
     ok, downloads = _atomic_consume_download(code, row, ttl=ttl)
@@ -1384,12 +1424,59 @@ def fetch_direct_urls(code):
         "sizes": [f["size"] for f in manifest],
         "names": [f.get("name", "") for f in manifest],
         "burn": should_burn_after,
+        "dl_token": dl_token,
         "crypto_ver": int(row["crypto_ver"] or 0),
         "encrypted": bool(row["encrypted"]),
     }
+    if not row["encrypted"]:
+        out["zip_url"] = f"/api/fetch/{code}/zip?dl_token={dl_token}"
     if fallback_urls:
         out["fallback_urls"] = fallback_urls
     return jsonify(out)
+
+
+@public_bp.route("/api/fetch/<code>/zip")
+def fetch_manifest_zip(code):
+    """Stream plaintext multi-file parcel as a stored ZIP using the dl_token issued by /urls."""
+    code = code.upper()
+    dl_token = request.args.get("dl_token", "")
+    if not verify_download_token(code, dl_token):
+        return jsonify({"error": "invalid_token"}), 403
+    row = get_item(code, include_burned=True)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    if row == "expired":
+        return jsonify({"error": "expired"}), 410
+    if row["encrypted"]:
+        return jsonify({"error": "encrypted_item"}), 400
+    try:
+        manifest = json.loads(row["files"] or "[]")
+    except Exception:
+        return jsonify({"error": "not_found"}), 404
+    if not manifest:
+        return jsonify({"error": "not_found"}), 404
+
+    headers = {
+        "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
+        "Cache-Control": "no-store",
+        "X-Accel-Buffering": "no",
+    }
+    if request.method == "HEAD":
+        return Response(b"", mimetype="application/zip", headers=headers)
+
+    def _entries():
+        for idx, entry in enumerate(manifest):
+            name = entry.get("name") or f"file-{idx}"
+            try:
+                yield name, storage_stream(row["backend"], entry["key"])
+            except (FileNotFoundError, StorageError):
+                continue
+
+    return Response(
+        stream_with_context(stream_zip_entries(_entries())),
+        mimetype="application/zip",
+        headers=headers,
+    )
 
 
 @public_bp.route("/api/fetch/<code>/file/<int:idx>")
@@ -1426,6 +1513,10 @@ def fetch_burned(code):
     if pickup_blocked():
         return jsonify({"error": "too_many_attempts"}), 429
     code = code.upper()
+    data = request.get_json(silent=True) or {}
+    dl_token = str(data.get("dl_token") or request.args.get("dl_token") or "").strip()
+    if not verify_download_token(code, dl_token):
+        return jsonify({"error": "invalid_token"}), 403
     row = get_item(code, include_burned=True)
     if row is None:
         pickup_failed()
@@ -1447,6 +1538,7 @@ def _serve_range_stream(
     filename="cipher.bin",
     allow_range=True,
     on_complete=None,
+    before_stream=None,
     mime="application/octet-stream",
 ):
     status = 200
@@ -1476,17 +1568,6 @@ def _serve_range_stream(
         return jsonify({"error": "storage_error"}), 502
 
     expected_len = (end - start + 1) if total > 0 else 0
-
-    def body():
-        sent = 0
-        try:
-            for chunk in stream:
-                sent += len(chunk)
-                yield chunk
-        finally:
-            if on_complete and sent >= expected_len:
-                on_complete()
-
     headers = {
         "Accept-Ranges": "bytes" if allow_range else "none",
         "X-Accel-Buffering": "no",
@@ -1496,6 +1577,42 @@ def _serve_range_stream(
     }
     if status == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{total}"
+
+    if request.method == "HEAD":
+        try:
+            stream.close()
+        except Exception:
+            pass
+        resp = current_app.response_class(iter(()), status=status, mimetype=mime, headers=headers)
+        resp.headers["Content-Length"] = str(expected_len)
+        return resp
+
+    # Consume download atomically ONLY AFTER storage_stream opened cleanly (prevents transient error burning)
+    if before_stream is not None:
+        ok, cb = before_stream()
+        if not ok:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            return jsonify({"error": "not_found"}), 404
+        if cb is not None:
+            on_complete = cb
+
+    def body():
+        sent = 0
+        try:
+            for chunk in stream:
+                sent += len(chunk)
+                yield chunk
+        finally:
+            try:
+                stream.close()
+            except Exception:
+                pass
+            if on_complete and sent >= expected_len:
+                on_complete()
+
     return current_app.response_class(body(), status=status, mimetype=mime, headers=headers)
 
 
@@ -1518,16 +1635,16 @@ def fetch(code):
     range_header = request.headers.get("Range")
     is_range_sub = bool(range_header) and not is_limited and not range_header.strip().startswith("bytes=0-")
 
-    should_destroy = False
-    if request.method != "HEAD" and not is_range_sub:
-        if is_limited:
-            ok, downloads = _atomic_consume_download(code, row, ttl=1800)
-            if not ok:
-                return jsonify({"error": "not_found"}), 404
-            should_destroy = downloads >= eff_cap
-        else:
-            ok, downloads = _atomic_consume_download(code, row, ttl=3600)
+    def _consume():
+        if is_range_sub:
+            return True, None
+        ttl = 1800 if is_limited else 3600
+        ok, downloads = _atomic_consume_download(code, row, ttl=ttl)
+        if not ok:
+            return False, None
         emit_webhook_event("share.picked", {"code": code, "kind": row["kind"], "downloads": downloads})
+        cb = (lambda: delete_item(code)) if (is_limited and downloads >= eff_cap) else None
+        return True, cb
 
     filename = "cipher.bin"
     mime = "application/octet-stream"
@@ -1545,6 +1662,6 @@ def fetch(code):
         total,
         filename=filename,
         allow_range=not is_limited,
-        on_complete=(lambda: delete_item(code)) if should_destroy else None,
+        before_stream=_consume,
         mime=mime,
     )

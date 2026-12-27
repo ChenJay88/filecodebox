@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "20";
+const I18N_VER = "21";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const MAX_FILE = 30 * 1024 * 1024 * 1024;
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
@@ -838,7 +838,7 @@ async function ensureSW() {
   if (!("serviceWorker" in navigator)) return null;
   try {
     if (!swRegPromise) {
-      swRegPromise = navigator.serviceWorker.register("/sw.js?v=2", { scope: "/" }).catch(() => null);
+      swRegPromise = navigator.serviceWorker.register("/sw.js?v=3", { scope: "/" }).catch(() => null);
     }
     const reg = await swRegPromise;
     if (!reg) return null;
@@ -1484,11 +1484,15 @@ async function doFetch() {
   if (pickMeta.encrypted === false) {
     $("btnFetch").disabled = true;
     msg.textContent = t("fetching_plain");
+    const itemCode = pickMeta.code;
+    const isLastPickup = Boolean(
+      pickMeta.burn || (pickMeta.max_downloads > 0 && pickMeta.remaining_downloads != null && pickMeta.remaining_downloads <= 1)
+    );
     try {
       if (pickMeta.v3) {
-        const ur = await fetch("/api/fetch/" + pickMeta.code + "/urls");
+        const ur = await fetch("/api/fetch/" + itemCode + "/urls");
         const uj = ur.ok ? await ur.json() : null;
-        if (!uj || !uj.direct) throw new Error("urls unavailable");
+        if (!uj || !uj.direct) throw new Error(ur.status === 404 ? t("err_not_found") : "urls unavailable");
         const box = $("fileList"); box.innerHTML = "";
         uj.urls.forEach((u, i) => {
           const fname = (uj.names && uj.names[i]) || ("file-" + (i + 1));
@@ -1497,27 +1501,38 @@ async function doFetch() {
             document.body.appendChild(a); a.click(); a.remove();
           }));
         });
+        const zipUrl = uj.zip_url || ("/raw/" + itemCode);
         const zipBtn = document.createElement("button");
         zipBtn.className = "btn block"; zipBtn.style.marginTop = "8px";
         zipBtn.textContent = t("download_all_zip");
-        zipBtn.onclick = () => { location.href = "/raw/" + pickMeta.code; };
+        zipBtn.onclick = () => { location.href = zipUrl; };
         box.appendChild(zipBtn);
         box.style.display = "";
         msg.className = "msg ok"; lastPickStatus = { key: "bundle_ready", vars: { n: uj.urls.length } }; msg.textContent = t("bundle_ready", { n: uj.urls.length });
+        if (uj.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
       } else if (pickMeta.kind === "text") {
-        const r = await fetch("/api/fetch/" + pickMeta.code);
+        const r = await fetch("/api/fetch/" + itemCode);
         if (!r.ok) throw new Error("HTTP " + r.status);
         $("textOut").value = await r.text();
         $("textOut").style.display = "block"; $("textOutBtns").style.display = "";
         msg.className = "msg ok"; lastPickStatus = { key: "decrypted_text" }; msg.textContent = t("decrypted_text");
+        if (isLastPickup) { $("btnFetch").style.display = "none"; pickMeta = null; }
       } else {
-        const fname = (pickMeta.meta && pickMeta.meta.name) || (pickMeta.code + ".bin");
-        const dlUrl = "/api/fetch/" + pickMeta.code;
-        showSingleFile(fname, pickMeta.size, () => { location.href = dlUrl; });
-        location.href = dlUrl;
+        const fname = (pickMeta.meta && pickMeta.meta.name) || (itemCode + ".bin");
+        const dlUrl = "/api/fetch/" + itemCode;
+        if (isLastPickup && pickMeta.size <= 100 * 1024 * 1024) {
+          const r = await fetch(dlUrl);
+          if (!r.ok) throw new Error("HTTP " + r.status);
+          const blob = await r.blob();
+          showSingleFile(fname, blob.size, () => saveBlob(fname, blob));
+          saveBlob(fname, blob);
+        } else {
+          if (!isLastPickup) showSingleFile(fname, pickMeta.size, () => { location.href = dlUrl; });
+          location.href = dlUrl;
+        }
         msg.className = "msg ok"; lastPickStatus = { key: "downloaded", vars: { name: fname } }; msg.textContent = t("downloaded", { name: fname });
+        if (isLastPickup) { $("btnFetch").style.display = "none"; pickMeta = null; }
       }
-      if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
     } catch (e) {
       msg.className = "msg err"; msg.textContent = t("fetch_failed", { msg: e.message || String(e) });
     }
@@ -1553,6 +1568,7 @@ async function doFetch() {
         await swWarm;
         const box = $("fileList"); box.innerHTML = "";
         const burnCode = uj.burn ? pickMeta.code : null;
+        const burnToken = uj.dl_token || "";
         const doneFlags = new Array(peeks.length).fill(false);
         const rows = []; let batchBusy = false;
 
@@ -1581,7 +1597,7 @@ async function doFetch() {
             }
             if (row._bar) row._bar.style.width = "100%";
             btn.textContent = t("saved_btn"); btn.disabled = false; doneFlags[idx] = true;
-            if (burnCode && doneFlags.every(Boolean)) postJSON("/api/fetch/" + burnCode + "/burned", {}).catch(() => {});
+            if (burnCode && doneFlags.every(Boolean)) postJSON("/api/fetch/" + burnCode + "/burned", { dl_token: burnToken }).catch(() => {});
             return "ok";
           } catch (err) {
             btn.disabled = false; btn.textContent = t("download_btn");
@@ -1656,7 +1672,7 @@ async function doFetch() {
         box.appendChild(all); box.style.display = ""; box.scrollIntoView({ behavior: "smooth", block: "center" });
         msg.className = "msg ok"; lastPickStatus = { key: "bundle_ready", vars: { n: entries.length } }; msg.textContent = t("bundle_ready", { n: entries.length });
       }
-      if (uj.burn) { postJSON("/api/fetch/" + pickMeta.code + "/burned", {}).catch(() => {}); $("btnFetch").style.display = "none"; pickMeta = null; }
+      if (uj.burn) { postJSON("/api/fetch/" + pickMeta.code + "/burned", { dl_token: uj.dl_token || "" }).catch(() => {}); $("btnFetch").style.display = "none"; pickMeta = null; }
       $("btnFetch").disabled = false; return;
     }
 
@@ -1741,17 +1757,25 @@ async function consumeSharedTarget() {
 }
 
 /* ---------- Donate modal ---------- */
+function isSafeUiUrl(u) {
+  if (!u || typeof u !== "string") return false;
+  const s = u.trim();
+  return /^https?:\/\//i.test(s) || (s.startsWith("/") && !s.startsWith("//"));
+}
 document.body.appendChild($("donateModal")); document.body.appendChild($("donateBtn"));
 $("donateBtn").onclick = () => { $("donateModal").style.display = "flex"; };
 $("donateClose").onclick = () => { $("donateModal").style.display = "none"; };
 $("donateModal").onclick = e => { if (e.target === $("donateModal")) $("donateModal").style.display = "none"; };
 [$("donateWechatImg"), $("donateAlipayImg")].forEach(img => {
-  if (img) img.addEventListener("click", () => { if (img.src) window.open(img.src, "_blank", "noopener"); });
+  if (img) img.addEventListener("click", () => {
+    const u = img.getAttribute("src") || "";
+    if (isSafeUiUrl(u)) window.open(u, "_blank", "noopener");
+  });
 });
 
 /* Expose shared helpers to features.js (P2P + Collect Box) */
 window.FCB = {
-  $, t, fmtSize, fmtTime, postJSON, authFields, copyTextSafe, saveBlob, safeFileName,
+  $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, copyTextSafe, saveBlob, safeFileName,
   makeFileRow, swStartDownload, ensureSW, switchMainTab, setCode, doLookup,
   uploadEncryptedFiles,
   getSiteConfig: () => siteConfig,
@@ -1791,10 +1815,12 @@ async function init() {
     if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key, cfg.turnstile_appearance);
     if (cfg.p2p_enabled === false) $("tabP2p").style.display = "none";
     if (cfg.collect_enabled === false) $("tabCollect").style.display = "none";
-    if (cfg.donate_wechat_qr || cfg.donate_alipay_qr) {
+    const wxQr = isSafeUiUrl(cfg.donate_wechat_qr) ? cfg.donate_wechat_qr.trim() : "";
+    const aliQr = isSafeUiUrl(cfg.donate_alipay_qr) ? cfg.donate_alipay_qr.trim() : "";
+    if (wxQr || aliQr) {
       $("donateBtn").style.display = "";
-      if (cfg.donate_wechat_qr) { $("donateWechat").style.display = ""; $("donateWechatImg").src = cfg.donate_wechat_qr; }
-      if (cfg.donate_alipay_qr) { $("donateAlipay").style.display = ""; $("donateAlipayImg").src = cfg.donate_alipay_qr; }
+      if (wxQr) { $("donateWechat").style.display = ""; $("donateWechatImg").src = wxQr; }
+      if (aliQr) { $("donateAlipay").style.display = ""; $("donateAlipayImg").src = aliQr; }
     }
     if (cfg.uploads_enabled === false) {
       $("btnSend").disabled = true;

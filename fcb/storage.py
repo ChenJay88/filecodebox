@@ -66,19 +66,26 @@ def _http_open(url, method, headers, body_file=None, body_len=None, timeout=300)
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
-    conn.putrequest(method, path, skip_accept_encoding=True)
-    for k, v in headers.items():
-        conn.putheader(k, v)
-    if body_len is not None:
-        conn.putheader("Content-Length", str(body_len))
-    conn.endheaders()
-    if body_file is not None:
-        while True:
-            data = body_file.read(STREAM_CHUNK)
-            if not data:
-                break
-            conn.send(data)
-    resp = conn.getresponse()
+    try:
+        conn.putrequest(method, path, skip_accept_encoding=True)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        if body_len is not None:
+            conn.putheader("Content-Length", str(body_len))
+        conn.endheaders()
+        if body_file is not None:
+            while True:
+                data = body_file.read(STREAM_CHUNK)
+                if not data:
+                    break
+                conn.send(data)
+        resp = conn.getresponse()
+    except Exception:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        raise
     resp_headers = {k.lower(): v for k, v in resp.getheaders()}
     return resp.status, resp_headers, resp
 
@@ -418,7 +425,9 @@ def _dav_open(cfg, method, path, body_file=None, body_len=None, extra=None):
             location = urllib.parse.urljoin(url, resp_headers["location"])
             resp.read()
             resp.close()
-            if urllib.parse.urlsplit(location).netloc != urllib.parse.urlsplit(url).netloc:
+            old_p = urllib.parse.urlsplit(url)
+            new_p = urllib.parse.urlsplit(location)
+            if (new_p.scheme.lower(), new_p.netloc.lower()) != (old_p.scheme.lower(), old_p.netloc.lower()):
                 auth = None
             url = location
             continue

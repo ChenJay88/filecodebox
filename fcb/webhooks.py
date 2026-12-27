@@ -4,13 +4,15 @@ import hashlib
 import hmac
 import http.client
 import json
+import socket
+import ssl
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 from fcb.config import WEBHOOK_EVENTS, WEBHOOK_FORMATS
 from fcb.db import get_setting
-from fcb.security import validate_outbound_url
+from fcb.security import resolve_and_validate_outbound_url
 
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fcb-webhook")
 
@@ -77,13 +79,34 @@ def sign_payload(secret, body_bytes):
     return f"sha256={digest}"
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPSConnection pinned to a pre-validated IP while preserving TLS SNI & cert verification."""
+
+    def __init__(self, pinned_ip, port, server_hostname, timeout=8):
+        super().__init__(
+            pinned_ip,
+            port=port,
+            timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+        self._sni_hostname = server_hostname
+
+    def connect(self):
+        sock = socket.create_connection((self.host, self.port), self.timeout, self.source_address)
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_hostname)
+
+
 def send_webhook_once(url, event, data, *, fmt="auto", secret="", allow_private=False, timeout=8):
     """Synchronously deliver a single webhook without following HTTP redirects.
 
+    Pins TCP connections to the DNS-validated IP (with original Host header & TLS SNI)
+    so DNS rebinding cannot redirect delivery to private addresses.
     Returns (ok: bool, status_code: int, message: str).
     """
     try:
-        validated = validate_outbound_url(url, allow_private=allow_private, strict_dns=not allow_private)
+        validated, pinned_ip = resolve_and_validate_outbound_url(
+            url, allow_private=allow_private, strict_dns=not allow_private
+        )
     except ValueError as exc:
         return False, 0, str(exc)
     if not validated:
@@ -93,7 +116,9 @@ def send_webhook_once(url, event, data, *, fmt="auto", secret="", allow_private=
     body_obj = format_webhook_payload(event, data, resolved_fmt)
     body_bytes = json.dumps(body_obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
 
+    parts = urllib.parse.urlsplit(validated)
     headers = {
+        "Host": parts.netloc,
         "Content-Type": "application/json; charset=utf-8",
         "User-Agent": "FileCodeBox-Webhook/2.0",
         "X-FCB-Event": event,
@@ -101,16 +126,23 @@ def send_webhook_once(url, event, data, *, fmt="auto", secret="", allow_private=
     if secret:
         headers["X-FCB-Signature"] = sign_payload(secret, body_bytes)
 
-    parts = urllib.parse.urlsplit(validated)
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
+    scheme = parts.scheme.lower()
+    port = parts.port or (443 if scheme == "https" else 80)
     conn = None
     try:
-        if parts.scheme.lower() == "https":
-            conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+        if scheme == "https":
+            if pinned_ip:
+                conn = _PinnedHTTPSConnection(pinned_ip, port, parts.hostname, timeout=timeout)
+            else:
+                conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
         else:
-            conn = http.client.HTTPConnection(parts.netloc, timeout=timeout)
+            if pinned_ip:
+                conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=timeout)
+            else:
+                conn = http.client.HTTPConnection(parts.netloc, timeout=timeout)
         conn.request("POST", path, body=body_bytes, headers=headers)
         resp = conn.getresponse()
         resp_body = resp.read(512).decode("utf-8", "replace")

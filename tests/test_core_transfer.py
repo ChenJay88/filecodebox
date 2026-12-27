@@ -185,12 +185,146 @@ def test_v4_burn_after_read_atomic_and_destroyed(client):
     # Second concurrent /urls fails with 404
     assert client.get(f"/api/fetch/{code}/urls").status_code == 404
 
-    # First issued download URL still works before /burned
+    # Forged / missing dl_token cannot prematurely destroy active burn download
+    assert client.post(f"/api/fetch/{code}/burned").status_code == 403
+    assert client.post(f"/api/fetch/{code}/burned", json={"dl_token": "forged"}).status_code == 403
+
+    # First issued download URL still works before authorized /burned
+    dl_token = u1.get_json()["dl_token"]
     assert client.get(u1.get_json()["urls"][0]).data == data
 
-    # Client confirms completion -> physical blob & DB row deleted
-    assert client.post(f"/api/fetch/{code}/burned").status_code == 200
+    # Client confirms completion with valid dl_token -> physical blob & DB row deleted
+    assert client.post(f"/api/fetch/{code}/burned", json={"dl_token": dl_token}).status_code == 200
     assert client.get(u1.get_json()["urls"][0]).status_code == 404
+
+
+def test_plaintext_parcel_burn_tokenized_zip_and_no_double_consume(client):
+    """Plaintext multi-file parcel with burn=True downloads cleanly via tokenized /zip without double-consuming."""
+    import zipfile
+
+    p_res = client.post(
+        "/mcp",
+        json={
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "share_parcel",
+                "arguments": {
+                    "title": "Burn Parcel",
+                    "burn": True,
+                    "items": [
+                        {"filename": "one.txt", "text": "hello one"},
+                        {"filename": "two.txt", "text": "hello two"},
+                    ],
+                },
+            },
+        },
+    )
+    assert p_res.status_code == 200
+    code = p_res.get_json()["result"]["structuredContent"]["code"]
+
+    # First /urls consumes the single burn slot and returns tokenized zip_url
+    u1 = client.get(f"/api/fetch/{code}/urls")
+    assert u1.status_code == 200
+    uj = u1.get_json()
+    assert uj["burn"] is True and uj["encrypted"] is False
+    assert uj["zip_url"].startswith(f"/api/fetch/{code}/zip?dl_token=")
+
+    # Second /urls is rejected (burn consumed)
+    assert client.get(f"/api/fetch/{code}/urls").status_code == 404
+
+    # Forged token on /zip rejected
+    assert client.get(f"/api/fetch/{code}/zip?dl_token=forged").status_code == 403
+
+    # Authorized tokenized /zip succeeds and contains all files intact
+    zr = client.get(uj["zip_url"])
+    assert zr.status_code == 200
+    with zipfile.ZipFile(io.BytesIO(zr.data)) as zf:
+        assert zf.read("one.txt") == b"hello one"
+        assert zf.read("two.txt") == b"hello two"
+
+
+def test_fetch_transient_storage_error_does_not_burn_item(client, monkeypatch):
+    """If storage_stream fails with StorageError, a burn=1 item must NOT be consumed."""
+    from fcb.routes import public as pub_mod
+    from fcb.storage import StorageError
+
+    up = client.post(
+        "/api/upload",
+        data={
+            "blob": (io.BytesIO(b"precious-one-time"), "p.bin"),
+            "kind": "text",
+            "expires_in": "3600",
+            "burn": "1",
+            "kdf": "2",
+        },
+        content_type="multipart/form-data",
+    )
+    code = up.get_json()["code"]
+
+    real_stream = pub_mod.storage_stream
+
+    def failing_stream(*args, **kwargs):
+        raise StorageError("transient upstream 503")
+
+    monkeypatch.setattr(pub_mod, "storage_stream", failing_stream)
+    assert client.get(f"/api/fetch/{code}").status_code == 502
+
+    # Item must still have 0 downloads and succeed once storage recovers
+    monkeypatch.setattr(pub_mod, "storage_stream", real_stream)
+    assert client.get(f"/api/item/{code}").get_json()["downloads"] == 0
+    ok = client.get(f"/api/fetch/{code}")
+    assert ok.status_code == 200 and ok.data == b"precious-one-time"
+    assert client.get(f"/api/fetch/{code}").status_code == 404
+
+
+def test_upload_v3_part_after_abort_and_code_collision_cleanup(client):
+    init = client.post(
+        "/api/upload/v3/init",
+        json={"expires_in": 3600, "sizes": [10], "parts": [1]},
+    ).get_json()
+    uid = init["upload_id"]
+    assert client.post("/api/upload/v3/abort", json={"upload_id": uid}).status_code == 200
+    part = client.post(
+        "/api/upload/v3/part",
+        data={"upload_id": uid, "file_index": "0", "part_index": "0", "chunk": (io.BytesIO(b"0123456789"), "p")},
+        content_type="multipart/form-data",
+    )
+    assert part.status_code == 404 and part.get_json()["error"] == "no_session"
+
+    # Code collision on single-shot upload returns 409 without leaking extra blobs
+    r1 = client.post(
+        "/api/upload",
+        data={"blob": (io.BytesIO(b"first"), "a.bin"), "kind": "text", "expires_in": "3600", "code": "CUST23"},
+        content_type="multipart/form-data",
+    )
+    assert r1.status_code == 200
+    before = set(os.listdir(paths.blob_dir))
+    r2 = client.post(
+        "/api/upload",
+        data={"blob": (io.BytesIO(b"second"), "b.bin"), "kind": "text", "expires_in": "3600", "code": "CUST23"},
+        content_type="multipart/form-data",
+    )
+    assert r2.status_code == 409 and r2.get_json()["error"] == "code_taken"
+    assert set(os.listdir(paths.blob_dir)) == before
+
+    # Even if two requests pass validate_requested_code concurrently, DB IntegrityError cleans up blob!
+    from fcb.routes.public import CodeTakenError, _store_and_insert
+
+    tmp_dup = os.path.join(paths.tmp_dir, "race-dup.part")
+    with open(tmp_dup, "wb") as fh:
+        fh.write(b"raced-bytes")
+    try:
+        try:
+            _store_and_insert(tmp_dup, "CUST23", "text", 11, 3600, 0, 2, "h")
+            assert False, "expected CodeTakenError"
+        except CodeTakenError:
+            pass
+    finally:
+        if os.path.exists(tmp_dup):
+            os.remove(tmp_dup)
+    assert set(os.listdir(paths.blob_dir)) == before
 
 
 def test_expired_item_and_cleanup_loop(client):

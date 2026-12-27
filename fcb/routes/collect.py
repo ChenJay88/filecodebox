@@ -30,6 +30,7 @@ MAX_COLLECT_FILES = 100
 MAX_TITLE_LEN = 120
 MAX_DESC_LEN = 2000
 MAX_SENDER_NOTE_LEN = 200
+MAX_BOXES_PER_IP_HOUR = 30
 
 
 def _normalize_exts(raw_exts):
@@ -135,11 +136,21 @@ def collect_create():
         return jsonify({"error": "bad_expiry"}), 400
 
     allowed_exts = _normalize_exts(data.get("allowed_exts"))
-    drop_code = new_code()
-    manage_token = secrets.token_urlsafe(32)
     now = int(time.time())
     expires = now + expires_in
     ip_hash = client_ip_hash()
+
+    if not is_admin_authenticated():
+        with db() as conn:
+            recent = conn.execute(
+                "SELECT COUNT(*) AS c FROM collect_boxes WHERE ip_hash = ? AND created >= ?",
+                (ip_hash, now - 3600),
+            ).fetchone()["c"]
+        if recent >= MAX_BOXES_PER_IP_HOUR:
+            return jsonify({"error": "rate_limited"}), 429
+
+    drop_code = new_code()
+    manage_token = secrets.token_urlsafe(32)
 
     with db() as conn:
         conn.execute(
@@ -280,6 +291,9 @@ def collect_submit(drop_code):
         return jsonify({"ok": True, "submission_id": sub_id, "filename": filename, "size": size})
 
     # Text submission
+    allowed_exts = json.loads(box["allowed_exts"] or '["*"]')
+    if not _ext_allowed("note.txt", "text/plain", allowed_exts):
+        return jsonify({"error": "ext_not_allowed", "allowed_exts": allowed_exts}), 403
     payload = request.get_json(silent=True) or {}
     text = request.form.get("text") if "text" in request.form else payload.get("text")
     text = str(text or "")
@@ -289,6 +303,9 @@ def collect_submit(drop_code):
     if len(text) > max_chars:
         return jsonify({"error": "too_large"}), 413
     size = len(text.encode("utf-8"))
+    box_cap = int(box["max_file_size"] or 0)
+    if box_cap > 0 and size > box_cap:
+        return jsonify({"error": "too_large"}), 413
     with db() as conn:
         cur = conn.execute(
             "UPDATE collect_boxes SET submitted_count = submitted_count + 1, "

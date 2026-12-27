@@ -3,16 +3,18 @@
 import hmac
 import json
 import secrets
+import sqlite3
 import time
 
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from fcb.db import db, get_setting, new_code
-from fcb.security import hash_token, is_admin_authenticated, sanitize_filename
+from fcb.security import client_ip_hash, hash_token, is_admin_authenticated, sanitize_filename
 
 p2p_bp = Blueprint("p2p", __name__)
 
 MAX_ACTIVE_ROOMS = 300
+MAX_ROOMS_PER_IP = 20
 ROOM_TTL_SECONDS = 600
 MAX_FILES_PER_ROOM = 50
 MAX_SIGNAL_BYTES = 32 * 1024
@@ -87,11 +89,18 @@ def create_p2p_room():
         total_size += sz
 
     now = int(time.time())
+    ip_hash = client_ip_hash()
     with db() as conn:
         conn.execute("DELETE FROM p2p_rooms WHERE expires <= ? OR state = 'closed'", (now,))
         active = conn.execute("SELECT COUNT(*) AS c FROM p2p_rooms").fetchone()["c"]
         if active >= MAX_ACTIVE_ROOMS:
             return jsonify({"error": "p2p_busy"}), 503
+        if not is_admin_authenticated():
+            ip_active = conn.execute(
+                "SELECT COUNT(*) AS c FROM p2p_rooms WHERE ip_hash = ?", (ip_hash,)
+            ).fetchone()["c"]
+            if ip_active >= MAX_ROOMS_PER_IP:
+                return jsonify({"error": "rate_limited"}), 429
 
     code = new_code()
     sender_token = secrets.token_urlsafe(32)
@@ -99,8 +108,8 @@ def create_p2p_room():
     with db() as conn:
         conn.execute(
             "INSERT INTO p2p_rooms "
-            "(code, sender_token_hash, files_json, total_size, state, created, expires) "
-            "VALUES (?,?,?,?,?,?,?)",
+            "(code, sender_token_hash, files_json, total_size, state, created, expires, ip_hash) "
+            "VALUES (?,?,?,?,?,?,?,?)",
             (
                 code,
                 hash_token(sender_token),
@@ -109,6 +118,7 @@ def create_p2p_room():
                 "waiting",
                 now,
                 expires,
+                ip_hash,
             ),
         )
     return jsonify(
@@ -261,15 +271,18 @@ def p2p_events(code):
         last_ping = time.monotonic()
         yield f"event: ready\ndata: {json.dumps({'role': role})}\n\n"
         while True:
-            with db() as conn:
-                rows = conn.execute(
-                    "SELECT id, payload_json FROM p2p_signals "
-                    "WHERE room_code = ? AND target_role = ? AND id > ? ORDER BY id ASC LIMIT 50",
-                    (code, role, last_id),
-                ).fetchall()
-                room_row = conn.execute(
-                    "SELECT state, expires FROM p2p_rooms WHERE code = ?", (code,)
-                ).fetchone()
+            try:
+                with db() as conn:
+                    rows = conn.execute(
+                        "SELECT id, payload_json FROM p2p_signals "
+                        "WHERE room_code = ? AND target_role = ? AND id > ? ORDER BY id ASC LIMIT 50",
+                        (code, role, last_id),
+                    ).fetchall()
+                    room_row = conn.execute(
+                        "SELECT state, expires FROM p2p_rooms WHERE code = ?", (code,)
+                    ).fetchone()
+            except sqlite3.OperationalError:
+                return
 
             for r in rows:
                 last_id = r["id"]

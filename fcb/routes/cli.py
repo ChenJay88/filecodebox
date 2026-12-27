@@ -263,6 +263,8 @@ def cli_upload_named(filename):
 
 @cli_bp.route("/raw/<code>")
 def cli_raw_pickup(code):
+    if get_setting("cli_enabled") != "1":
+        return jsonify({"error": "cli_disabled"}), 403
     if pickup_blocked():
         return jsonify({"error": "too_many_attempts"}), 429
     code = code.strip().upper()
@@ -279,15 +281,24 @@ def cli_raw_pickup(code):
 
     max_dl = int(row["max_downloads"] or 0)
     eff_cap = 1 if row["burn"] else max_dl
-    ok, downloads = _atomic_consume_download(code, row, ttl=1800)
-    if not ok:
-        return jsonify({"error": "not_found"}), 404
-    should_destroy = eff_cap > 0 and downloads >= eff_cap
-    emit_webhook_event("share.picked", {"code": code, "kind": row["kind"], "downloads": downloads})
+    is_limited = eff_cap > 0
 
     # Multi-file plaintext parcel (e.g. from MCP share_parcel): stream ZIP!
     if row["files"]:
         manifest = json.loads(row["files"])
+        zip_headers = {
+            "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        }
+        if request.method == "HEAD":
+            return Response(b"", mimetype="application/zip", headers=zip_headers)
+
+        ok, downloads = _atomic_consume_download(code, row, ttl=1800)
+        if not ok:
+            return jsonify({"error": "not_found"}), 404
+        should_destroy = is_limited and downloads >= eff_cap
+        emit_webhook_event("share.picked", {"code": code, "kind": row["kind"], "downloads": downloads})
 
         def _entries():
             try:
@@ -301,11 +312,7 @@ def cli_raw_pickup(code):
         return Response(
             stream_with_context(stream_zip_entries(_entries())),
             mimetype="application/zip",
-            headers={
-                "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
-                "Cache-Control": "no-store",
-                "X-Accel-Buffering": "no",
-            },
+            headers=zip_headers,
         )
 
     filename = f"{code}.bin"
@@ -320,12 +327,20 @@ def cli_raw_pickup(code):
     if row["kind"] == "text":
         mime = "text/plain; charset=utf-8"
 
+    def _consume():
+        ok, downloads = _atomic_consume_download(code, row, ttl=1800)
+        if not ok:
+            return False, None
+        emit_webhook_event("share.picked", {"code": code, "kind": row["kind"], "downloads": downloads})
+        cb = (lambda: delete_item(code)) if (is_limited and downloads >= eff_cap) else None
+        return True, cb
+
     return _serve_range_stream(
         row["backend"],
         row["storage_key"] or (code + ".bin"),
         int(row["size"]),
         filename=filename,
-        allow_range=eff_cap == 0,
-        on_complete=(lambda: delete_item(code)) if should_destroy else None,
+        allow_range=not is_limited,
+        before_stream=_consume,
         mime=mime,
     )

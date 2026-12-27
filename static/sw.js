@@ -90,8 +90,18 @@ self.addEventListener("message", event => {
       }
     };
 
+    const ttlTimer = setTimeout(() => {
+      if (streams.has(data.id)) {
+        closed = true;
+        streams.delete(data.id);
+        try { port.postMessage({ type: "abort", reason: "timeout" }); } catch (_) {}
+        try { port.close(); } catch (_) {}
+      }
+    }, 60000);
+
     streams.set(data.id, {
       stream,
+      ttlTimer,
       filename: data.filename || "download",
       size: data.size || 0,
       mime: data.mime || "application/octet-stream"
@@ -158,6 +168,7 @@ self.addEventListener("fetch", event => {
     event.respondWith(new Response("Download expired", { status: 404 }));
     return;
   }
+  if (entry.ttlTimer) clearTimeout(entry.ttlTimer);
   streams.delete(id);
   const asciiName = entry.filename.replace(/[^\x20-\x7E]/g, "_").replace(/["\\]/g, "_") || "download";
   const encoded = encodeURIComponent(entry.filename).replace(/[!'()*]/g, c => "%" + c.charCodeAt(0).toString(16).toUpperCase());

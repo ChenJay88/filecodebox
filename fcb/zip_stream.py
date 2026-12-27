@@ -14,16 +14,29 @@ def _dos_time_date(ts=None):
 
 
 def _dedupe_name(name, seen):
-    base = (name or "file").replace("\\", "/").lstrip("/") or "file"
+    raw = str(name or "file").replace("\\", "/")
+    # Strip path traversal segments & control characters (defense-in-depth against Zip Slip)
+    parts = [
+        "".join(ch for ch in seg if ord(ch) >= 32).strip()
+        for seg in raw.split("/")
+    ]
+    safe_parts = [p for p in parts if p and p not in (".", "..")]
+    base = "/".join(safe_parts) or "file"
     if base not in seen:
-        seen[base] = 1
+        seen.add(base)
         return base
-    count = seen[base]
-    seen[base] = count + 1
     dot = base.rfind(".")
-    if dot > 0:
-        return f"{base[:dot]} ({count}){base[dot:]}"
-    return f"{base} ({count})"
+    slash = base.rfind("/")
+    has_ext = dot > slash + 1
+    stem = base[:dot] if has_ext else base
+    ext = base[dot:] if has_ext else ""
+    count = 1
+    while True:
+        cand = f"{stem} ({count}){ext}"
+        if cand not in seen:
+            seen.add(cand)
+            return cand
+        count += 1
 
 
 def stream_zip_entries(entries):
@@ -34,7 +47,7 @@ def stream_zip_entries(entries):
     """
     central_records = []
     offset = 0
-    seen = {}
+    seen = set()
     dos_time, dos_date = _dos_time_date()
 
     for raw_name, chunk_iter in entries:

@@ -98,3 +98,28 @@ def test_collect_box_write_isolation_and_streaming_zip(client):
         == 200
     )
     assert client.get(f"/api/collect/{code}").status_code == 404
+
+
+def test_collect_text_enforces_allowed_exts_max_size_and_rate_limit(client):
+    # Box allowing ONLY .pdf must reject text submissions
+    b_pdf = client.post(
+        "/api/collect/create",
+        json={"title": "PDF Only", "allowed_exts": [".pdf"], "expires_in": 3600},
+    ).get_json()
+    r_txt = client.post(f"/api/collect/{b_pdf['drop_code']}/submit", data={"text": "sneaky text"})
+    assert r_txt.status_code == 403 and r_txt.get_json()["error"] == "ext_not_allowed"
+
+    # Box enforcing max_file_size also enforces size on text submissions
+    b_tiny = client.post(
+        "/api/collect/create",
+        json={"title": "Tiny Text", "allowed_exts": [".txt"], "max_file_size": 10, "expires_in": 3600},
+    ).get_json()
+    assert client.post(f"/api/collect/{b_tiny['drop_code']}/submit", data={"text": "x" * 20}).status_code == 413
+    assert client.post(f"/api/collect/{b_tiny['drop_code']}/submit", data={"text": "hello"}).status_code == 200
+
+    # Per-IP hourly creation cap (30 boxes/hour) prevents flooding
+    for i in range(28):
+        r = client.post("/api/collect/create", json={"title": f"Box {i}", "expires_in": 3600})
+        assert r.status_code == 200
+    blocked = client.post("/api/collect/create", json={"title": "Overflow", "expires_in": 3600})
+    assert blocked.status_code == 429 and blocked.get_json()["error"] == "rate_limited"

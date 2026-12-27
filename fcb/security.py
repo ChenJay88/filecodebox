@@ -164,11 +164,16 @@ def validate_outbound_host(host, *, allow_private=False, resolve_dns=True):
     return normalized
 
 
-def validate_outbound_url(url, *, allow_private=False, strict_dns=False):
-    """Validate an http(s) URL against SSRF."""
+def resolve_and_validate_outbound_url(url, *, allow_private=False, strict_dns=False):
+    """Validate an http(s) URL against SSRF and return (validated_url, pinned_ip_or_None).
+
+    When strict_dns=True (used by webhooks), resolves DNS once, rejects any private/reserved
+    result, and returns the verified IP so callers can pin the TCP socket and eliminate
+    DNS rebinding TOCTOU windows.
+    """
     raw = (url or "").strip()
     if not raw:
-        return ""
+        return "", None
     if any(ch.isspace() for ch in raw):
         raise ValueError("invalid_url")
     parts = urllib.parse.urlsplit(raw)
@@ -176,33 +181,90 @@ def validate_outbound_url(url, *, allow_private=False, strict_dns=False):
         raise ValueError("bad_scheme")
     if not parts.hostname:
         raise ValueError("missing_host")
+    if parts.username is not None or parts.password is not None:
+        raise ValueError("credentials_not_allowed")
     try:
         _ = parts.port
     except ValueError:
         raise ValueError("bad_port")
+
+    host = parts.hostname.strip("[]").lower()
     if strict_dns and not allow_private:
-        # Fail-closed DNS resolution for webhooks
-        host = parts.hostname.strip("[]").lower()
         if host == "localhost" or host.endswith(_DENIED_HOST_SUFFIXES):
             raise ValueError("private_host_denied")
         try:
             ip = ipaddress.ip_address(host)
             if _ip_is_private_or_reserved(str(ip)):
                 raise ValueError("private_ip_denied")
-            return raw
+            return raw, str(ip)
         except ValueError:
             pass
         try:
-            infos = socket.getaddrinfo(host, None)
+            infos = socket.getaddrinfo(host, parts.port or (443 if parts.scheme.lower() == "https" else 80), type=socket.SOCK_STREAM)
         except (socket.gaierror, UnicodeError, OSError):
             raise ValueError("dns_resolution_failed")
         if not infos:
             raise ValueError("dns_resolution_failed")
+        pinned = None
         for info in infos:
-            if _ip_is_private_or_reserved(str(info[4][0])):
+            ip_str = str(info[4][0])
+            if _ip_is_private_or_reserved(ip_str):
                 raise ValueError("private_ip_denied")
-        return raw
+            if pinned is None:
+                pinned = ip_str
+        return raw, pinned
+
     validate_outbound_host(parts.hostname, allow_private=allow_private, resolve_dns=True)
+    return raw, None
+
+
+def validate_outbound_url(url, *, allow_private=False, strict_dns=False):
+    """Validate an http(s) URL against SSRF."""
+    validated, _pinned = resolve_and_validate_outbound_url(
+        url, allow_private=allow_private, strict_dns=strict_dns
+    )
+    return validated
+
+
+def validate_safe_ui_url(url):
+    """Validate optional UI image/link URL (empty, relative /path, or http(s)://)."""
+    raw = (url or "").strip()
+    if not raw:
+        return ""
+    if any(ord(c) < 32 or c.isspace() or c in "\"'<>" for c in raw):
+        raise ValueError("invalid_url")
+    if raw.startswith("/"):
+        if raw.startswith("//"):
+            raise ValueError("invalid_url")
+        return raw
+    parts = urllib.parse.urlsplit(raw)
+    if parts.scheme.lower() not in ("http", "https") or not parts.netloc:
+        raise ValueError("bad_scheme")
+    return raw
+
+
+def validate_public_domain(domain):
+    """Validate optional S3 custom download domain (hostname or http(s)://host[:port][/path])."""
+    raw = (domain or "").strip().rstrip("/")
+    if not raw:
+        return ""
+    if any(ord(c) < 32 or c.isspace() or c in "\"'<>" for c in raw):
+        raise ValueError("invalid_domain")
+    candidate = raw if "://" in raw else ("https://" + raw)
+    parts = urllib.parse.urlsplit(candidate)
+    if (
+        parts.scheme.lower() not in ("http", "https")
+        or not parts.hostname
+        or parts.username is not None
+        or parts.password is not None
+        or parts.query
+        or parts.fragment
+    ):
+        raise ValueError("invalid_domain")
+    try:
+        _ = parts.port
+    except ValueError:
+        raise ValueError("invalid_domain")
     return raw
 
 

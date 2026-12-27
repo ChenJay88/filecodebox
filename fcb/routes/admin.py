@@ -29,6 +29,8 @@ from fcb.security import (
     is_admin_authenticated,
     validate_outbound_host,
     validate_outbound_url,
+    validate_public_domain,
+    validate_safe_ui_url,
 )
 from fcb.storage import storage_test
 from fcb.webhooks import send_webhook_once
@@ -297,6 +299,19 @@ def admin_settings_post():
         if any(e not in WEBHOOK_EVENTS for e in evts):
             return jsonify({"error": "bad_webhook_events"}), 400
         pairs["webhook_events"] = ",".join(dict.fromkeys(evts))
+
+    # UI donate QR URLs & S3 custom download domain validation
+    for qr_key in ("donate_wechat_qr", "donate_alipay_qr"):
+        if qr_key in pairs:
+            try:
+                pairs[qr_key] = validate_safe_ui_url(pairs[qr_key])
+            except ValueError as exc:
+                return jsonify({"error": "bad_url", "field": qr_key, "detail": str(exc)}), 400
+    if "s3_public_domain" in pairs:
+        try:
+            pairs["s3_public_domain"] = validate_public_domain(pairs["s3_public_domain"])
+        except ValueError as exc:
+            return jsonify({"error": "bad_domain", "field": "s3_public_domain", "detail": str(exc)}), 400
 
     # Outbound SSRF validations
     allow_priv_storage = (

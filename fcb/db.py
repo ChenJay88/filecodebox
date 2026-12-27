@@ -138,7 +138,8 @@ def init_db():
                 fallback_code TEXT,
                 signal_count INTEGER NOT NULL DEFAULT 0,
                 created INTEGER NOT NULL,
-                expires INTEGER NOT NULL
+                expires INTEGER NOT NULL,
+                ip_hash TEXT
             )"""
         )
         conn.execute(
@@ -187,6 +188,12 @@ def init_db():
         conn.execute("UPDATE items SET storage_key = code || '.bin' WHERE storage_key IS NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_expires ON items (expires)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_created ON items (created)")
+
+        # Additive migration for v2.0.0 -> v2.0.1 p2p_rooms ip_hash column
+        p2p_cols = {r[1] for r in conn.execute("PRAGMA table_info(p2p_rooms)")}
+        if "ip_hash" not in p2p_cols:
+            conn.execute("ALTER TABLE p2p_rooms ADD COLUMN ip_hash TEXT")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_p2p_rooms_ip ON p2p_rooms (ip_hash, expires)")
 
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute("INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)", (k, v))

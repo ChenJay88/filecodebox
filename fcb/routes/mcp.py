@@ -7,6 +7,7 @@ import json
 import mimetypes
 import os
 import secrets
+import sqlite3
 import time
 import urllib.parse
 
@@ -31,6 +32,7 @@ from fcb.routes.public import (
 )
 from fcb.security import (
     client_ip_hash,
+    disk_guard_error,
     hash_token,
     is_admin_authenticated,
     limits_error,
@@ -400,7 +402,7 @@ def _call_share_parcel(args, is_admin):
                     json.dumps(meta, ensure_ascii=False),
                 ),
             )
-    except StorageError as exc:
+    except (StorageError, sqlite3.IntegrityError) as exc:
         for m in manifest:
             storage_delete(backend, m["key"])
         return None, (502, str(exc))
@@ -671,9 +673,15 @@ def mcp_endpoint():
         return jsonify(_jsonrpc_error(None, -32600, "Invalid JSON-RPC request")), 400
 
     req_id = payload.get("id")
+    has_id = "id" in payload and req_id is not None
     method = payload.get("method", "")
     params = payload.get("params") or {}
 
+    # MCP 2.0 Streamable HTTP (2025-03-26): JSON-RPC notifications return 202 Accepted with empty body
+    if not has_id and method.startswith("notifications/"):
+        return ("", 202)
+    if method == "notifications/initialized":
+        return ("", 202) if not has_id else jsonify(_jsonrpc_result(req_id, {}))
     if method == "initialize":
         return jsonify(
             _jsonrpc_result(
@@ -681,11 +689,11 @@ def mcp_endpoint():
                 {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "filecodebox", "version": "2.0.0"},
+                    "serverInfo": {"name": "filecodebox", "version": "2.0.1"},
                 },
             )
         )
-    if method in ("notifications/initialized", "ping"):
+    if method == "ping":
         return jsonify(_jsonrpc_result(req_id, {}))
     if method == "tools/list":
         return jsonify(_jsonrpc_result(req_id, {"tools": _tool_definitions()}))
@@ -754,6 +762,9 @@ def mcp_ticket_upload(ticket):
                 out.write(buf)
         if size == 0:
             return jsonify({"error": "empty"}), 400
+        disk_err = disk_guard_error(size, already_on_disk=size)
+        if disk_err:
+            return disk_err
         filename = row["filename"]
         mime = mimetypes.guess_type(filename)[0] or "application/octet-stream"
         code = new_code()

@@ -14,7 +14,7 @@ from fcb.routes.collect import collect_bp
 from fcb.routes.mcp import mcp_bp
 from fcb.routes.p2p import p2p_bp
 from fcb.routes.public import public_bp
-from fcb.security import load_or_create_secret_key
+from fcb.security import _is_trusted_proxy, load_or_create_secret_key
 
 
 class AdaptiveSessionInterface(SecureCookieSessionInterface):
@@ -26,8 +26,12 @@ class AdaptiveSessionInterface(SecureCookieSessionInterface):
             return True
         if mode in ("0", "false", "no"):
             return False
-        proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-        return bool(request.is_secure or proto == "https")
+        if request.is_secure:
+            return True
+        if _is_trusted_proxy((request.remote_addr or "").strip()):
+            proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+            return proto == "https"
+        return False
 
 
 def create_app(data_dir=None, start_cleanup=True):

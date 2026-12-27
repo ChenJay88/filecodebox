@@ -158,6 +158,9 @@ async function ibUploadSpool(code, file, header, fileKey, cryptoFields, onProgre
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/inbox/" + code + "/submit");
+    // H3: headers mirror the form fields for pre-parse validation.
+    const ah = authHeaders(auth);
+    Object.keys(ah).forEach(k => xhr.setRequestHeader(k, ah[k]));
     xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(0.5 + 0.5 * e.loaded / e.total); };
     xhr.onload = () => {
       let j = null; try { j = JSON.parse(xhr.responseText); } catch (_) {}
@@ -217,6 +220,29 @@ async function ibUnwrapFileKey(privJwk, f) {
   return crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 
+/* L26: open a streaming sink for large decrypted downloads (SW sink,
+   else showSaveFilePicker). Returns null for small files / when no sink
+   exists, meaning the caller buffers parts and saveBlob()s them. */
+async function ibOpenSink(name, size, type) {
+  if (!(size >= 50 * 1024 * 1024)) return null;
+  const swSink = await swStartDownload(safeFileName(name), size, type);
+  if (swSink) return swSink;
+  if (window.showSaveFilePicker) {
+    try {
+      const handle = await showSaveFilePicker(savePickerOpts(name, type));
+      const writable = await handle.createWritable();
+      return {
+        write: u8 => writable.write(u8),
+        close: () => writable.close(),
+        abort: () => writable.abort().catch(() => {})
+      };
+    } catch (e) {
+      if (e && e.name === "AbortError") throw e;
+    }
+  }
+  return null;
+}
+
 async function ibManageDownload(code, token, privJwk, f, meta, btn) {
   btn.disabled = true;
   const orig = btn.textContent;
@@ -229,31 +255,109 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
     const onProgress = frac => { btn.textContent = Math.round(frac * 100) + "%"; };
     if (j.direct) {
       const peek = await v3PeekFile(j.url, j.fallback_url || null, f.size, fileKey);
-      const out = await v3StreamDownload(peek, fileKey, null, onProgress);
-      if (out.blob) saveBlob(meta.name, out.blob);
+      if (peek.plainSize >= 50 * 1024 * 1024) {
+        const swSink = await swStartDownload(safeFileName(meta.name), peek.plainSize, meta.type);
+        if (swSink) {
+          await v3StreamToSW(peek, fileKey, swSink, onProgress);
+        } else if (window.showSaveFilePicker) {
+          let handle = null;
+          try { handle = await showSaveFilePicker(savePickerOpts(meta.name, meta.type)); }
+          catch (e) { if (e && e.name === "AbortError") throw e; }
+          const out = await v3StreamDownload(peek, fileKey, handle, onProgress);
+          if (out.blob) saveBlob(meta.name, out.blob);
+        } else {
+          const out = await v3StreamDownload(peek, fileKey, null, onProgress);
+          if (out.blob) saveBlob(meta.name, out.blob);
+        }
+      } else {
+        const out = await v3StreamDownload(peek, fileKey, null, onProgress);
+        if (out.blob) saveBlob(meta.name, out.blob);
+      }
     } else {
+      // Server-streamed ciphertext: decrypt chunk-by-chunk as bytes
+      // arrive and write plaintext to the sink; never arrayBuffer() the
+      // whole file (except as a last resort when ReadableStream is
+      // unavailable). Received bytes are capped at the declared ct size.
       const resp = await fetch("/api/inbox/" + code + "/files/" + f.id,
         { headers: { "X-Inbox-Token": token } });
       if (!resp.ok) throw new Error("HTTP " + resp.status);
-      const raw = new Uint8Array(await resp.arrayBuffer());
-      const baseIv = raw.slice(0, 12);
+      let sink;
+      try { sink = await ibOpenSink(meta.name, meta.size, meta.type); }
+      catch (e) { if (resp.body && resp.body.cancel) { try { await resp.body.cancel(); } catch (_) {} } throw e; }
+      const parts = sink ? null : [];
       const n = Math.max(1, Math.ceil(f.size / (V3_CHUNK + 16)));
-      const parts = [];
-      for (let i = 0; i < n; i++) {
+      const ctLen = i => {
         const start = i === 0 ? 12 : 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
-        const end = Math.min(raw.length, start + (i === 0 ? V3_CHUNK - 12 + 16 : V3_CHUNK + 16));
-        const plain = new Uint8Array(await crypto.subtle.decrypt(
-          { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, raw.subarray(start, end)));
-        parts.push(i === 0 ? plain.slice(4 + new DataView(plain.buffer, plain.byteOffset).getUint32(0, false)) : plain);
-        onProgress((i + 1) / n);
+        return Math.min(f.size, start + (i === 0 ? V3_CHUNK - 12 + 16 : V3_CHUNK + 16)) - start;
+      };
+      try {
+        let baseIv = null, received = 0;
+        const emitPlain = async (i, ct) => {
+          const plain = new Uint8Array(await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, ct));
+          const out = i === 0
+            ? plain.slice(4 + new DataView(plain.buffer, plain.byteOffset).getUint32(0, false))
+            : plain;
+          if (sink) await sink.write(out); else parts.push(out);
+          onProgress(Math.min(1, received / Math.max(1, f.size)));
+        };
+        if (resp.body && resp.body.getReader) {
+          const reader = resp.body.getReader();
+          const queue = []; let qBytes = 0, qOff = 0, eof = false;
+          const fill = async need => {
+            while (qBytes < need && !eof) {
+              const { done, value } = await reader.read();
+              if (done) { eof = true; break; }
+              received += value.byteLength;
+              if (received > f.size) { try { await reader.cancel(); } catch (_) {} throw new Error("size mismatch"); }
+              queue.push(value); qBytes += value.byteLength;
+            }
+            return qBytes >= need;
+          };
+          const take = need => {
+            const out = new Uint8Array(need); let off = 0;
+            while (off < need) {
+              const head = queue[0];
+              const use = Math.min(head.byteLength - qOff, need - off);
+              out.set(head.subarray(qOff, qOff + use), off);
+              off += use; qOff += use; qBytes -= use;
+              if (qOff === head.byteLength) { queue.shift(); qOff = 0; }
+            }
+            return out;
+          };
+          if (!(await fill(12))) throw new Error("truncated download");
+          baseIv = take(12);
+          for (let i = 0; i < n; i++) {
+            if (!(await fill(ctLen(i)))) throw new Error("truncated download");
+            await emitPlain(i, take(ctLen(i)));
+          }
+          await fill(1); // drain to EOF; any trailing byte trips the cap in fill()
+          if (received !== f.size || qBytes > 0) throw new Error("size mismatch");
+        } else {
+          const raw = new Uint8Array(await resp.arrayBuffer());
+          if (raw.length !== f.size) throw new Error("size mismatch");
+          received = raw.length;
+          baseIv = raw.slice(0, 12);
+          let off = 12;
+          for (let i = 0; i < n; i++) {
+            await emitPlain(i, raw.subarray(off, off + ctLen(i)));
+            off += ctLen(i);
+          }
+        }
+        if (sink) await sink.close();
+        else saveBlob(meta.name, new Blob(parts, { type: meta.type || "application/octet-stream" }));
+      } catch (e) {
+        if (sink) { try { sink.abort("download_error"); } catch (_) {} }
+        throw e;
       }
-      saveBlob(meta.name, new Blob(parts, { type: meta.type || "application/octet-stream" }));
     }
     btn.textContent = t("saved_btn");
     setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
   } catch (e) {
     btn.textContent = orig; btn.disabled = false;
-    ibMsg($("ibManageMsg"), t("ib_download_fail", { msg: e.message || "?" }));
+    if (!e || e.name !== "AbortError") {
+      ibMsg($("ibManageMsg"), t("ib_download_fail", { msg: e.message || "?" }));
+    }
   }
 }
 

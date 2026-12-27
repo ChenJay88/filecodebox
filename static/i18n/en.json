@@ -407,6 +407,9 @@
  "ib_err_generic": "Something went wrong ({status}). Please retry.",
  "completing": "Uploaded — generating your pickup code… ({sec}s)",
  "p2p_ip_warn": "Note: WebRTC reveals your real IP address to the peer and STUN servers. Use the encrypted locker (Send tab) if that matters.",
+ "p2p_confirm_receive": "Receive these files from the peer?",
+ "p2p_declined": "You declined the incoming P2P transfer.",
+ "p2p_recv_too_large": "Incoming P2P transfer exceeds the allowed size or does not match the declared file list. Aborted.",
  "col_plain_warn": "Note: Collect submissions are plaintext — the server can read them. Use Inbox for end-to-end encrypted delivery.",
  "col_recent_clear": "Clear saved boxes"
 }

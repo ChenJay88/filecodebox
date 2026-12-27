@@ -1,10 +1,10 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "24";
+const I18N_VER = "25";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const MAX_FILE = 30 * 1024 * 1024 * 1024;
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
-let siteConfig = { p2p_enabled: true, collect_enabled: true, p2p_ice_servers: [] };
+let siteConfig = { p2p_enabled: true, collect_enabled: true };
 
 /* ---------- Theme (system / light / dark) ---------- */
 const THEME_MODES = ["system", "light", "dark"];
@@ -388,6 +388,17 @@ function resetTurnstile() {
 function authFields() {
   if (window._uploadTicket) return { cf_turnstile_response: "", upload_ticket: window._uploadTicket };
   return { cf_turnstile_response: turnstileToken, upload_ticket: "" };
+}
+/* H3: mirror the multipart form fields into headers so the server can
+   validate Turnstile/ticket BEFORE parsing the (potentially huge) body.
+   Form fields are kept for compatibility. Only for requests that carry
+   these fields: the upload ticket is single-use, so part uploads (which
+   authenticate via the upload session id) must NOT send it. */
+function authHeaders(auth) {
+  const h = {};
+  if (auth && auth.cf_turnstile_response) h["X-Turnstile-Response"] = auth.cf_turnstile_response;
+  if (auth && auth.upload_ticket) h["X-Upload-Ticket"] = auth.upload_ticket;
+  return h;
 }
 function setupTurnstile(siteKey, appearance) {
   if (!siteKey) return;
@@ -1084,6 +1095,78 @@ function saveBlob(name, blob) {
   a.href = url; a.download = name || "download";
   document.body.appendChild(a); a.click(); a.remove();
   setTimeout(() => URL.revokeObjectURL(url), 8000);
+}
+
+/* L26: streaming download for header-authenticated endpoints (collect /
+   inbox), where a plain <a href> cannot carry the token header.
+   Large or unknown-size bodies are piped chunk-by-chunk to the SW
+   download sink, else to a showSaveFilePicker writable; blob() is used
+   only below STREAM_BLOB_MAX or when neither streaming sink exists. */
+const STREAM_BLOB_MAX = 50 * 1024 * 1024;
+async function pipeResponseTo(resp, write, onProgress, totalHint) {
+  const reader = resp.body.getReader();
+  let got = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    got += value.byteLength;
+    await write(value);
+    if (onProgress && totalHint > 0) onProgress(Math.min(1, got / totalHint));
+  }
+  if (onProgress) onProgress(1);
+  return got;
+}
+async function streamFetchDownload(url, opts) {
+  opts = opts || {};
+  const filename = safeFileName(opts.filename || "download");
+  const hint = (typeof opts.sizeHint === "number" && opts.sizeHint >= 0) ? opts.sizeHint : null;
+  const large = hint === null || hint >= STREAM_BLOB_MAX;
+  let pickerHandle = null, swReady = false;
+  if (large) {
+    swReady = !!(await ensureSW());
+    if (!swReady && window.showSaveFilePicker) {
+      // Must run inside the click's transient activation, i.e. pre-fetch.
+      try { pickerHandle = await showSaveFilePicker(savePickerOpts(filename, opts.mime)); }
+      catch (e) { if (e && e.name === "AbortError") throw e; pickerHandle = null; }
+    }
+  }
+  const resp = await fetch(url, { headers: opts.headers || {} });
+  if (!resp.ok) {
+    if (resp.body && resp.body.cancel) { try { await resp.body.cancel(); } catch (_) {} }
+    const e = new Error("HTTP " + resp.status); e.status = resp.status; throw e;
+  }
+  const cl = parseInt(resp.headers.get("Content-Length") || "", 10);
+  const exact = (typeof opts.exactSize === "number" && opts.exactSize >= 0) ? opts.exactSize
+    : (Number.isFinite(cl) && cl >= 0 ? cl : null);
+  const mime = opts.mime || resp.headers.get("Content-Type") || "application/octet-stream";
+  if (large && resp.body && resp.body.getReader) {
+    if (swReady) {
+      const sink = await swStartDownload(filename, exact || 0, mime);
+      if (sink) {
+        try {
+          await pipeResponseTo(resp, u8 => sink.write(u8), opts.onProgress, exact || hint);
+          sink.close();
+          return { streamed: true };
+        } catch (e) { try { sink.abort("download_error"); } catch (_) {} throw e; }
+      }
+    }
+    if (!pickerHandle && window.showSaveFilePicker) {
+      try { pickerHandle = await showSaveFilePicker(savePickerOpts(filename, mime)); }
+      catch (e) { if (e && e.name === "AbortError") { try { await resp.body.cancel(); } catch (_) {} throw e; } }
+    }
+    if (pickerHandle) {
+      const writable = await pickerHandle.createWritable();
+      try {
+        await pipeResponseTo(resp, u8 => writable.write(u8), opts.onProgress, exact || hint);
+        await writable.close();
+        return { streamed: true };
+      } catch (e) { try { await writable.abort(); } catch (_) {} throw e; }
+    }
+    // No streaming sink available: blob is the only alternative left.
+  }
+  saveBlob(filename, await resp.blob());
+  if (opts.onProgress) opts.onProgress(1);
+  return { streamed: false };
 }
 
 /* ---------- Core encrypted upload helper (also reusable by P2P fallback!) ---------- */
@@ -1814,7 +1897,11 @@ async function consumeSharedTarget() {
 function isSafeUiUrl(u) {
   if (!u || typeof u !== "string") return false;
   const s = u.trim();
-  return /^https?:\/\//i.test(s) || (s.startsWith("/") && !s.startsWith("//"));
+  // L27: reject backslashes / whitespace / controls anywhere: browsers
+  // treat "/\\evil.example/x" (and tab/newline variants) as a
+  // protocol-relative URL to another origin.
+  if (/[\\\s\x00-\x1f\x7f]/.test(s)) return false;
+  return /^https?:\/\//i.test(s) || (s.startsWith("/") && s[1] !== "/" && s[1] !== "\\");
 }
 document.body.appendChild($("donateModal")); document.body.appendChild($("donateBtn"));
 $("donateBtn").onclick = () => { $("donateModal").style.display = "flex"; };
@@ -1842,7 +1929,8 @@ function renderQr(boxId, svgId, url) {
 
 /* Expose shared helpers to features.js (P2P + Collect Box) */
 window.FCB = {
-  $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, copyTextSafe, saveBlob, safeFileName,
+  $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, authHeaders, copyTextSafe, saveBlob, safeFileName,
+  streamFetchDownload,
   makeFileRow, swStartDownload, ensureSW, switchMainTab, setCode, doLookup, renderQr,
   uploadEncryptedFiles,
   getSiteConfig: () => siteConfig,

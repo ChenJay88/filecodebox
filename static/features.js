@@ -3,7 +3,7 @@
 (function () {
   const F = window.FCB;
   if (!F) return;
-  const { $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, saveBlob, safeFileName, swStartDownload, switchMainTab, setCode, doLookup } = F;
+  const { $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, authHeaders, saveBlob, safeFileName, swStartDownload, streamFetchDownload, switchMainTab, setCode, doLookup } = F;
 
   function mapApiErr(res, fallbackKey) {
     const code = (res && res.json && res.json.error) || "";
@@ -15,8 +15,32 @@
    * 1. WebRTC P2P Direct Transfer (SSE signaling + DataChannel + locker fallback)
    * ========================================================================= */
   const P2P_CHUNK = 64 * 1024;
+  const P2P_MEM_MAX = 100 * 1024 * 1024;      // per-file in-memory receive cap
+  const P2P_HARD_MAX = 30 * 1024 * 1024 * 1024; // absolute receive cap (declared total)
   let p2pFiles = [];
   let p2pState = null; // { role, code, token, pc, dc, es }
+  // L10: a join whose events-ticket/PC setup failed after the server had
+  // already paired us. Retrying must reuse this token instead of POSTing
+  // join again (which would 409: the receiver slot is ours already).
+  let p2pPendingJoin = null;
+  let p2pFallbackRef = null; // { roomCode, ref } so a failed fallback POST can retry without re-uploading
+
+  /* M10: ice_servers entries may be plain URL strings or
+     {urls, username, credential} objects (authenticated TURN). */
+  function normalizeIceServers(list) {
+    if (!Array.isArray(list)) return [];
+    const out = [];
+    for (const e of list) {
+      if (typeof e === "string" && e) out.push({ urls: e });
+      else if (e && typeof e === "object" && e.urls) {
+        const o = { urls: e.urls };
+        if (e.username != null) o.username = e.username;
+        if (e.credential != null) o.credential = e.credential;
+        out.push(o);
+      }
+    }
+    return out;
+  }
 
   function setP2pMode(recv) {
     $("segP2pSend").classList.toggle("active", !recv);
@@ -56,18 +80,31 @@
     $("btnP2pStart").disabled = false;
     $("btnP2pCancel").style.display = "none";
     $("btnP2pFallback").style.display = "none";
+    $("btnP2pFallback").disabled = false;
     $("btnP2pJoin").disabled = false;
   }
 
   async function openP2pEvents(code, token) {
     // Exchange room token (header) for a 120s ticket: the long-lived
     // token must never appear in a URL (logs/history).
-    const r = await fetch("/api/p2p/room/" + code + "/events-ticket", {
-      method: "POST", headers: { "X-P2P-Token": token }
-    });
-    const j = await r.json().catch(() => null);
-    if (!r.ok || !j || !j.ticket) throw new Error("events ticket failed");
-    return new EventSource("/api/p2p/room/" + code + "/events?ticket=" + encodeURIComponent(j.ticket));
+    // L10: retry transient failures; a hard failure must surface to the
+    // caller so buttons are re-enabled instead of hanging disabled.
+    let lastErr = null;
+    for (let attempt = 0; attempt < 3; attempt++) {
+      if (attempt) await new Promise(r => setTimeout(r, 500 * attempt));
+      try {
+        const r = await fetch("/api/p2p/room/" + code + "/events-ticket", {
+          method: "POST", headers: { "X-P2P-Token": token }
+        });
+        const j = await r.json().catch(() => null);
+        if (r.ok && j && j.ticket) {
+          return new EventSource("/api/p2p/room/" + code + "/events?ticket=" + encodeURIComponent(j.ticket));
+        }
+        lastErr = new Error("events ticket failed (HTTP " + r.status + ")");
+        if (r.status >= 400 && r.status < 500) break; // token/room problem: retrying won't help
+      } catch (e) { lastErr = e; }
+    }
+    throw lastErr || new Error("events ticket failed");
   }
 
   async function p2pSendSignal(code, token, type, data) {
@@ -84,11 +121,18 @@
     if (!p2pFiles.length) { msg.className = "msg err"; msg.textContent = t("need_file"); return; }
     if (typeof RTCPeerConnection === "undefined") { msg.className = "msg err"; msg.textContent = t("p2p_unsupported"); return; }
     cleanupP2p(true);
+    p2pFallbackRef = null;
     $("btnP2pStart").disabled = true;
-    const res = await postJSON("/api/p2p/room", {
-      files: p2pFiles.map(f => ({ name: f.name, size: f.size, type: f.type || "application/octet-stream" })),
-      ...authFields()
-    });
+    let res;
+    try {
+      res = await postJSON("/api/p2p/room", {
+        files: p2pFiles.map(f => ({ name: f.name, size: f.size, type: f.type || "application/octet-stream" })),
+        ...authFields()
+      });
+    } catch (_) {
+      $("btnP2pStart").disabled = false;
+      msg.className = "msg err"; msg.textContent = t("err_network"); return;
+    }
     if (res.status !== 200 || !res.json) {
       $("btnP2pStart").disabled = false;
       msg.className = "msg err"; msg.textContent = mapApiErr(res, "p2p_create_failed"); return;
@@ -103,13 +147,24 @@
     $("btnP2pFallback").style.display = "";
     msg.className = "msg ok"; msg.textContent = t("p2p_waiting_peer");
 
-    const pc = new RTCPeerConnection({ iceServers: iceServers || [] });
-    const dc = pc.createDataChannel("fcb-files", { ordered: true });
-    dc.binaryType = "arraybuffer";
-    dc.bufferedAmountLowThreshold = 256 * 1024;
-
-    const es = await openP2pEvents(code, token);
-    p2pState = { role: "sender", code, token, pc, dc, es };
+    let pc, dc, es;
+    try {
+      pc = new RTCPeerConnection({ iceServers: normalizeIceServers(iceServers) });
+      dc = pc.createDataChannel("fcb-files", { ordered: true });
+      dc.binaryType = "arraybuffer";
+      dc.bufferedAmountLowThreshold = 256 * 1024;
+      // Register state before the ticket exchange so a failure can close
+      // the room server-side and the user can simply create a new one.
+      p2pState = { role: "sender", code, token, pc, dc, es: null };
+      es = await openP2pEvents(code, token);
+      if (!p2pState || p2pState.pc !== pc) { try { es.close(); } catch (_) {} return; }
+      p2pState.es = es;
+    } catch (_) {
+      cleanupP2p(true);
+      $("p2pSendResult").style.display = "none";
+      msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
+      return;
+    }
     const pendingIce = [];
     let sigChain = Promise.resolve();
 
@@ -118,6 +173,13 @@
     };
     pc.onconnectionstatechange = () => {
       if (pc.connectionState === "failed" || pc.connectionState === "disconnected") {
+        msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
+      }
+    };
+    es.onerror = () => {
+      // EventSource auto-reconnects on transient drops; CLOSED is final.
+      // Keep the room (and the locker fallback) usable, just tell the user.
+      if (es.readyState === EventSource.CLOSED && p2pState && p2pState.pc === pc) {
         msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
       }
     };
@@ -204,6 +266,7 @@
 
   $("btnP2pCancel").onclick = () => {
     cleanupP2p(true);
+    p2pFallbackRef = null;
     $("p2pSendResult").style.display = "none";
     $("p2pSendProgWrap").style.display = "none";
     $("p2pSendMsg").textContent = "";
@@ -218,17 +281,26 @@
     $("p2pSendProgWrap").style.display = "block";
     msg.className = "msg"; msg.textContent = t("encrypting");
     try {
-      const done = await F.uploadEncryptedFiles(p2pFiles, frac => {
-        const pct = Math.round(frac * 100);
-        $("p2pSendProgBar").style.width = pct + "%";
-        msg.textContent = t("uploading", { pct });
-      });
+      let done = (p2pFallbackRef && p2pFallbackRef.roomCode === roomCode) ? p2pFallbackRef.done : null;
+      if (!done) {
+        done = await F.uploadEncryptedFiles(p2pFiles, frac => {
+          const pct = Math.round(frac * 100);
+          $("p2pSendProgBar").style.width = pct + "%";
+          msg.textContent = t("uploading", { pct });
+        });
+        p2pFallbackRef = { roomCode, done };
+      }
       const fbRef = done.code + (done.secret ? "." + done.secret : "");
-      await fetch("/api/p2p/room/" + roomCode + "/fallback", {
+      const r = await fetch("/api/p2p/room/" + roomCode + "/fallback", {
         method: "POST",
         headers: { "Content-Type": "application/json", "X-P2P-Token": token },
         body: JSON.stringify({ fallback_code: fbRef })
       });
+      // L10: only claim success (and tear down state) when the server
+      // actually accepted the fallback; otherwise keep the room and let
+      // the user retry (the uploaded ref is cached above).
+      if (!r.ok) throw new Error("fallback HTTP " + r.status);
+      p2pFallbackRef = null;
       cleanupP2p(false);
       const fbUrl = location.origin + "/#" + fbRef;
       $("p2pOutCode").innerHTML = done.code.split("").map(c => "<span>" + c + "</span>").join("");
@@ -237,70 +309,184 @@
       msg.className = "msg ok"; msg.textContent = t("p2p_fallback_done", { code: done.code });
     } catch (e) {
       msg.className = "msg err"; msg.textContent = e.message || t("network_error");
+    } finally {
+      $("btnP2pFallback").disabled = false;
     }
-    $("btnP2pFallback").disabled = false;
   };
+
+  /* L11: validate + display the declared manifest and get explicit user
+     confirmation before any data channel is answered / file accepted. */
+  function p2pManifest(files, totalSize) {
+    if (!Array.isArray(files) || !files.length || files.length > 50) return null;
+    let sum = 0;
+    const clean = [];
+    for (const f of files) {
+      const size = f && f.size;
+      if (!Number.isSafeInteger(size) || size < 0) return null;
+      sum += size;
+      if (sum > P2P_HARD_MAX) return null;
+      clean.push({ name: safeFileName(f.name || "file"), size, type: String(f.type || "application/octet-stream").slice(0, 128) });
+    }
+    if (typeof totalSize === "number" && totalSize !== sum) return null;
+    return { files: clean, total: sum };
+  }
+  function showP2pManifest(manifest) {
+    const box = $("p2pRecvFiles");
+    box.innerHTML = "";
+    manifest.files.forEach(f => {
+      const row = document.createElement("div"); row.className = "file-row";
+      const info = document.createElement("div"); info.className = "file-info";
+      const nm = document.createElement("div"); nm.className = "file-name"; nm.textContent = f.name;
+      const sz = document.createElement("div"); sz.className = "file-size"; sz.textContent = fmtSize(f.size);
+      info.appendChild(nm); info.appendChild(sz);
+      row.appendChild(info); box.appendChild(row);
+    });
+  }
+  function confirmP2pManifest(manifest) {
+    showP2pManifest(manifest);
+    const lines = manifest.files.map(f =>
+      "• " + f.name.replace(/[\x00-\x1f\x7f]/g, " ") + " (" + fmtSize(f.size) + ")");
+    return confirm(t("p2p_confirm_receive") + "\n\n" + lines.join("\n") +
+      "\n\n" + fmtSize(manifest.total));
+  }
 
   async function joinP2p(code) {
     code = (code || "").trim().toUpperCase();
     const msg = $("p2pRecvMsg");
     msg.className = "msg"; msg.textContent = "";
-    $("p2pRecvFiles").innerHTML = "";
     if (!/^[A-Z0-9]{6}$/.test(code)) { msg.className = "msg err"; msg.textContent = t("err_bad_code"); return; }
     if (typeof RTCPeerConnection === "undefined") { msg.className = "msg err"; msg.textContent = t("p2p_unsupported"); return; }
     cleanupP2p(false);
     $("btnP2pJoin").disabled = true;
     msg.textContent = t("p2p_connecting");
-    const res = await postJSON("/api/p2p/room/" + code + "/join", {});
-    if (res.status !== 200 || !res.json) {
+
+    let joined = (p2pPendingJoin && p2pPendingJoin.code === code) ? p2pPendingJoin : null;
+    if (!joined) {
+      $("p2pRecvFiles").innerHTML = "";
+      let res;
+      try {
+        res = await postJSON("/api/p2p/room/" + code + "/join", {});
+      } catch (_) {
+        $("btnP2pJoin").disabled = false;
+        msg.className = "msg err"; msg.textContent = t("err_network"); return;
+      }
+      if (res.status !== 200 || !res.json) {
+        $("btnP2pJoin").disabled = false;
+        msg.className = "msg err"; msg.textContent = t(res.status === 409 ? "p2p_room_taken" : "err_not_found");
+        return;
+      }
+      const manifest = p2pManifest(res.json.files, res.json.total_size);
+      if (!manifest) {
+        // Declared manifest is missing/implausible/over the hard cap:
+        // refuse before accepting anything and release the room.
+        if (res.json.receiver_token) {
+          fetch("/api/p2p/room/" + code, { method: "DELETE", headers: { "X-P2P-Token": res.json.receiver_token } }).catch(() => {});
+        }
+        $("btnP2pJoin").disabled = false;
+        msg.className = "msg err"; msg.textContent = t("p2p_recv_too_large");
+        return;
+      }
+      if (res.json.state === "fallback") {
+        $("btnP2pJoin").disabled = false;
+        if (!res.json.fallback_code) { msg.className = "msg err"; msg.textContent = t("p2p_conn_failed"); return; }
+        if (!confirmP2pManifest(manifest)) {
+          msg.className = "msg err"; msg.textContent = t("p2p_declined"); return;
+        }
+        location.hash = "#" + res.json.fallback_code;
+        return;
+      }
+      if (!confirmP2pManifest(manifest)) {
+        // Declined: close the room so the sender is not left hanging.
+        fetch("/api/p2p/room/" + code, { method: "DELETE", headers: { "X-P2P-Token": res.json.receiver_token } }).catch(() => {});
+        $("btnP2pJoin").disabled = false;
+        msg.className = "msg err"; msg.textContent = t("p2p_declined");
+        return;
+      }
+      joined = {
+        code, token: res.json.receiver_token, iceServers: res.json.ice_servers,
+        manifest
+      };
+    } else {
+      showP2pManifest(joined.manifest);
+    }
+    const { token, iceServers, manifest } = joined;
+    const grandTotal = manifest.total;
+
+    let pc, es;
+    try {
+      pc = new RTCPeerConnection({ iceServers: normalizeIceServers(iceServers) });
+      p2pState = { role: "receiver", code, token, pc, dc: null, es: null };
+      es = await openP2pEvents(code, token);
+      if (!p2pState || p2pState.pc !== pc) { try { es.close(); } catch (_) {} return; }
+      p2pState.es = es;
+    } catch (_) {
+      // L10: keep the pairing for a retry with the same token; the UI
+      // must not burn the receiver slot on a transient ticket failure.
+      p2pPendingJoin = joined;
+      if (p2pState && p2pState.pc === pc) p2pState = null;
+      try { if (pc) pc.close(); } catch (_) {}
       $("btnP2pJoin").disabled = false;
-      msg.className = "msg err"; msg.textContent = t(res.status === 409 ? "p2p_room_taken" : "err_not_found");
+      msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
       return;
     }
-    if (res.json.state === "fallback" && res.json.fallback_code) {
-      $("btnP2pJoin").disabled = false;
-      location.hash = "#" + res.json.fallback_code;
-      return;
-    }
-    const { receiver_token: token, ice_servers: iceServers, total_size: totalBytes } = res.json;
-    const pc = new RTCPeerConnection({ iceServers: iceServers || [] });
-    const es = await openP2pEvents(code, token);
-    p2pState = { role: "receiver", code, token, pc, dc: null, es };
+    p2pPendingJoin = null;
     const pendingIce = [];
     let sigChain = Promise.resolve();
 
     pc.onicecandidate = ev => {
       if (ev.candidate) p2pSendSignal(code, token, "ice", ev.candidate.toJSON()).catch(() => {});
     };
+    es.onerror = () => {
+      if (es.readyState === EventSource.CLOSED && p2pState && p2pState.pc === pc) {
+        // Allow resuming the same pairing (signals replay from the start).
+        p2pPendingJoin = joined;
+        cleanupP2p(false);
+        msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
+      }
+    };
 
-    let curMeta = null, curParts = [], curSwSink = null, recvTotal = 0, completedAll = false;
-    const grandTotal = Math.max(1, totalBytes || 1);
+    let curMeta = null, curParts = [], curSwSink = null, curBytes = 0;
+    let recvTotal = 0, filesDone = 0, completedAll = false, recvFailed = false;
     pc.ondatachannel = ev => {
       const dc = ev.channel;
       dc.binaryType = "arraybuffer";
-      p2pState.dc = dc;
+      if (p2pState) p2pState.dc = dc;
       $("p2pRecvProgWrap").style.display = "block";
       msg.className = "msg ok"; msg.textContent = t("p2p_receiving", { pct: 0 });
       let recvChain = Promise.resolve();
 
+      function sizeError() {
+        const e = new Error("p2p size mismatch"); e.p2pSize = true; return e;
+      }
       async function handleDcMsg(data) {
+        if (recvFailed) return;
         if (typeof data === "string") {
           const ctrl = JSON.parse(data);
           if (ctrl.t === "file-start") {
-            curMeta = ctrl; curParts = []; curSwSink = null;
-            if (ctrl.size > 100 * 1024 * 1024) {
-              curSwSink = await swStartDownload(safeFileName(ctrl.name), ctrl.size, ctrl.type);
+            // L11: the data-channel declaration must match the manifest
+            // the user confirmed; anything else aborts the transfer.
+            const declared = manifest.files[ctrl.i];
+            // (Name is taken from the manifest, not the channel: server
+            // sanitization may differ from the sender's raw name.)
+            if (curMeta || !declared || ctrl.size !== declared.size) throw sizeError();
+            curMeta = declared; curParts = []; curSwSink = null; curBytes = 0;
+            if (declared.size > P2P_MEM_MAX) {
+              curSwSink = await swStartDownload(declared.name, declared.size, declared.type);
+              if (!curSwSink) throw sizeError(); // never buffer >P2P_MEM_MAX in RAM
             }
           } else if (ctrl.t === "file-end" && curMeta) {
-            const fname = safeFileName(curMeta.name);
+            if (curBytes !== curMeta.size) throw sizeError();
+            const fname = curMeta.name, fsize = curMeta.size;
             if (curSwSink) { curSwSink.close(); curSwSink = null; }
             else {
               const blob = new Blob(curParts, { type: curMeta.type || "application/octet-stream" });
+              if (blob.size !== fsize) throw sizeError();
               saveBlob(fname, blob);
               $("p2pRecvFiles").appendChild(F.makeFileRow(fname, blob.size, () => saveBlob(fname, blob)));
             }
-            curParts = []; curMeta = null;
+            curParts = []; curMeta = null; curBytes = 0; filesDone++;
           } else if (ctrl.t === "all-done") {
+            if (curMeta || filesDone !== manifest.files.length || recvTotal !== grandTotal) throw sizeError();
             completedAll = true;
             $("p2pRecvProgBar").style.width = "100%";
             msg.className = "msg ok"; msg.textContent = t("p2p_recv_done");
@@ -308,11 +494,18 @@
             cleanupP2p(false);
           }
         } else {
+          if (!curMeta) throw sizeError();
           const u8 = new Uint8Array(data);
+          // Count actual bytes and abort past the declared size / caps,
+          // on both the in-memory and the SW-sink path.
+          curBytes += u8.byteLength;
           recvTotal += u8.byteLength;
+          if (curBytes > curMeta.size || recvTotal > grandTotal || recvTotal > P2P_HARD_MAX) {
+            throw sizeError();
+          }
           if (curSwSink) await curSwSink.write(u8);
           else curParts.push(u8);
-          const pct = Math.min(100, Math.round(recvTotal / grandTotal * 100));
+          const pct = grandTotal ? Math.min(100, Math.round(recvTotal / grandTotal * 100)) : 100;
           $("p2pRecvProgBar").style.width = pct + "%";
           msg.textContent = t("p2p_receiving", { pct });
         }
@@ -320,15 +513,22 @@
 
       dc.onmessage = mev => {
         const payload = mev.data;
-        recvChain = recvChain.then(() => handleDcMsg(payload)).catch(() => {
+        recvChain = recvChain.then(() => handleDcMsg(payload)).catch(err => {
+          if (recvFailed) return;
+          recvFailed = true;
           if (curSwSink) { try { curSwSink.abort("recv_error"); } catch (_) {} curSwSink = null; }
-          msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
+          curParts = []; curMeta = null;
+          try { dc.close(); } catch (_) {}
+          msg.className = "msg err";
+          msg.textContent = t(err && err.p2pSize ? "p2p_recv_too_large" : "p2p_conn_failed");
+          cleanupP2p(false);
         });
       };
       const onDrop = () => {
-        if (!completedAll) {
+        if (!completedAll && !recvFailed) {
           if (curSwSink) { try { curSwSink.abort("channel_closed"); } catch (_) {} curSwSink = null; }
           msg.className = "msg err"; msg.textContent = t("p2p_conn_failed");
+          cleanupP2p(false);
         }
       };
       dc.onclose = onDrop;
@@ -502,7 +702,9 @@
     if (f) fd.append("file", f, f.name);
     else fd.append("text", txt);
     try {
-      const r = await fetch("/api/collect/" + activeDropCode + "/submit", { method: "POST", body: fd });
+      // H3: headers mirror the form fields for pre-parse validation.
+      const r = await fetch("/api/collect/" + activeDropCode + "/submit",
+        { method: "POST", body: fd, headers: authHeaders(auth) });
       const j = await r.json().catch(() => null);
       if (j && j.upload_ticket) window._uploadTicket = j.upload_ticket;
       if (!r.ok) {
@@ -570,9 +772,20 @@
         const dlBtn = document.createElement("button");
         dlBtn.className = "btn teal small"; dlBtn.textContent = t("download_btn");
         dlBtn.onclick = async () => {
-          const dr = await fetch("/api/collect/manage/" + code + "/file/" + s.id,
-            { headers: { "X-Collect-Token": token } });
-          if (dr.ok) saveBlob(safeFileName(s.filename || "file"), await dr.blob());
+          // L26: header-authenticated, so stream via SW/picker sink
+          // instead of blob()-ing the whole file into RAM.
+          dlBtn.disabled = true;
+          try {
+            await streamFetchDownload("/api/collect/manage/" + code + "/file/" + s.id, {
+              headers: { "X-Collect-Token": token },
+              filename: s.filename || "file",
+              sizeHint: s.size, exactSize: s.size
+            });
+          } catch (e) {
+            if (!e || e.name !== "AbortError") {
+              msg.className = "msg err"; msg.textContent = t("err_network");
+            }
+          } finally { dlBtn.disabled = false; }
         };
         const delBtn = document.createElement("button");
         delBtn.className = "btn danger small"; delBtn.textContent = t("col_del_item");
@@ -590,9 +803,22 @@
   $("btnColMgrRefresh").onclick = () => { if (activeMgr) loadCollectManage(activeMgr.code, activeMgr.token); };
   $("btnColZip").onclick = async () => {
     if (!activeMgr) return;
-    const zr = await fetch("/api/collect/manage/" + activeMgr.code + "/zip",
-      { headers: { "X-Collect-Token": activeMgr.token } });
-    if (zr.ok) saveBlob("collect-" + activeMgr.code + ".zip", await zr.blob());
+    // L26: zip size is only approximately the box total (exact size comes
+    // from Content-Length when present); stream large archives.
+    const btn = $("btnColZip");
+    btn.disabled = true;
+    try {
+      await streamFetchDownload("/api/collect/manage/" + activeMgr.code + "/zip", {
+        headers: { "X-Collect-Token": activeMgr.token },
+        filename: "collect-" + activeMgr.code + ".zip",
+        sizeHint: activeMgr.box ? activeMgr.box.total_size : null,
+        mime: "application/zip"
+      });
+    } catch (e) {
+      if (!e || e.name !== "AbortError") {
+        $("colMgrMsg").className = "msg err"; $("colMgrMsg").textContent = t("err_network");
+      }
+    } finally { btn.disabled = false; }
   };
   $("btnColToggle").onclick = async () => {
     if (!activeMgr) return;

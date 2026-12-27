@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "24";
+const I18N_VER = "25";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const I18N = {};
 
@@ -107,7 +107,7 @@ async function checkLogin() {
 }
 
 $("btnSetup").onclick = async () => {
-  const p1 = $("setupPw1").value.trim(), p2 = $("setupPw2").value.trim();
+  const p1 = $("setupPw1").value, p2 = $("setupPw2").value; // L16: raw, untrimmed
   if (p1.length < 8) { setMsg("setupMsg", t("adm_pw_short"), false); return; }
   if (p1 !== p2) { setMsg("setupMsg", t("adm_pw_mismatch"), false); return; }
   const r = await api("/api/admin/setup", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: p1 }) });
@@ -175,7 +175,33 @@ function setSecretPh(el, isSet) {
   el.placeholder = t(isSet ? "adm_secret_set" : "adm_secret_unset");
 }
 
+/* Unsaved-edit preservation: loadSettings() runs after every section
+   save (and token rotate/revoke, language switch). Snapshot fields the
+   admin has edited since the last load and restore them afterwards, so
+   saving one section does not wipe unsaved edits in the others.
+   Password/secret fields are excluded: they are cleared on load and a
+   typed secret must not be resurrected. */
+let settingsBaseline = null;
+function settingsFields() {
+  return [...document.querySelectorAll("#dash input, #dash select, #dash textarea")]
+    .filter(el => el.id && el.type !== "password" && !el.id.startsWith("clear"));
+}
+function fieldVal(el) { return el.type === "checkbox" ? el.checked : el.value; }
+function snapshotDirtyFields() {
+  if (!settingsBaseline) return null;
+  const dirty = {};
+  settingsFields().forEach(el => {
+    if (el.id in settingsBaseline && fieldVal(el) !== settingsBaseline[el.id]) dirty[el.id] = fieldVal(el);
+  });
+  return dirty;
+}
+function captureSettingsBaseline() {
+  settingsBaseline = {};
+  settingsFields().forEach(el => { settingsBaseline[el.id] = fieldVal(el); });
+}
+
 async function loadSettings() {
+  const dirty = snapshotDirtyFields();
   const r = await api("/api/admin/settings");
   if (r.status !== 200) return;
   const s = r.body;
@@ -243,6 +269,14 @@ async function loadSettings() {
   $("setSftpUser").value = s.sftp_username || "";
   setSecretPh($("setSftpPass"), s.sftp_password_set);
   ["clearS3Secret", "clearDavPass", "clearFtpPass", "clearSftpPass"].forEach(id => { $(id).checked = false; });
+  captureSettingsBaseline();
+  if (dirty) {
+    Object.entries(dirty).forEach(([id, v]) => {
+      const el = $(id);
+      if (!el) return;
+      if (el.type === "checkbox") el.checked = v; else el.value = v;
+    });
+  }
 }
 
 async function saveSettings(payload, msgId) {
@@ -334,9 +368,38 @@ $("btnRevokeToken").onclick = async () => {
 };
 
 /* Tests */
+/* L12: send the unsaved form values for the selected backend (exact
+   field names from the save payloads above) so Test exercises what is
+   on screen, not the previously saved config. Empty secret fields mean
+   "keep the saved secret" (backend falls back to saved settings). */
+function storageTestConfig(backend) {
+  if (backend === "s3") return {
+    s3_endpoint: $("setS3Endpoint").value, s3_bucket: $("setS3Bucket").value, s3_region: $("setS3Region").value,
+    s3_prefix: $("setS3Prefix").value, s3_access_key: $("setS3Access").value, s3_secret_key: $("setS3Secret").value,
+    s3_secret_key_clear: $("clearS3Secret").checked ? "1" : "0",
+    s3_path_style: $("setS3PathStyle").checked ? "1" : "0", s3_public_domain: $("setS3PublicDomain").value
+  };
+  if (backend === "webdav") return {
+    webdav_url: $("setDavUrl").value, webdav_prefix: $("setDavPrefix").value,
+    webdav_username: $("setDavUser").value, webdav_password: $("setDavPass").value,
+    webdav_password_clear: $("clearDavPass").checked ? "1" : "0"
+  };
+  if (backend === "ftp") return {
+    ftp_host: $("setFtpHost").value, ftp_port: $("setFtpPort").value, ftp_prefix: $("setFtpPrefix").value,
+    ftp_username: $("setFtpUser").value, ftp_password: $("setFtpPass").value,
+    ftp_password_clear: $("clearFtpPass").checked ? "1" : "0",
+    ftp_tls: $("setFtpTls").checked ? "1" : "0"
+  };
+  if (backend === "sftp") return {
+    sftp_host: $("setSftpHost").value, sftp_port: $("setSftpPort").value, sftp_prefix: $("setSftpPrefix").value,
+    sftp_username: $("setSftpUser").value, sftp_password: $("setSftpPass").value,
+    sftp_password_clear: $("clearSftpPass").checked ? "1" : "0"
+  };
+  return {};
+}
 async function testBackend(backend, msgId) {
   setMsg(msgId, t("adm_testing"), true);
-  const r = await api("/api/admin/storage/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ backend }) });
+  const r = await api("/api/admin/storage/test", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ backend, ...storageTestConfig(backend) }) });
   if (r.status === 200 && r.body) setMsg(msgId, (r.body.ok ? "✓ " + t("adm_test_ok") : "✗ " + r.body.message), r.body.ok);
   else setMsg(msgId, t("adm_save_fail", { err: r.status }), false);
 }

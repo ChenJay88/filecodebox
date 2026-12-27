@@ -407,6 +407,9 @@
  "ib_err_generic": "出錯了（{status}），請重試。",
  "completing": "已上傳，正在產生取件碼…（{sec} 秒）",
  "p2p_ip_warn": "注意：WebRTC 直連會向對方及 STUN 伺服器暴露你的真實 IP 位址。介意的話請改用加密存櫃（傳送頁）。",
+ "p2p_confirm_receive": "是否接收對方直傳的以下檔案？",
+ "p2p_declined": "你已拒絕本次直傳。",
+ "p2p_recv_too_large": "對方直傳的檔案大小超過上限或與宣告清單不一致，已中止接收。",
  "col_plain_warn": "注意：收集箱是明文投遞，伺服器可以讀取提交內容。需要端到端加密請用「收件箱」。",
  "col_recent_clear": "清除本機記錄"
 }

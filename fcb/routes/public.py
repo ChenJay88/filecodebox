@@ -20,6 +20,7 @@ from fcb.config import (
     crypto_version,
     kdf_version,
     paths,
+    strict_bool,
     strict_int,
 )
 from fcb.db import (
@@ -29,6 +30,7 @@ from fcb.db import (
     effective_single_bytes,
     get_setting,
     new_code,
+    release_code_reservation,
     setting_int,
 )
 from fcb.security import (
@@ -37,6 +39,8 @@ from fcb.security import (
     disk_guard_error,
     issue_download_token,
     issue_upload_ticket,
+    item_instance_key,
+    json_dict,
     limits_error,
     pickup_blocked,
     pickup_failed,
@@ -76,15 +80,127 @@ class CodeTakenError(Exception):
 UPLOAD_CHUNK_MAX = 10 * 1024 * 1024          # supports 8MiB + 16B GCM tag + 12B IV + safety
 V3_PART_SIZE = 8 * 1024 * 1024 + 16          # 8 MiB plain + 16B GCM tag (R2/S3 >= 5 MiB)
 MAX_DOWNLOADS_CAP = 10000
+# Code reservations (M5) live as long as an upload session may: cleanup
+# expires sessions after ~4h, so reserve for that window and renew on
+# part/complete activity. Single-shot only needs to cover spool+store.
+RESERVE_TTL_SECONDS = 4 * 3600
+SINGLE_SHOT_RESERVE_TTL = 3600
+JSON_BODY_MAX = 1024 * 1024  # init/complete/abort payloads (incl. etag lists)
 
 
 def _parse_max_downloads(raw_val, burn):
+    """Strict max_downloads (M19): returns the cap, or None on an invalid
+    value (non-integer, negative, bool, float string) so callers answer
+    400 instead of silently falling back to unlimited. Absent/empty = 0
+    (unlimited), burn forces 1 -- but an explicitly invalid value is
+    rejected even when burn is set."""
+    if raw_val in (None, ""):
+        return 1 if burn else 0
+    v = strict_int(raw_val)
+    if v is None or v < 0:
+        return None
     if burn:
         return 1
-    v = strict_int(raw_val if raw_val not in (None, "") else 0)
-    if v is None:
+    return min(v, MAX_DOWNLOADS_CAP)
+
+
+def _parse_burn(raw_val):
+    """Strict burn flag (M19): 0/1, or None on an invalid value so callers
+    answer 400. Absent/empty = 0. JSON "false" is False (never burn);
+    "yes" and other truthy strings are invalid."""
+    if raw_val in (None, ""):
         return 0
-    return max(0, min(v, MAX_DOWNLOADS_CAP))
+    v = strict_bool(raw_val)
+    if v is None:
+        return None
+    return 1 if v else 0
+
+
+def _json_data():
+    """Parse a JSON object body (L1). Returns (data, None) or
+    (None, error_response): non-object JSON (array/string/number) and
+    oversized bodies are 400/413 before any field access, instead of
+    AttributeError 500s on data.get()."""
+    if request.content_length and request.content_length > JSON_BODY_MAX:
+        return None, (jsonify({"error": "too_large"}), 413)
+    data = json_dict()
+    if data is None:
+        return None, (jsonify({"error": "bad_json"}), 400)
+    return data, None
+
+
+def _str_field(data, key):
+    """String field from a JSON body; non-strings become "" (L1)."""
+    v = data.get(key)
+    return v if isinstance(v, str) else ""
+
+
+def _requested_code(data):
+    """Extract+normalize a requested custom code from a JSON body.
+    Returns (code, error_response_or_None)."""
+    raw = data.get("code")
+    if raw in (None, ""):
+        return "", None
+    if not isinstance(raw, str):
+        return "", (jsonify({"error": "bad_code"}), 400)
+    code = raw.strip().upper()
+    if len(code) != 6 or any(c not in CODE_ALPHABET for c in code):
+        return "", (jsonify({"error": "bad_code"}), 400)
+    return code, None
+
+
+def _try_claim(claim_path):
+    """Atomically claim a session for complete/abort (M4) via O_EXCL
+    lock file. Exactly one concurrent caller wins; losers must not
+    touch the session or its storage objects."""
+    try:
+        fd = os.open(claim_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    except (FileExistsError, FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return False
+    try:
+        os.write(fd, f"{os.getpid()} {int(time.time())}".encode())
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+    return True
+
+
+def _release_claim(claim_path):
+    try:
+        os.remove(claim_path)
+    except OSError:
+        pass
+
+
+def _write_json_atomic(path, obj):
+    tmp = path + ".tmp-" + secrets.token_hex(4)
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(obj, fh)
+    os.replace(tmp, path)
+
+
+def _read_result(path):
+    """Idempotent-complete tombstone (M4): the stored success result of
+    an already-completed session, or None."""
+    try:
+        with open(path, encoding="utf-8") as fh:
+            result = json.load(fh)
+    except (OSError, ValueError):
+        return None
+    return result if isinstance(result, dict) and result.get("code") else None
+
+
+def _is_range_subrequest(is_limited):
+    """True for a Range continuation that must not consume another
+    download (L14): only the initial request (no Range, or Range
+    starting at byte 0) counts; resumes at offset > 0 do not. Limited
+    (burn/max_downloads) items never allow Range, so every request
+    counts there."""
+    range_header = request.headers.get("Range")
+    return bool(range_header) and not is_limited and not range_header.strip().startswith("bytes=0-")
 
 
 def get_item(code, include_burned=False):
@@ -118,14 +234,25 @@ def _atomic_consume_download(code, row, ttl=1800):
             if cur.rowcount == 0:
                 return False, 0
             new_row = conn.execute(
-                "SELECT downloads, expires FROM items WHERE code = ?", (code,)
+                "SELECT downloads, expires, created FROM items WHERE code = ?", (code,)
             ).fetchone()
             downloads = new_row["downloads"]
             if downloads >= effective_cap:
-                # Cap expiry to short transfer grace window so final download finishes cleanly
+                # Transfer grace (L18): the signed-URL/token window
+                # (now+ttl+60) must be covered even when the item was
+                # about to expire, so extend expiry up to that window --
+                # MAX direction, never shorten below the current expiry.
+                # The extension is capped (created+7d, or expires+ttl+60
+                # for long-lived items whose created+7d is already past)
+                # so a final download cannot make an item immortal; the
+                # cap is reached only once, since downloads<cap guards
+                # re-entry.
+                now = int(time.time())
+                cap = max(new_row["created"] + 7 * 86400, new_row["expires"] + ttl + 60)
+                grace = min(now + ttl + 60, cap)
                 conn.execute(
-                    "UPDATE items SET expires = MIN(expires, ?) WHERE code = ?",
-                    (int(time.time()) + ttl + 60, code),
+                    "UPDATE items SET expires = MAX(expires, ?) WHERE code = ?",
+                    (grace, code),
                 )
             return True, downloads
         conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
@@ -148,12 +275,15 @@ def _store_and_insert(
     crypto_ver=0,
     meta=None,
 ):
+    max_dl = _parse_max_downloads(max_downloads, burn)
+    if max_dl is None:
+        # Callers validate first and 400; never silently store unlimited.
+        raise ValueError("bad_max_downloads")
     backend = get_setting("default_backend")
     if backend not in BACKENDS:
         backend = "local"
     storage_key = storage_save(backend, code, tmp_path, no_store=bool(burn) or kind == "text")
     now = int(time.time())
-    max_dl = _parse_max_downloads(max_downloads, burn)
     try:
         with db() as conn:
             conn.execute(
@@ -272,8 +402,9 @@ def health():
 
 @public_bp.route("/api/config")
 def public_config():
-    ice_raw = get_setting("p2p_ice_servers") or ""
-    ice_servers = [s.strip() for s in ice_raw.split(",") if s.strip()]
+    # M10: p2p_ice_servers is deliberately NOT exposed here -- it may
+    # contain TURN credentials. ICE config is issued only to paired
+    # P2P participants by the p2p routes.
     return jsonify(
         {
             "uploads_enabled": get_setting("uploads_enabled") == "1",
@@ -290,7 +421,6 @@ def public_config():
             "donate_wechat_qr": get_setting("donate_wechat_qr") or "",
             "donate_alipay_qr": get_setting("donate_alipay_qr") or "",
             "p2p_enabled": get_setting("p2p_enabled") == "1",
-            "p2p_ice_servers": ice_servers,
             "collect_enabled": get_setting("collect_enabled") == "1",
             "inbox_enabled": True,
             "cli_enabled": get_setting("cli_enabled") == "1",
@@ -303,11 +433,44 @@ def public_config():
 # ---- Single-shot legacy upload -------------------------------------------- #
 @public_bp.route("/api/upload", methods=["POST"])
 def upload():
-    """Legacy single-shot upload. Turnstile/ticket is checked BEFORE the
-    code-occupancy lookup so this cannot be used as a code-existence
-    oracle; quota checks match the chunked/direct paths."""
+    """Legacy single-shot upload.
+
+    H3: nothing touches request.files/request.form (which spools the
+    whole multipart body to disk) until the cheap header checks pass:
+    uploads_enabled, a Content-Length cap derived from the configured
+    single/total limits, the disk guard, and -- when Turnstile is
+    enabled -- the captcha/ticket credentials from the
+    X-Turnstile-Response / X-Upload-Ticket headers. When Turnstile is
+    enabled there is NO form-field fallback for credentials: parsing
+    the form to find them is exactly the unauthenticated fill-disk
+    hole. The form-field fallback remains only when Turnstile is
+    disabled (compat for old clients; it also drives ticket chaining).
+    Turnstile/ticket is checked BEFORE the code-occupancy lookup so
+    this cannot be used as a code-existence oracle."""
     if get_setting("uploads_enabled") != "1":
         return jsonify({"error": "uploads_disabled"}), 403
+    declared = request.content_length or 0
+    # Pre-parse body cap: blob is bounded by min(total, single+16MiB)
+    # for files and less for text; allow 1MiB of multipart overhead.
+    body_cap = min(effective_max_bytes(), effective_single_bytes() + 16 * 1024 * 1024)
+    if declared > body_cap + 1024 * 1024:
+        return jsonify({"error": "too_large"}), 413
+    if declared:
+        err = disk_guard_error(declared)
+        if err:
+            return err
+    turnstile_enabled = bool(
+        get_setting("turnstile_site_key") and get_setting("turnstile_secret_key")
+    )
+    header_ticket = request.headers.get("X-Upload-Ticket", "")
+    header_response = request.headers.get("X-Turnstile-Response", "")
+    header_checked = False
+    if turnstile_enabled or header_ticket or header_response:
+        err = turnstile_error(header_response, header_ticket)
+        if err:
+            return err
+        header_checked = True
+    # --- body parsing starts here ---
     blob = request.files.get("blob")
     if blob is None:
         return jsonify({"error": "missing_blob"}), 400
@@ -317,8 +480,12 @@ def upload():
     expires_in = strict_int(request.form.get("expires_in", "86400"))
     if expires_in not in EXPIRY_OPTIONS:
         return jsonify({"error": "bad_expiry"}), 400
-    burn = 1 if request.form.get("burn") == "1" else 0
+    burn = _parse_burn(request.form.get("burn"))
+    if burn is None:
+        return jsonify({"error": "bad_burn"}), 400
     max_downloads = _parse_max_downloads(request.form.get("max_downloads"), burn)
+    if max_downloads is None:
+        return jsonify({"error": "bad_max_downloads"}), 400
     kdf = kdf_version(request.form.get("kdf"))
     if kdf is None:
         return jsonify({"error": "bad_kdf"}), 400
@@ -327,70 +494,82 @@ def upload():
         len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code)
     ):
         return jsonify({"error": "bad_code"}), 400
-    err = turnstile_error(
-        request.form.get("cf_turnstile_response", ""), request.form.get("upload_ticket", "")
-    )
-    if err:
-        return err
+    if not header_checked:
+        # Turnstile disabled only (see docstring): form-field compat.
+        err = turnstile_error(
+            request.form.get("cf_turnstile_response", ""), request.form.get("upload_ticket", "")
+        )
+        if err:
+            return err
+    # M5: reserve the requested code for this request before spooling,
+    # so a concurrent upload cannot snipe it mid-transfer.
+    owner = "single-" + secrets.token_hex(8)
     if requested_code:
-        err = validate_requested_code(requested_code)
+        err = validate_requested_code(
+            requested_code, owner=owner, reserve_ttl=SINGLE_SHOT_RESERVE_TTL
+        )
         if err:
             return err
-    ip_hash = client_ip_hash()
-    declared = request.content_length or 0
-    err = limits_error(kind, max(0, declared - 8192) or None, ip_hash)
-    if err:
-        return err
-
-    max_bytes = effective_max_bytes()
-    if kind == "text":
-        max_bytes = min(max_bytes, setting_int("max_text_chars", 200000) * 3 + 4096)
-    if kind == "file":
-        max_bytes = min(max_bytes, effective_single_bytes() + 16 * 1024 * 1024)
-
-    tmp_path = os.path.join(paths.tmp_dir, secrets.token_hex(8) + ".part")
-    size = 0
     try:
-        with open(tmp_path, "wb") as out:
-            while True:
-                chunk = blob.stream.read(1024 * 256)
-                if not chunk:
-                    break
-                size += len(chunk)
-                if size > max_bytes:
-                    return jsonify({"error": "too_large"}), 413
-                out.write(chunk)
-        if size == 0:
-            return jsonify({"error": "empty"}), 400
-        err = limits_error(kind, size, ip_hash, already_on_disk=size)
+        ip_hash = client_ip_hash()
+        err = limits_error(kind, max(0, declared - 8192) or None, ip_hash)
         if err:
             return err
-        if requested_code:
-            err = validate_requested_code(requested_code)
+
+        max_bytes = effective_max_bytes()
+        if kind == "text":
+            max_bytes = min(max_bytes, setting_int("max_text_chars", 200000) * 3 + 4096)
+        if kind == "file":
+            max_bytes = min(max_bytes, effective_single_bytes() + 16 * 1024 * 1024)
+
+        tmp_path = os.path.join(paths.tmp_dir, secrets.token_hex(8) + ".part")
+        size = 0
+        try:
+            with open(tmp_path, "wb") as out:
+                while True:
+                    chunk = blob.stream.read(1024 * 256)
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > max_bytes:
+                        return jsonify({"error": "too_large"}), 413
+                    out.write(chunk)
+            if size == 0:
+                return jsonify({"error": "empty"}), 400
+            err = limits_error(kind, size, ip_hash, already_on_disk=size)
             if err:
                 return err
-        code = requested_code or new_code()
-        try:
-            result = _store_and_insert(
-                tmp_path, code, kind, size, expires_in, burn, kdf, ip_hash,
-                max_downloads=max_downloads,
-            )
-        except CodeTakenError:
-            return jsonify({"error": "code_taken"}), 409
-        except StorageError as e:
-            return storage_error_response(e)
-        return jsonify(result)
-    finally:
-        if os.path.exists(tmp_path):
+            if requested_code:
+                err = validate_requested_code(
+                    requested_code, owner=owner, reserve_ttl=SINGLE_SHOT_RESERVE_TTL
+                )
+                if err:
+                    return err
+            code = requested_code or new_code()
             try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+                result = _store_and_insert(
+                    tmp_path, code, kind, size, expires_in, burn, kdf, ip_hash,
+                    max_downloads=max_downloads,
+                )
+            except CodeTakenError:
+                return jsonify({"error": "code_taken"}), 409
+            except StorageError as e:
+                return storage_error_response(e)
+            return jsonify(result)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    finally:
+        if requested_code:
+            release_code_reservation(requested_code, owner=owner)
 
 
 # ---- Chunked single-blob upload (legacy + text fallback) ------------------ #
 def _session_dir(upload_id, prefix="up-"):
-    if not upload_id or not re.fullmatch(r"[a-f0-9]{16}", upload_id):
+    if not isinstance(upload_id, str) or not re.fullmatch(r"[a-f0-9]{16}", upload_id):
         return None
     return os.path.join(paths.tmp_dir, prefix + upload_id)
 
@@ -401,14 +580,114 @@ def _load_session(upload_id, prefix="up-"):
         return None, None
     try:
         with open(os.path.join(sdir, "meta.json"), encoding="utf-8") as fh:
-            return sdir, json.load(fh)
+            meta = json.load(fh)
     except (OSError, ValueError):
         return None, None
+    if not isinstance(meta, dict):
+        return None, None
+    return sdir, meta
+
+
+def _session_claim_path(sdir):
+    return os.path.join(sdir, ".claimed")
+
+
+def _session_result_path(sdir):
+    return os.path.join(sdir, "result.json")
+
+
+def _renew_reservation(meta, owner):
+    """Re-validate/renew this session's code reservation (M5). Returns
+    an error response or None. No-op for sessions without a code yet."""
+    code = meta.get("code") or ""
+    if not code:
+        return None
+    return validate_requested_code(code, owner=owner, reserve_ttl=RESERVE_TTL_SECONDS)
+
+
+def _finish_session(sdir, meta, owner, result):
+    """Success path (M4/M5): drop parts+meta, keep an idempotent result
+    tombstone until cleanup, release claim and code reservation."""
+    try:
+        for name in os.listdir(sdir):
+            if name in (".claimed", "result.json"):
+                continue
+            try:
+                os.remove(os.path.join(sdir, name))
+            except OSError:
+                pass
+    except OSError:
+        pass
+    try:
+        _write_json_atomic(_session_result_path(sdir), result)
+    except OSError:
+        pass
+    _release_claim(_session_claim_path(sdir))
+    if meta.get("code"):
+        release_code_reservation(meta["code"], owner=owner)
+
+
+def _abort_session_dir(sdir, prefix="up-"):
+    """Abort a chunked/v3 session (M4/M5). Returns an error response if
+    a complete is in progress (session must not be deleted under it),
+    else None. Idempotent for unknown/finished sessions; aborting a
+    completed tombstone only removes the tombstone, never the item."""
+    if not sdir or not os.path.isdir(sdir):
+        return None
+    if _read_result(_session_result_path(sdir)) is not None:
+        shutil.rmtree(sdir, ignore_errors=True)
+        return None
+    _sdir, meta = _load_session(os.path.basename(sdir)[len(prefix):], prefix=prefix)
+    if meta is None:
+        shutil.rmtree(sdir, ignore_errors=True)
+        return None
+    if not _try_claim(_session_claim_path(sdir)):
+        return jsonify({"error": "complete_in_progress"}), 409
+    if meta.get("code"):
+        owner = os.path.basename(sdir)[len(prefix):]
+        release_code_reservation(meta["code"], owner=owner)
+    shutil.rmtree(sdir, ignore_errors=True)
+    return None
+
+
+def _part_body_too_large():
+    """H3 pre-parse cap for part endpoints: reject an oversized chunk
+    body from Content-Length before request.form/files spool it."""
+    declared = request.content_length or 0
+    return declared > UPLOAD_CHUNK_MAX + 64 * 1024
+
+
+def _write_part_atomic(part_path, stream):
+    """Write an uploaded chunk to a temp name and rename into place, so
+    a concurrent complete never reads a half-written part and a failed
+    overwrite keeps the previous part. Returns size, or -1 if the
+    chunk exceeds UPLOAD_CHUNK_MAX."""
+    tmp_path = part_path + ".tmp-" + secrets.token_hex(4)
+    size = 0
+    try:
+        with open(tmp_path, "wb") as out:
+            while True:
+                data = stream.read(1024 * 256)
+                if not data:
+                    break
+                size += len(data)
+                if size > UPLOAD_CHUNK_MAX:
+                    return -1
+                out.write(data)
+        os.replace(tmp_path, part_path)
+        return size
+    finally:
+        try:
+            os.remove(tmp_path)
+        except OSError:
+            pass
 
 
 @public_bp.route("/api/upload/init", methods=["POST"])
 def upload_init():
-    data = request.get_json(silent=True) or {}
+    data, err = _json_data()
+    if err:
+        return err
     kind = data.get("kind", "")
     if kind not in ("file", "text"):
         return jsonify({"error": "bad_kind"}), 400
@@ -421,59 +700,72 @@ def upload_init():
         return jsonify({"error": "bad_expiry"}), 400
     if total_size <= 0 or not (1 <= chunks <= 3000):
         return jsonify({"error": "bad_params"}), 400
-    if kind == "file" and total_size > effective_single_bytes() + 16 * 1024 * 1024 \
-            and total_size > effective_max_bytes():
+    # M6: single-file cap applies on its own (was ANDed with the total
+    # cap, letting max_single_mb be bypassed via chunked init).
+    if kind == "file" and total_size > effective_single_bytes() + 16 * 1024 * 1024:
         return jsonify({"error": "too_large"}), 413
     kdf = kdf_version(data.get("kdf"))
     if kdf is None:
         return jsonify({"error": "bad_kdf"}), 400
-    requested_code = (data.get("code") or "").strip().upper() if isinstance(data.get("code"), str) else ""
-    if data.get("code") and not requested_code:
-        return jsonify({"error": "bad_code"}), 400
-    if requested_code and (
-        len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code)
-    ):
-        return jsonify({"error": "bad_code"}), 400
-    err = turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
+    requested_code, err = _requested_code(data)
     if err:
         return err
-    if requested_code:
-        err = validate_requested_code(requested_code)
-        if err:
-            return err
+    burn = _parse_burn(data.get("burn"))
+    if burn is None:
+        return jsonify({"error": "bad_burn"}), 400
+    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
+    if max_downloads is None:
+        return jsonify({"error": "bad_max_downloads"}), 400
+    err = turnstile_error(_str_field(data, "cf_turnstile_response"), _str_field(data, "upload_ticket"))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     err = limits_error(kind, total_size, ip_hash)
     if err:
         return err
-    burn = 1 if data.get("burn") else 0
-    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
     upload_id = secrets.token_hex(8)
+    # M5: reserve the requested code for this session up front.
+    if requested_code:
+        err = validate_requested_code(
+            requested_code, owner=upload_id, reserve_ttl=RESERVE_TTL_SECONDS
+        )
+        if err:
+            return err
     sdir = _session_dir(upload_id)
-    os.makedirs(sdir, exist_ok=True)
-    meta = {
-        "type": "chunked",
-        "kind": kind,
-        "expires_in": expires_in,
-        "burn": burn,
-        "max_downloads": max_downloads,
-        "code": requested_code,
-        "kdf": kdf,
-        "total_size": total_size,
-        "chunks": chunks,
-        "ip_hash": ip_hash,
-        "created": int(time.time()),
-    }
-    with open(os.path.join(sdir, "meta.json"), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh)
+    try:
+        os.makedirs(sdir, exist_ok=True)
+        meta = {
+            "type": "chunked",
+            "kind": kind,
+            "expires_in": expires_in,
+            "burn": burn,
+            "max_downloads": max_downloads,
+            "code": requested_code,
+            "code_requested": bool(requested_code),
+            "kdf": kdf,
+            "total_size": total_size,
+            "chunks": chunks,
+            "ip_hash": ip_hash,
+            "created": int(time.time()),
+        }
+        _write_json_atomic(os.path.join(sdir, "meta.json"), meta)
+    except OSError:
+        if requested_code:
+            release_code_reservation(requested_code, owner=upload_id)
+        return jsonify({"error": "storage_error"}), 502
     return jsonify({"upload_id": upload_id, "upload_ticket": issue_upload_ticket()})
 
 
 @public_bp.route("/api/upload/part", methods=["POST"])
 def upload_part():
+    if _part_body_too_large():
+        return jsonify({"error": "chunk_too_large"}), 413
     upload_id = request.form.get("upload_id", "")
     sdir, meta = _load_session(upload_id)
     if meta is None or session_type(meta) != "chunked":
         return jsonify({"error": "no_session"}), 404
+    if os.path.exists(_session_claim_path(sdir)):
+        return jsonify({"error": "complete_in_progress"}), 409
     index = strict_int(request.form.get("index", "-1"))
     if index is None:
         return jsonify({"error": "bad_index"}), 400
@@ -482,20 +774,16 @@ def upload_part():
     chunk = request.files.get("chunk")
     if chunk is None:
         return jsonify({"error": "missing_chunk"}), 400
+    # M5: keep the reservation alive across a long upload; fail fast
+    # if the code was lost (reservation expired and code sniped).
+    err = _renew_reservation(meta, upload_id)
+    if err:
+        return err
     path = os.path.join(sdir, f"part-{index:05d}")
-    size = 0
     try:
-        with open(path, "wb") as out:
-            while True:
-                data = chunk.stream.read(1024 * 256)
-                if not data:
-                    break
-                size += len(data)
-                if size > UPLOAD_CHUNK_MAX:
-                    out.close()
-                    os.remove(path)
-                    return jsonify({"error": "chunk_too_large"}), 413
-                out.write(data)
+        size = _write_part_atomic(path, chunk.stream)
+        if size < 0:
+            return jsonify({"error": "chunk_too_large"}), 413
         part_names = [n for n in os.listdir(sdir) if n.startswith("part-")]
         received_bytes = 0
         for n in part_names:
@@ -506,22 +794,45 @@ def upload_part():
     except FileNotFoundError:
         return jsonify({"error": "no_session"}), 404
     if received_bytes > meta["total_size"]:
-        shutil.rmtree(sdir, ignore_errors=True)
+        if not os.path.exists(_session_claim_path(sdir)):
+            if meta.get("code"):
+                release_code_reservation(meta["code"], owner=upload_id)
+            shutil.rmtree(sdir, ignore_errors=True)
         return jsonify({"error": "too_large"}), 413
     return jsonify({"ok": True, "received": len(part_names)})
 
 
 @public_bp.route("/api/upload/complete", methods=["POST"])
 def upload_complete():
-    data = request.get_json(silent=True) or {}
+    data, err = _json_data()
+    if err:
+        return err
     upload_id = data.get("upload_id", "")
+    sdir = _session_dir(upload_id)
+    if sdir:
+        result = _read_result(_session_result_path(sdir))
+        if result is not None:
+            return jsonify(result)
     sdir, meta = _load_session(upload_id)
     if meta is None or session_type(meta) != "chunked":
         return jsonify({"error": "no_session"}), 404
+    # M4: exactly one concurrent complete wins the claim; the loser
+    # gets 409 (or the idempotent result) and touches nothing.
+    if not _try_claim(_session_claim_path(sdir)):
+        result = _read_result(_session_result_path(sdir))
+        if result is not None:
+            return jsonify(result)
+        return jsonify({"error": "complete_in_progress"}), 409
+    claim = _session_claim_path(sdir)
+    try:
+        os.utime(sdir, None)
+    except OSError:
+        pass
     parts = []
     for i in range(meta["chunks"]):
         p = os.path.join(sdir, f"part-{i:05d}")
         if not os.path.exists(p):
+            _release_claim(claim)
             return jsonify({"error": "missing_parts"}), 400
         parts.append(p)
     tmp_path = os.path.join(paths.tmp_dir, secrets.token_hex(8) + ".part")
@@ -537,17 +848,33 @@ def upload_complete():
                         size += len(buf)
                         out.write(buf)
         if size != meta["total_size"]:
+            _release_claim(claim)
             return jsonify({"error": "size_mismatch"}), 400
         err = limits_error(
-            meta["kind"], size, meta["ip_hash"], already_on_disk=size, exclude_inflight=1
+            meta["kind"], size, meta["ip_hash"], already_on_disk=size,
+            exclude_session_id=upload_id,
         )
         if err:
+            _release_claim(claim)
             return err
-        code = meta["code"] or new_code()
-        if meta["code"]:
-            err = validate_requested_code(meta["code"])
+        code = meta["code"]
+        if code:
+            err = _renew_reservation(meta, upload_id)
             if err:
+                _release_claim(claim)
                 return err
+        else:
+            # Reserve a generated code too, so insert cannot collide.
+            for _ in range(5):
+                code = new_code()
+                if not validate_requested_code(
+                    code, owner=upload_id, reserve_ttl=SINGLE_SHOT_RESERVE_TTL
+                ):
+                    meta = dict(meta, code=code)
+                    break
+            else:
+                _release_claim(claim)
+                return jsonify({"error": "code_taken"}), 409
         result = _store_and_insert(
             tmp_path,
             code,
@@ -559,26 +886,33 @@ def upload_complete():
             meta["ip_hash"],
             max_downloads=meta.get("max_downloads", 0),
         )
-        return jsonify(result)
     except CodeTakenError:
+        _release_claim(claim)
         return jsonify({"error": "code_taken"}), 409
     except StorageError as e:
+        _release_claim(claim)
         return storage_error_response(e)
+    except Exception:
+        _release_claim(claim)
+        raise
     finally:
         if os.path.exists(tmp_path):
             try:
                 os.remove(tmp_path)
             except OSError:
                 pass
-        shutil.rmtree(sdir, ignore_errors=True)
+    _finish_session(sdir, meta, upload_id, result)
+    return jsonify(result)
 
 
 @public_bp.route("/api/upload/abort", methods=["POST"])
 def upload_abort():
-    data = request.get_json(silent=True) or {}
-    sdir = _session_dir(data.get("upload_id", ""))
-    if sdir:
-        shutil.rmtree(sdir, ignore_errors=True)
+    data, err = _json_data()
+    if err:
+        return err
+    err = _abort_session_dir(_session_dir(data.get("upload_id", "")))
+    if err:
+        return err
     return jsonify({"ok": True})
 
 
@@ -586,7 +920,9 @@ def upload_abort():
 @public_bp.route("/api/upload/v3/init", methods=["POST"])
 def upload_v3_init():
     """Chunked per-file streaming E2EE upload for local/WebDAV/FTP/SFTP (no 500MB cap)."""
-    data = request.get_json(silent=True) or {}
+    data, err = _json_data()
+    if err:
+        return err
     expires_in = strict_int(data.get("expires_in", 86400))
     raw_sizes = data.get("sizes")
     raw_parts = data.get("parts")
@@ -611,54 +947,65 @@ def upload_v3_init():
     cver = crypto_version(data.get("crypto_ver", 4), default=4)
     if cver is None or cver == 0:
         return jsonify({"error": "bad_crypto_ver"}), 400
-    requested_code = (data.get("code") or "").strip().upper() if isinstance(data.get("code"), str) else ""
-    if data.get("code") and not requested_code:
-        return jsonify({"error": "bad_code"}), 400
-    if requested_code and (
-        len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code)
-    ):
-        return jsonify({"error": "bad_code"}), 400
-    err = turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
+    requested_code, err = _requested_code(data)
     if err:
         return err
-    if requested_code:
-        err = validate_requested_code(requested_code)
-        if err:
-            return err
+    burn = _parse_burn(data.get("burn"))
+    if burn is None:
+        return jsonify({"error": "bad_burn"}), 400
+    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
+    if max_downloads is None:
+        return jsonify({"error": "bad_max_downloads"}), 400
+    err = turnstile_error(_str_field(data, "cf_turnstile_response"), _str_field(data, "upload_ticket"))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     err = limits_error("file", total, ip_hash)
     if err:
         return err
-    burn = 1 if data.get("burn") else 0
-    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
     upload_id = secrets.token_hex(8)
+    if requested_code:
+        err = validate_requested_code(
+            requested_code, owner=upload_id, reserve_ttl=RESERVE_TTL_SECONDS
+        )
+        if err:
+            return err
     sdir = _session_dir(upload_id, prefix="up3-")
-    os.makedirs(sdir, exist_ok=True)
-    meta = {
-        "type": "chunked3",
-        "code": requested_code,
-        "expires_in": expires_in,
-        "burn": burn,
-        "max_downloads": max_downloads,
-        "kdf": kdf,
-        "crypto_ver": cver,
-        "sizes": sizes,
-        "parts": part_counts,
-        "total_size": total,
-        "ip_hash": ip_hash,
-        "created": int(time.time()),
-    }
-    with open(os.path.join(sdir, "meta.json"), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh)
+    try:
+        os.makedirs(sdir, exist_ok=True)
+        meta = {
+            "type": "chunked3",
+            "code": requested_code,
+            "code_requested": bool(requested_code),
+            "expires_in": expires_in,
+            "burn": burn,
+            "max_downloads": max_downloads,
+            "kdf": kdf,
+            "crypto_ver": cver,
+            "sizes": sizes,
+            "parts": part_counts,
+            "total_size": total,
+            "ip_hash": ip_hash,
+            "created": int(time.time()),
+        }
+        _write_json_atomic(os.path.join(sdir, "meta.json"), meta)
+    except OSError:
+        if requested_code:
+            release_code_reservation(requested_code, owner=upload_id)
+        return jsonify({"error": "storage_error"}), 502
     return jsonify({"upload_id": upload_id, "upload_ticket": issue_upload_ticket()})
 
 
 @public_bp.route("/api/upload/v3/part", methods=["POST"])
 def upload_v3_part():
+    if _part_body_too_large():
+        return jsonify({"error": "chunk_too_large"}), 413
     upload_id = request.form.get("upload_id", "")
     sdir, meta = _load_session(upload_id, prefix="up3-")
     if meta is None or session_type(meta) != "chunked3":
         return jsonify({"error": "no_session"}), 404
+    if os.path.exists(_session_claim_path(sdir)):
+        return jsonify({"error": "complete_in_progress"}), 409
     fi = strict_int(request.form.get("file_index", "-1"))
     pi = strict_int(request.form.get("part_index", "-1"))
     if fi is None or pi is None:
@@ -668,24 +1015,18 @@ def upload_v3_part():
     chunk = request.files.get("chunk")
     if chunk is None:
         return jsonify({"error": "missing_chunk"}), 400
+    err = _renew_reservation(meta, upload_id)
+    if err:
+        return err
     part_path = os.path.join(sdir, f"f{fi:03d}-p{pi:05d}")
-    size = 0
     try:
-        with open(part_path, "wb") as out:
-            while True:
-                buf = chunk.stream.read(1024 * 256)
-                if not buf:
-                    break
-                size += len(buf)
-                if size > UPLOAD_CHUNK_MAX:
-                    out.close()
-                    os.remove(part_path)
-                    return jsonify({"error": "chunk_too_large"}), 413
-                out.write(buf)
+        size = _write_part_atomic(part_path, chunk.stream)
+        if size < 0:
+            return jsonify({"error": "chunk_too_large"}), 413
         # Guard disk usage against oversized aggregate parts
         received = 0
         for name in os.listdir(sdir):
-            if name.startswith("f"):
+            if name.startswith("f") and ".tmp-" not in name:
                 try:
                     received += os.path.getsize(os.path.join(sdir, name))
                 except OSError:
@@ -693,41 +1034,73 @@ def upload_v3_part():
     except FileNotFoundError:
         return jsonify({"error": "no_session"}), 404
     if received > meta["total_size"]:
-        shutil.rmtree(sdir, ignore_errors=True)
+        if not os.path.exists(_session_claim_path(sdir)):
+            if meta.get("code"):
+                release_code_reservation(meta["code"], owner=upload_id)
+            shutil.rmtree(sdir, ignore_errors=True)
         return jsonify({"error": "too_large"}), 413
     return jsonify({"ok": True})
 
 
 @public_bp.route("/api/upload/v3/complete", methods=["POST"])
 def upload_v3_complete():
-    data = request.get_json(silent=True) or {}
+    data, err = _json_data()
+    if err:
+        return err
     upload_id = data.get("upload_id", "")
+    sdir = _session_dir(upload_id, prefix="up3-")
+    if sdir:
+        result = _read_result(_session_result_path(sdir))
+        if result is not None:
+            return jsonify(result)
     sdir, meta = _load_session(upload_id, prefix="up3-")
     if meta is None or session_type(meta) != "chunked3":
         return jsonify({"error": "no_session"}), 404
+    if not _try_claim(_session_claim_path(sdir)):
+        result = _read_result(_session_result_path(sdir))
+        if result is not None:
+            return jsonify(result)
+        return jsonify({"error": "complete_in_progress"}), 409
+    claim = _session_claim_path(sdir)
+    try:
+        os.utime(sdir, None)
+    except OSError:
+        pass
 
-    # Verify all parts exist first
+    # Verify all parts exist first (session kept for retry, M4)
     for fi, pc in enumerate(meta["parts"]):
         for pi in range(pc):
             if not os.path.exists(os.path.join(sdir, f"f{fi:03d}-p{pi:05d}")):
+                _release_claim(claim)
                 return jsonify({"error": "missing_parts"}), 400
 
     backend = get_setting("default_backend")
     if backend not in BACKENDS:
         backend = "local"
-    code = meta["code"] or new_code()
-    if meta["code"]:
-        err = validate_requested_code(meta["code"])
+    code = meta["code"]
+    if code:
+        err = _renew_reservation(meta, upload_id)
         if err:
-            shutil.rmtree(sdir, ignore_errors=True)
+            _release_claim(claim)
             return err
+    else:
+        for _ in range(5):
+            code = new_code()
+            if not validate_requested_code(
+                code, owner=upload_id, reserve_ttl=SINGLE_SHOT_RESERVE_TTL
+            ):
+                meta = dict(meta, code=code)
+                break
+        else:
+            _release_claim(claim)
+            return jsonify({"error": "code_taken"}), 409
 
     err = limits_error(
         "file", meta["total_size"], meta["ip_hash"],
-        already_on_disk=meta["total_size"], exclude_inflight=1,
+        already_on_disk=meta["total_size"], exclude_session_id=upload_id,
     )
     if err:
-        shutil.rmtree(sdir, ignore_errors=True)
+        _release_claim(claim)
         return err
 
     saved_files = []
@@ -746,10 +1119,6 @@ def upload_v3_complete():
                                     break
                                 written += len(buf)
                                 out.write(buf)
-                        try:
-                            os.remove(p)
-                        except OSError:
-                            pass
                 if written != expected_sz:
                     raise ValueError("size_mismatch")
                 key = storage_save(
@@ -766,6 +1135,8 @@ def upload_v3_complete():
         now = int(time.time())
         manifest = json.dumps(saved_files)
         max_dl = _parse_max_downloads(meta.get("max_downloads", 0), meta["burn"])
+        if max_dl is None:
+            raise ValueError("bad_max_downloads")
         with db() as conn:
             conn.execute(
                 "INSERT INTO items "
@@ -788,50 +1159,62 @@ def upload_v3_complete():
                     meta.get("crypto_ver", 4),
                 ),
             )
-        emit_webhook_event(
-            "share.created",
-            {
-                "code": code,
-                "kind": "file",
-                "size": meta["total_size"],
-                "file_count": len(saved_files),
-                "expires_at": now + meta["expires_in"],
-                "encrypted": True,
-                "burn": bool(meta["burn"]),
-                "max_downloads": max_dl,
-            },
-        )
-        return jsonify(
-            {
-                "code": code,
-                "expires_at": now + meta["expires_in"],
-                "size": meta["total_size"],
-                "backend": backend,
-                "max_downloads": max_dl,
-            }
-        )
     except sqlite3.IntegrityError:
+        # Own freshly-saved objects only (claim excludes a concurrent
+        # winner sharing them); parts are kept so complete can retry.
         for sf in saved_files:
             storage_delete(backend, sf["key"])
+        _release_claim(claim)
         return jsonify({"error": "code_taken"}), 409
     except ValueError:
         for sf in saved_files:
             storage_delete(backend, sf["key"])
+        _release_claim(claim)
         return jsonify({"error": "size_mismatch"}), 400
     except StorageError as e:
         for sf in saved_files:
             storage_delete(backend, sf["key"])
+        _release_claim(claim)
         return storage_error_response(e)
-    finally:
-        shutil.rmtree(sdir, ignore_errors=True)
+    except Exception:
+        for sf in saved_files:
+            storage_delete(backend, sf["key"])
+        _release_claim(claim)
+        raise
+    emit_webhook_event(
+        "share.created",
+        {
+            "code": code,
+            "kind": "file",
+            "size": meta["total_size"],
+            "file_count": len(saved_files),
+            "expires_at": now + meta["expires_in"],
+            "encrypted": True,
+            "burn": bool(meta["burn"]),
+            "max_downloads": max_dl,
+        },
+    )
+    result = {
+        "code": code,
+        "expires_at": now + meta["expires_in"],
+        "size": meta["total_size"],
+        "backend": backend,
+        "max_downloads": max_dl,
+    }
+    _finish_session(sdir, meta, upload_id, result)
+    return jsonify(result)
 
 
 @public_bp.route("/api/upload/v3/abort", methods=["POST"])
 def upload_v3_abort():
-    data = request.get_json(silent=True) or {}
-    sdir = _session_dir(data.get("upload_id", ""), prefix="up3-")
-    if sdir:
-        shutil.rmtree(sdir, ignore_errors=True)
+    data, err = _json_data()
+    if err:
+        return err
+    err = _abort_session_dir(
+        _session_dir(data.get("upload_id", ""), prefix="up3-"), prefix="up3-"
+    )
+    if err:
+        return err
     return jsonify({"ok": True})
 
 
@@ -863,6 +1246,60 @@ def remove_meta(mpath):
         os.remove(mpath)
     except OSError:
         pass
+
+
+def _direct_claim_path(mpath):
+    return mpath + ".claimed"
+
+
+def _direct_result_path(mpath):
+    return mpath + ".result"
+
+
+def _direct_result(session_id):
+    mpath = direct_meta_path(session_id)
+    if not mpath:
+        return None
+    return _read_result(_direct_result_path(mpath))
+
+
+def _finish_direct(mpath, meta, session_id, result):
+    """Success path (M4/M5): keep an idempotent result tombstone until
+    cleanup, drop the session meta, release claim and reservation.
+    The uploaded object now belongs to the item and is never deleted
+    by a duplicate complete/abort."""
+    try:
+        _write_json_atomic(_direct_result_path(mpath), result)
+    except OSError:
+        pass
+    remove_meta(mpath)
+    _release_claim(_direct_claim_path(mpath))
+    if meta.get("code"):
+        release_code_reservation(meta["code"], owner=session_id)
+
+
+def _claim_direct(session_id, expect_type):
+    """Load+claim a direct session for complete (M4). Returns
+    (mpath, meta, error_response). A concurrent loser gets 409 (or the
+    idempotent result) and must not touch the shared object."""
+    result = _direct_result(session_id)
+    if result is not None:
+        return None, None, jsonify(result)
+    mpath, meta = load_direct_session(session_id, expect_type)
+    if meta is None:
+        return None, None, (jsonify({"error": "no_session"}), 404)
+    if meta == "bad_type":
+        return None, None, (jsonify({"error": "bad_session"}), 400)
+    if not _try_claim(_direct_claim_path(mpath)):
+        result = _direct_result(session_id)
+        if result is not None:
+            return None, None, jsonify(result)
+        return None, None, (jsonify({"error": "complete_in_progress"}), 409)
+    try:
+        os.utime(mpath, None)
+    except OSError:
+        pass
+    return mpath, meta, None
 
 
 def abort_multipart(cfg, key, upload_id):
@@ -933,12 +1370,14 @@ def _repoint_item_key(code, old_key, new_key):
 
 @public_bp.route("/api/upload/direct/init", methods=["POST"])
 def upload_direct_init():
+    data, err = _json_data()
+    if err:
+        return err
     if get_setting("default_backend") != "s3":
         return jsonify({"direct": False})
     cfg = s3_cfg()
     if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
         return jsonify({"direct": False})
-    data = request.get_json(silent=True) or {}
     kind = data.get("kind", "")
     if kind not in ("file", "text"):
         return jsonify({"error": "bad_kind"}), 400
@@ -948,35 +1387,45 @@ def upload_direct_init():
         return jsonify({"error": "bad_params"}), 400
     if expires_in not in EXPIRY_OPTIONS or total_size <= 0:
         return jsonify({"error": "bad_params"}), 400
-    if kind == "file" and total_size > effective_single_bytes() + 16 * 1024 * 1024 \
-            and total_size > effective_max_bytes():
+    # M6: single-file cap on its own (was ANDed with the total cap).
+    if kind == "file" and total_size > effective_single_bytes() + 16 * 1024 * 1024:
         return jsonify({"error": "too_large"}), 413
     kdf = kdf_version(data.get("kdf"))
     if kdf is None:
         return jsonify({"error": "bad_kdf"}), 400
-    requested_code = (data.get("code") or "").strip().upper() if isinstance(data.get("code"), str) else ""
-    if data.get("code") and not requested_code:
-        return jsonify({"error": "bad_code"}), 400
-    if requested_code and (
-        len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code)
-    ):
-        return jsonify({"error": "bad_code"}), 400
-    err = turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
+    requested_code, err = _requested_code(data)
     if err:
         return err
-    if requested_code:
-        err = validate_requested_code(requested_code)
-        if err:
-            return err
+    burn = _parse_burn(data.get("burn"))
+    if burn is None:
+        return jsonify({"error": "bad_burn"}), 400
+    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
+    if max_downloads is None:
+        return jsonify({"error": "bad_max_downloads"}), 400
+    err = turnstile_error(_str_field(data, "cf_turnstile_response"), _str_field(data, "upload_ticket"))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     err = limits_error(kind, total_size, ip_hash, spool=False)
     if err:
         return err
-    burn = 1 if data.get("burn") else 0
-    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
-    code = requested_code or new_code()
-    key = s3_object_key(cfg, code)
     session_id = secrets.token_hex(8)
+    # M5: reserve the code (requested or generated) for this session
+    # before handing out presigned URLs, so it cannot be sniped while
+    # the client uploads directly to S3.
+    code = requested_code
+    for _ in range(5):
+        if not code:
+            code = new_code()
+        err = validate_requested_code(code, owner=session_id, reserve_ttl=RESERVE_TTL_SECONDS)
+        if not err:
+            break
+        if requested_code:
+            return err
+        code = ""
+    else:
+        return jsonify({"error": "code_taken"}), 409
+    key = s3_object_key(cfg, code)
     no_store = bool(burn) or kind == "text"
     try:
         if total_size <= S3_MULTIPART_THRESHOLD:
@@ -985,13 +1434,13 @@ def upload_direct_init():
                 object_cache_control="no-store" if no_store else None,
             )
             meta = {
-                "type": "direct", "code": code, "key": key, "kind": kind,
+                "type": "direct", "code": code, "code_requested": bool(requested_code),
+                "key": key, "kind": kind,
                 "total_size": total_size, "expires_in": expires_in, "burn": burn,
                 "max_downloads": max_downloads, "kdf": kdf, "ip_hash": ip_hash,
                 "multipart": False, "s3_upload_id": "", "created": int(time.time()),
             }
-            with open(direct_meta_path(session_id), "w", encoding="utf-8") as fh:
-                json.dump(meta, fh)
+            _write_json_atomic(direct_meta_path(session_id), meta)
             out = {
                 "direct": True, "session_id": session_id,
                 "upload_ticket": issue_upload_ticket(), "multipart": False, "url": put_url,
@@ -1007,6 +1456,7 @@ def upload_direct_init():
         )
         m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
         if not m:
+            release_code_reservation(code, owner=session_id)
             return jsonify({"direct": False})
         s3_uid = m.group(1).decode()
         urls = [
@@ -1018,34 +1468,38 @@ def upload_direct_init():
             for i in range(1, num_parts + 1)
         ]
         meta = {
-            "type": "direct", "code": code, "key": key, "kind": kind,
+            "type": "direct", "code": code, "code_requested": bool(requested_code),
+            "key": key, "kind": kind,
             "total_size": total_size, "expires_in": expires_in, "burn": burn,
             "max_downloads": max_downloads, "kdf": kdf, "ip_hash": ip_hash,
             "multipart": True, "s3_upload_id": s3_uid, "num_parts": num_parts,
             "part_size": part_size, "created": int(time.time()),
         }
-        with open(direct_meta_path(session_id), "w", encoding="utf-8") as fh:
-            json.dump(meta, fh)
+        _write_json_atomic(direct_meta_path(session_id), meta)
         return jsonify({
             "direct": True, "session_id": session_id,
             "upload_ticket": issue_upload_ticket(), "multipart": True,
             "part_size": part_size, "urls": urls,
         })
-    except StorageError as e:
+    except (StorageError, OSError) as e:
         _log.warning("direct init storage error: %s", e)
+        release_code_reservation(code, owner=session_id)
         return jsonify({"direct": False})
 
 
 @public_bp.route("/api/upload/direct/complete", methods=["POST"])
 def upload_direct_complete():
-    data = request.get_json(silent=True) or {}
-    mpath, meta = load_direct_session(data.get("session_id", ""), "direct")
-    if meta is None:
-        return jsonify({"error": "no_session"}), 404
-    if meta == "bad_type":
-        return jsonify({"error": "bad_session"}), 400
+    data, err = _json_data()
+    if err:
+        return err
+    session_id = data.get("session_id", "")
+    # M4: atomic claim; a concurrent loser gets 409/idempotent result
+    # and never deletes the winner's (shared) object.
+    mpath, meta, err = _claim_direct(session_id, "direct")
+    if err:
+        return err
+    claim = _direct_claim_path(mpath)
     cfg = s3_cfg()
-    completed = False
     started = time.time()
     _complete_t0 = time.monotonic()
     _mp_ms = 0
@@ -1053,110 +1507,150 @@ def upload_direct_complete():
     try:
         if meta["multipart"]:
             _t = time.monotonic()
-            err = complete_multipart(
-                cfg, meta["key"], meta["s3_upload_id"], data.get("etags"), meta.get("num_parts")
-            )
+            try:
+                err = complete_multipart(
+                    cfg, meta["key"], meta["s3_upload_id"], data.get("etags"), meta.get("num_parts")
+                )
+            except (StorageError, FileNotFoundError):
+                # A previous complete attempt may already have finished
+                # the multipart upload; if the object is there with the
+                # right size, proceed instead of failing the retry.
+                try:
+                    actual_size, _etag = s3_head(cfg, meta["key"])
+                except (StorageError, FileNotFoundError):
+                    raise
+                if actual_size != meta["total_size"]:
+                    raise
+                err = None
             _mp_ms = int((time.monotonic() - _t) * 1000)
             if err:
+                _release_claim(claim)
                 return err  # session kept: client may retry with fixed etags
-        completed = True
         _t = time.monotonic()
         actual_size, _etag = s3_head(cfg, meta["key"])
         _head_ms = int((time.monotonic() - _t) * 1000)
         if actual_size != meta["total_size"]:
-            storage_delete("s3", meta["key"])
-            remove_meta(mpath)
+            # Keep session+object: the client may re-PUT via its
+            # presigned URL and complete again (M4/M5 data preservation).
+            _release_claim(claim)
             return jsonify({"error": "size_mismatch"}), 400
         err = limits_error(
-            meta["kind"], actual_size, meta["ip_hash"], spool=False, exclude_inflight=1
+            meta["kind"], actual_size, meta["ip_hash"], spool=False,
+            exclude_session_id=session_id,
         )
         if err:
-            storage_delete("s3", meta["key"])
-            remove_meta(mpath)
+            _release_claim(claim)
             return err
-        err = validate_requested_code(meta["code"])
+        err = _renew_reservation(meta, session_id)
         if err:
-            storage_delete("s3", meta["key"])
-            remove_meta(mpath)
+            _release_claim(claim)
             return err
         code = meta["code"]
         old_key = meta["key"]
         now = int(time.time())
         max_dl = _parse_max_downloads(meta.get("max_downloads", 0), meta["burn"])
-        try:
-            with db() as conn:
-                conn.execute(
-                    "INSERT INTO items "
-                    "(code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf, encrypted, max_downloads)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (code, meta["kind"], actual_size, now, now + meta["expires_in"],
-                     meta["burn"], "s3", old_key, meta["ip_hash"], meta["kdf"], 1, max_dl),
-                )
-        except Exception:
-            storage_delete("s3", old_key)
-            raise
-        # Rotate off the presigned-PUT key AFTER insert (async callback
-        # repoints the row); large objects rotate in background so the
-        # code is issued without waiting on a server-side copy.
-        _t0 = time.monotonic()
+        if max_dl is None:
+            _release_claim(claim)
+            return jsonify({"error": "bad_max_downloads"}), 400
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO items "
+                "(code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf, encrypted, max_downloads)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (code, meta["kind"], actual_size, now, now + meta["expires_in"],
+                 meta["burn"], "s3", old_key, meta["ip_hash"], meta["kdf"], 1, max_dl),
+            )
+    except sqlite3.IntegrityError:
+        # Code taken despite reservation (expired + sniped). Do NOT
+        # delete the object: it is this session's upload, kept for a
+        # possible retry; a concurrent winner's object is a different
+        # key and is never touched here (M4).
+        _release_claim(claim)
+        return jsonify({"error": "code_taken"}), 409
+    except (StorageError, FileNotFoundError) as e:
+        _release_claim(claim)
+        return storage_error_response(e)
+    except Exception:
+        _release_claim(claim)
+        raise
+    # Rotate off the presigned-PUT key AFTER insert (async callback
+    # repoints the row); large objects rotate in background so the
+    # code is issued without waiting on a server-side copy.
+    _t0 = time.monotonic()
+    try:
         final_key = rotate_key_async(
             cfg, old_key, actual_size,
             no_store=bool(meta.get("burn")) or meta["kind"] == "text",
             on_rotated=lambda nk, c=code, ok=old_key: _repoint_item_key(c, ok, nk),
             multipart=bool(meta.get("multipart")),
         )
-        _log.info("direct complete size=%d parts=%s multipart_complete_ms=%d "
-                  "head_ms=%d rotate_ms=%d total_ms=%d",
-                  actual_size, meta.get("num_parts") or 1, _mp_ms, _head_ms,
-                  int((time.monotonic() - _t0) * 1000),
-                  int((time.monotonic() - _complete_t0) * 1000))
-        if final_key != old_key:
-            _repoint_item_key(code, old_key, final_key)
-        emit_webhook_event("share.created", {
-            "code": code, "kind": meta["kind"], "size": actual_size,
-            "expires_at": now + meta["expires_in"], "encrypted": True,
-            "burn": bool(meta["burn"]), "max_downloads": max_dl,
-        })
-        remove_meta(mpath)
-        _log.info("direct complete done size=%d elapsed=%.2fs", actual_size, time.time() - started)
-        return jsonify({
-            "code": code, "expires_at": now + meta["expires_in"],
-            "size": actual_size, "backend": "s3", "max_downloads": max_dl,
-        })
-    except sqlite3.IntegrityError:
-        storage_delete("s3", meta["key"])
-        remove_meta(mpath)
-        return jsonify({"error": "code_taken"}), 409
-    except (StorageError, FileNotFoundError) as e:
-        if completed:
-            storage_delete("s3", meta["key"])
-        else:
-            abort_multipart(cfg, meta["key"], meta.get("s3_upload_id"))
-        remove_meta(mpath)
-        return storage_error_response(e)
+    except Exception as e:
+        # Item already inserted pointing at old_key; rotation failure
+        # must not fail the complete or strand the claim.
+        _log.warning("direct complete rotate failed for %s: %s", code, e)
+        final_key = old_key
+    _log.info("direct complete size=%d parts=%s multipart_complete_ms=%d "
+              "head_ms=%d rotate_ms=%d total_ms=%d",
+              actual_size, meta.get("num_parts") or 1, _mp_ms, _head_ms,
+              int((time.monotonic() - _t0) * 1000),
+              int((time.monotonic() - _complete_t0) * 1000))
+    if final_key != old_key:
+        _repoint_item_key(code, old_key, final_key)
+    emit_webhook_event("share.created", {
+        "code": code, "kind": meta["kind"], "size": actual_size,
+        "expires_at": now + meta["expires_in"], "encrypted": True,
+        "burn": bool(meta["burn"]), "max_downloads": max_dl,
+    })
+    result = {
+        "code": code, "expires_at": now + meta["expires_in"],
+        "size": actual_size, "backend": "s3", "max_downloads": max_dl,
+    }
+    _finish_direct(mpath, meta, session_id, result)
+    _log.info("direct complete done size=%d elapsed=%.2fs", actual_size, time.time() - started)
+    return jsonify(result)
 
 
 @public_bp.route("/api/upload/direct/abort", methods=["POST"])
 def upload_direct_abort():
-    data = request.get_json(silent=True) or {}
-    mpath, meta = load_direct_session(data.get("session_id", ""), "direct")
+    data, err = _json_data()
+    if err:
+        return err
+    session_id = data.get("session_id", "")
+    mpath = direct_meta_path(session_id)
+    if mpath and _read_result(_direct_result_path(mpath)) is not None:
+        # Already completed: abort only clears the tombstone, never
+        # the live item's object.
+        remove_meta(mpath)
+        try:
+            os.remove(_direct_result_path(mpath))
+        except OSError:
+            pass
+        return jsonify({"ok": True})
+    mpath, meta = load_direct_session(session_id, "direct")
     if isinstance(meta, dict):
+        if not _try_claim(_direct_claim_path(mpath)):
+            return jsonify({"error": "complete_in_progress"}), 409
         cfg = s3_cfg()
         if meta.get("multipart"):
             abort_multipart(cfg, meta["key"], meta.get("s3_upload_id"))
         storage_delete("s3", meta["key"])
+        if meta.get("code"):
+            release_code_reservation(meta["code"], owner=session_id)
         remove_meta(mpath)
+        _release_claim(_direct_claim_path(mpath))
     return jsonify({"ok": True})
 
 
 @public_bp.route("/api/upload/direct3/init", methods=["POST"])
 def upload_direct3_init():
+    data, err = _json_data()
+    if err:
+        return err
     if get_setting("default_backend") != "s3":
         return jsonify({"direct": False})
     cfg = s3_cfg()
     if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
         return jsonify({"direct": False})
-    data = request.get_json(silent=True) or {}
     expires_in = strict_int(data.get("expires_in", 86400))
     raw_sizes = data.get("sizes")
     if expires_in is None or not isinstance(raw_sizes, list):
@@ -1175,28 +1669,36 @@ def upload_direct3_init():
     cver = crypto_version(data.get("crypto_ver", 3), default=3)
     if cver is None or cver == 0:
         return jsonify({"error": "bad_crypto_ver"}), 400
-    requested_code = (data.get("code") or "").strip().upper() if isinstance(data.get("code"), str) else ""
-    if data.get("code") and not requested_code:
-        return jsonify({"error": "bad_code"}), 400
-    if requested_code and (
-        len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code)
-    ):
-        return jsonify({"error": "bad_code"}), 400
-    err = turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
+    requested_code, err = _requested_code(data)
     if err:
         return err
-    if requested_code:
-        err = validate_requested_code(requested_code)
-        if err:
-            return err
+    burn = _parse_burn(data.get("burn"))
+    if burn is None:
+        return jsonify({"error": "bad_burn"}), 400
+    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
+    if max_downloads is None:
+        return jsonify({"error": "bad_max_downloads"}), 400
+    err = turnstile_error(_str_field(data, "cf_turnstile_response"), _str_field(data, "upload_ticket"))
+    if err:
+        return err
     ip_hash = client_ip_hash()
     err = limits_error("file", total, ip_hash, spool=False)
     if err:
         return err
-    burn = 1 if data.get("burn") else 0
-    max_downloads = _parse_max_downloads(data.get("max_downloads"), burn)
-    code = requested_code or new_code()
     session_id = secrets.token_hex(8)
+    # M5: reserve requested/generated code for this session at init.
+    code = requested_code
+    for _ in range(5):
+        if not code:
+            code = new_code()
+        err = validate_requested_code(code, owner=session_id, reserve_ttl=RESERVE_TTL_SECONDS)
+        if not err:
+            break
+        if requested_code:
+            return err
+        code = ""
+    else:
+        return jsonify({"error": "code_taken"}), 409
     files_meta = []
     out_files = []
     try:
@@ -1243,15 +1745,20 @@ def upload_direct3_init():
         for fm in files_meta:
             if fm["multipart"]:
                 abort_multipart(cfg, fm["key"], fm["s3_upload_id"])
+        release_code_reservation(code, owner=session_id)
         return jsonify({"direct": False})
     meta = {
-        "type": "direct3", "code": code, "kind": "file", "total_size": total,
+        "type": "direct3", "code": code, "code_requested": bool(requested_code),
+        "kind": "file", "total_size": total,
         "expires_in": expires_in, "burn": burn, "max_downloads": max_downloads,
         "kdf": kdf, "crypto_ver": cver, "ip_hash": ip_hash, "files": files_meta,
         "created": int(time.time()), "v3": True,
     }
-    with open(direct_meta_path(session_id), "w", encoding="utf-8") as fh:
-        json.dump(meta, fh)
+    try:
+        _write_json_atomic(direct_meta_path(session_id), meta)
+    except OSError:
+        release_code_reservation(code, owner=session_id)
+        return jsonify({"direct": False})
     return jsonify({
         "direct": True, "session_id": session_id,
         "upload_ticket": issue_upload_ticket(), "files": out_files,
@@ -1260,127 +1767,208 @@ def upload_direct3_init():
 
 @public_bp.route("/api/upload/direct3/complete", methods=["POST"])
 def upload_direct3_complete():
-    data = request.get_json(silent=True) or {}
-    mpath, meta = load_direct_session(data.get("session_id", ""), "direct3")
-    if meta is None:
-        return jsonify({"error": "no_session"}), 404
-    if meta == "bad_type":
-        return jsonify({"error": "bad_session"}), 400
+    data, err = _json_data()
+    if err:
+        return err
+    session_id = data.get("session_id", "")
+    mpath, meta, err = _claim_direct(session_id, "direct3")
+    if err:
+        return err
+    claim = _direct_claim_path(mpath)
     cfg = s3_cfg()
     etags_all = data.get("etags") or []
-    completed_keys = []
     started = time.time()
     try:
         for idx, fm in enumerate(meta["files"]):
             if fm["multipart"]:
                 etags = etags_all[idx] if isinstance(etags_all, list) and idx < len(etags_all) else []
-                err = complete_multipart(cfg, fm["key"], fm["s3_upload_id"], etags, fm["num_parts"])
+                try:
+                    err = complete_multipart(cfg, fm["key"], fm["s3_upload_id"], etags, fm["num_parts"])
+                except (StorageError, FileNotFoundError):
+                    # Already completed by a previous attempt? Proceed
+                    # if the object is present with the right size.
+                    try:
+                        actual, _etag = s3_head(cfg, fm["key"])
+                    except (StorageError, FileNotFoundError):
+                        raise
+                    if actual != fm["size"]:
+                        raise
+                    err = None
                 if err:
-                    if completed_keys:
-                        for k in completed_keys:
-                            storage_delete("s3", k)
-                        for rest in meta["files"]:
-                            if rest["multipart"]:
-                                abort_multipart(cfg, rest["key"], rest["s3_upload_id"])
-                        remove_meta(mpath)
+                    # Keep the whole session (incl. already-completed
+                    # files) so the client can retry with fixed etags.
+                    _release_claim(claim)
                     return err
-            completed_keys.append(fm["key"])
             actual, _etag = s3_head(cfg, fm["key"])
             if actual != fm["size"]:
-                raise StorageError("size_mismatch")
+                _release_claim(claim)
+                return jsonify({"error": "size_mismatch"}), 400
         err = limits_error(
-            "file", meta["total_size"], meta["ip_hash"], spool=False, exclude_inflight=1
+            "file", meta["total_size"], meta["ip_hash"], spool=False,
+            exclude_session_id=session_id,
         )
         if err:
-            for fm in meta["files"]:
-                storage_delete("s3", fm["key"])
-            remove_meta(mpath)
+            _release_claim(claim)
             return err
-        err = validate_requested_code(meta["code"])
+        err = _renew_reservation(meta, session_id)
         if err:
-            for fm in meta["files"]:
-                storage_delete("s3", fm["key"])
-            remove_meta(mpath)
+            _release_claim(claim)
             return err
         code = meta["code"]
         now = int(time.time())
         max_dl = _parse_max_downloads(meta.get("max_downloads", 0), meta["burn"])
+        if max_dl is None:
+            _release_claim(claim)
+            return jsonify({"error": "bad_max_downloads"}), 400
         manifest = json.dumps([{"key": fm["key"], "size": fm["size"]} for fm in meta["files"]])
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO items "
+                "(code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf, files, encrypted, max_downloads, crypto_ver)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (code, "file", meta["total_size"], now, now + meta["expires_in"],
+                 meta["burn"], "s3", meta["files"][0]["key"], meta["ip_hash"],
+                 meta["kdf"], manifest, 1, max_dl, meta.get("crypto_ver", 3)),
+            )
+    except sqlite3.IntegrityError:
+        # Never delete the session's objects on a code conflict (M4):
+        # they are kept for a possible retry, and a concurrent
+        # winner's keys are different objects entirely.
+        _release_claim(claim)
+        return jsonify({"error": "code_taken"}), 409
+    except (StorageError, FileNotFoundError) as e:
+        _release_claim(claim)
+        return storage_error_response(e)
+    except Exception:
+        _release_claim(claim)
+        raise
+    for fm in meta["files"]:
+        old_key = fm["key"]
         try:
-            with db() as conn:
-                conn.execute(
-                    "INSERT INTO items "
-                    "(code, kind, size, created, expires, burn, backend, storage_key, ip_hash, kdf, files, encrypted, max_downloads, crypto_ver)"
-                    " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                    (code, "file", meta["total_size"], now, now + meta["expires_in"],
-                     meta["burn"], "s3", meta["files"][0]["key"], meta["ip_hash"],
-                     meta["kdf"], manifest, 1, max_dl, meta.get("crypto_ver", 3)),
-                )
-        except Exception:
-            for fm in meta["files"]:
-                storage_delete("s3", fm["key"])
-            raise
-        for fm in meta["files"]:
-            old_key = fm["key"]
             new_key = rotate_key_async(
                 cfg, old_key, fm["size"], no_store=bool(meta.get("burn")),
                 on_rotated=lambda nk, c=code, ok=old_key: _repoint_item_key(c, ok, nk),
                 multipart=bool(fm.get("multipart")),
             )
-            if new_key != old_key:
-                _repoint_item_key(code, old_key, new_key)
-        emit_webhook_event("share.created", {
-            "code": code, "kind": "file", "size": meta["total_size"],
-            "file_count": len(meta["files"]), "expires_at": now + meta["expires_in"],
-            "encrypted": True, "burn": bool(meta["burn"]), "max_downloads": max_dl,
-        })
-        remove_meta(mpath)
-        _log.info("direct3 complete done size=%d files=%d elapsed=%.2fs",
-                  meta["total_size"], len(meta["files"]), time.time() - started)
-        return jsonify({
-            "code": code, "expires_at": now + meta["expires_in"],
-            "size": meta["total_size"], "backend": "s3", "max_downloads": max_dl,
-        })
-    except sqlite3.IntegrityError:
-        for fm in meta["files"]:
-            storage_delete("s3", fm["key"])
-        remove_meta(mpath)
-        return jsonify({"error": "code_taken"}), 409
-    except (StorageError, FileNotFoundError) as e:
-        for fm in meta["files"]:
-            if fm["key"] in completed_keys:
-                storage_delete("s3", fm["key"])
-            elif fm.get("multipart"):
-                abort_multipart(cfg, fm["key"], fm.get("s3_upload_id"))
-        remove_meta(mpath)
-        return storage_error_response(e)
+        except Exception as e:
+            _log.warning("direct3 complete rotate failed for %s: %s", code, e)
+            new_key = old_key
+        if new_key != old_key:
+            _repoint_item_key(code, old_key, new_key)
+    emit_webhook_event("share.created", {
+        "code": code, "kind": "file", "size": meta["total_size"],
+        "file_count": len(meta["files"]), "expires_at": now + meta["expires_in"],
+        "encrypted": True, "burn": bool(meta["burn"]), "max_downloads": max_dl,
+    })
+    result = {
+        "code": code, "expires_at": now + meta["expires_in"],
+        "size": meta["total_size"], "backend": "s3", "max_downloads": max_dl,
+    }
+    _finish_direct(mpath, meta, session_id, result)
+    _log.info("direct3 complete done size=%d files=%d elapsed=%.2fs",
+              meta["total_size"], len(meta["files"]), time.time() - started)
+    return jsonify(result)
 
 
 @public_bp.route("/api/upload/direct3/abort", methods=["POST"])
 def upload_direct3_abort():
-    data = request.get_json(silent=True) or {}
-    mpath, meta = load_direct_session(data.get("session_id", ""), "direct3")
+    data, err = _json_data()
+    if err:
+        return err
+    session_id = data.get("session_id", "")
+    mpath = direct_meta_path(session_id)
+    if mpath and _read_result(_direct_result_path(mpath)) is not None:
+        remove_meta(mpath)
+        try:
+            os.remove(_direct_result_path(mpath))
+        except OSError:
+            pass
+        return jsonify({"ok": True})
+    mpath, meta = load_direct_session(session_id, "direct3")
     if isinstance(meta, dict):
+        if not _try_claim(_direct_claim_path(mpath)):
+            return jsonify({"error": "complete_in_progress"}), 409
         cfg = s3_cfg()
         for fm in meta.get("files", []):
             if fm.get("multipart"):
                 abort_multipart(cfg, fm["key"], fm.get("s3_upload_id"))
             storage_delete("s3", fm["key"])
+        if meta.get("code"):
+            release_code_reservation(meta["code"], owner=session_id)
         remove_meta(mpath)
+        _release_claim(_direct_claim_path(mpath))
     return jsonify({"ok": True})
+
+
+def _zip_entries_checked(backend, manifest):
+    """Verify every manifest entry exists BEFORE streaming a ZIP (H4),
+    so a missing blob is an error response, not a silently truncated
+    200 archive. Returns (entries, None) or (None, error_response).
+    S3 uses HEAD; other backends probe by opening the stream and
+    pulling the first chunk (there is no generic exists API), then
+    close it -- the entry is re-opened lazily during streaming, and
+    any failure there propagates instead of being skipped."""
+    entries = []
+    for idx, entry in enumerate(manifest):
+        if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+            return None, (jsonify({"error": "not_found"}), 404)
+        name = entry.get("name") or f"file-{idx}"
+        try:
+            if backend == "s3":
+                actual = s3_head_size(s3_cfg(), entry["key"])
+                expected = entry.get("size")
+                if isinstance(expected, int) and actual != expected:
+                    return None, (jsonify({"error": "storage_error"}), 502)
+            else:
+                stream = storage_stream(backend, entry["key"])
+                try:
+                    next(iter(stream), None)
+                finally:
+                    try:
+                        stream.close()
+                    except Exception:
+                        pass
+        except FileNotFoundError:
+            return None, (jsonify({"error": "not_found"}), 404)
+        except StorageError:
+            return None, (jsonify({"error": "storage_error"}), 502)
+        entries.append((name, entry["key"]))
+    return entries, None
+
+
+def _zip_response(backend, entries, code, on_complete=None):
+    def _gen():
+        try:
+            for name, key in entries:
+                # No silent skip: a blob that vanished after the
+                # pre-check aborts the stream loudly (H4).
+                yield name, storage_stream(backend, key)
+        finally:
+            if on_complete is not None:
+                on_complete()
+
+    return Response(
+        stream_with_context(stream_zip_entries(_gen())),
+        mimetype="application/zip",
+        headers={
+            "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
 
 
 # ---- Lookup & Fetch routes ------------------------------------------------ #
 @public_bp.route("/api/item/<code>")
 def item_info(code):
     norm = code.strip().upper()
-    if pickup_blocked(norm):
+    if pickup_blocked(norm, namespace="item"):
         return jsonify({"error": "too_many_attempts"}), 429
     row = get_item(norm)
     if row == "expired":
         return jsonify({"error": "expired"}), 410
     if row is not None:
-        pickup_succeeded(norm)
+        pickup_succeeded(norm, namespace="item")
         files_list = []
         if row["files"]:
             try:
@@ -1428,7 +2016,7 @@ def item_info(code):
     if box is not None:
         if box["expires"] <= now:
             return jsonify({"error": "expired"}), 410
-        pickup_succeeded(norm)
+        pickup_succeeded(norm, namespace="collect")
         return jsonify(
             {
                 "code": box["drop_code"],
@@ -1448,13 +2036,16 @@ def item_info(code):
 
     # Check active P2P rooms
     with db() as conn:
+        # H1: fallback_code (which embeds the E2EE secret) is never
+        # selected or returned here; it is delivered only to the
+        # paired receiver via the p2p routes.
         room = conn.execute(
-            "SELECT code, files_json, total_size, state, fallback_code, created, expires "
+            "SELECT code, files_json, total_size, state, created, expires "
             "FROM p2p_rooms WHERE code = ? AND expires > ? AND state != 'closed'",
             (norm, now),
         ).fetchone()
     if room is not None:
-        pickup_succeeded(norm)
+        pickup_succeeded(norm, namespace="p2p")
         files_meta = json.loads(room["files_json"] or "[]")
         return jsonify(
             {
@@ -1464,7 +2055,6 @@ def item_info(code):
                 "files": files_meta,
                 "file_count": len(files_meta),
                 "p2p_state": room["state"],
-                "fallback_code": room["fallback_code"],
                 "created": room["created"],
                 "expires": room["expires"],
             }
@@ -1477,25 +2067,28 @@ def item_info(code):
     if inbox is not None:
         if inbox["expires"] <= now:
             return jsonify({"error": "expired"}), 410
-        pickup_succeeded(norm)
+        pickup_succeeded(norm, namespace="inbox")
         return jsonify({"code": inbox["code"], "kind": "inbox"})
 
-    pickup_failed(norm)
+    pickup_failed(norm, namespace="item")
     return jsonify({"error": "not_found"}), 404
 
 
 @public_bp.route("/api/fetch/<code>/url")
 def fetch_direct_url(code):
+    # M2: HEAD must not consume a download or mint a URL.
+    if request.method == "HEAD":
+        return jsonify({"error": "method_not_allowed"}), 405
     code = code.upper()
-    if pickup_blocked(code):
+    if pickup_blocked(code, namespace="item"):
         return jsonify({"error": "too_many_attempts"}), 429
     row = get_item(code)
     if row is None:
-        pickup_failed(code)
+        pickup_failed(code, namespace="item")
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410
-    pickup_succeeded(code)
+    pickup_succeeded(code, namespace="item")
     max_dl = int(row["max_downloads"] or 0)
     if row["burn"] or max_dl > 0 or row["backend"] != "s3" or row["files"]:
         return jsonify({"direct": False})
@@ -1523,16 +2116,19 @@ def fetch_direct_url(code):
 @public_bp.route("/api/fetch/<code>/urls")
 def fetch_direct_urls(code):
     """Return per-file download URLs for ALL backends (presigned S3 or Range-capable server stream)."""
+    # M2: HEAD must not consume burn/max_downloads or mint URLs/token.
+    if request.method == "HEAD":
+        return jsonify({"error": "method_not_allowed"}), 405
     code = code.upper()
-    if pickup_blocked(code):
+    if pickup_blocked(code, namespace="item"):
         return jsonify({"error": "too_many_attempts"}), 429
     row = get_item(code)
     if row is None:
-        pickup_failed(code)
+        pickup_failed(code, namespace="item")
         return jsonify({"error": "not_found"}), 404
-    pickup_succeeded(code)
     if row == "expired":
         return jsonify({"error": "expired"}), 410
+    pickup_succeeded(code, namespace="item")
     if not row["files"]:
         return jsonify({"direct": False})
     try:
@@ -1546,7 +2142,11 @@ def fetch_direct_urls(code):
 
     urls = []
     fallback_urls = None
-    dl_token = issue_download_token(code, ttl=ttl)
+    # M3: bind the token to this item instance, so it cannot be
+    # replayed against a different item that later reuses the code.
+    # Repeated use within the TTL for THIS item remains allowed
+    # (multi-file fetch / Range resume).
+    dl_token = issue_download_token(code, ttl=ttl, item_key=item_instance_key(row))
     if row["backend"] == "s3":
         cfg = s3_cfg()
         if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
@@ -1607,13 +2207,14 @@ def fetch_manifest_zip(code):
     """Stream plaintext multi-file parcel as a stored ZIP using the dl_token issued by /urls."""
     code = code.upper()
     dl_token = request.args.get("dl_token", "")
-    if not verify_download_token(code, dl_token):
-        return jsonify({"error": "invalid_token"}), 403
     row = get_item(code, include_burned=True)
     if row is None:
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410
+    # M3: token must belong to this item instance.
+    if not verify_download_token(code, dl_token, item_key=item_instance_key(row)):
+        return jsonify({"error": "invalid_token"}), 403
     if row["encrypted"]:
         return jsonify({"error": "encrypted_item"}), 400
     try:
@@ -1622,28 +2223,20 @@ def fetch_manifest_zip(code):
         return jsonify({"error": "not_found"}), 404
     if not manifest:
         return jsonify({"error": "not_found"}), 404
-
-    headers = {
-        "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
-        "Cache-Control": "no-store",
-        "X-Accel-Buffering": "no",
-    }
+    # H4: verify all entries exist before any ZIP bytes stream.
+    entries, err = _zip_entries_checked(row["backend"], manifest)
+    if err:
+        return err
     if request.method == "HEAD":
-        return Response(b"", mimetype="application/zip", headers=headers)
-
-    def _entries():
-        for idx, entry in enumerate(manifest):
-            name = entry.get("name") or f"file-{idx}"
-            try:
-                yield name, storage_stream(row["backend"], entry["key"])
-            except (FileNotFoundError, StorageError):
-                continue
-
-    return Response(
-        stream_with_context(stream_zip_entries(_entries())),
-        mimetype="application/zip",
-        headers=headers,
-    )
+        return Response(
+            b"", mimetype="application/zip",
+            headers={
+                "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
+                "Cache-Control": "no-store",
+                "X-Accel-Buffering": "no",
+            },
+        )
+    return _zip_response(row["backend"], entries, code)
 
 
 @public_bp.route("/api/fetch/<code>/file/<int:idx>")
@@ -1651,13 +2244,13 @@ def fetch_manifest_file(code, idx):
     """Stream individual file from a multi-file manifest with full HTTP Range support."""
     code = code.upper()
     dl_token = request.args.get("dl_token", "")
-    if not verify_download_token(code, dl_token):
-        return jsonify({"error": "invalid_token"}), 403
     row = get_item(code, include_burned=True)
     if row is None:
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410
+    if not verify_download_token(code, dl_token, item_key=item_instance_key(row)):
+        return jsonify({"error": "invalid_token"}), 403
     try:
         manifest = json.loads(row["files"] or "[]")
     except Exception:
@@ -1665,7 +2258,11 @@ def fetch_manifest_file(code, idx):
     if not (0 <= idx < len(manifest)):
         return jsonify({"error": "not_found"}), 404
     entry = manifest[idx]
-    total = int(entry["size"])
+    if not isinstance(entry, dict) or not isinstance(entry.get("key"), str):
+        return jsonify({"error": "not_found"}), 404
+    total = strict_int(entry.get("size"))
+    if total is None or total < 0:
+        return jsonify({"error": "not_found"}), 404
     return _serve_range_stream(
         row["backend"],
         entry["key"],
@@ -1678,18 +2275,20 @@ def fetch_manifest_file(code, idx):
 @public_bp.route("/api/fetch/<code>/burned", methods=["POST"])
 def fetch_burned(code):
     code = code.upper()
-    if pickup_blocked(code):
+    if pickup_blocked(code, namespace="item"):
         return jsonify({"error": "too_many_attempts"}), 429
-    data = request.get_json(silent=True) or {}
+    data, err = _json_data()
+    if err:
+        return err
     dl_token = str(data.get("dl_token") or request.args.get("dl_token") or "").strip()
-    if not verify_download_token(code, dl_token):
-        return jsonify({"error": "invalid_token"}), 403
     row = get_item(code, include_burned=True)
     if row is None:
-        pickup_failed(code)
+        pickup_failed(code, namespace="item")
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"ok": True})
+    if not verify_download_token(code, dl_token, item_key=item_instance_key(row)):
+        return jsonify({"error": "invalid_token"}), 403
     max_dl = int(row["max_downloads"] or 0)
     eff_cap = 1 if row["burn"] else max_dl
     if eff_cap > 0 and row["downloads"] >= eff_cap:
@@ -1800,22 +2399,22 @@ def _serve_range_stream(
 @public_bp.route("/api/fetch/<code>")
 def fetch(code):
     code = code.upper()
-    if pickup_blocked(code):
+    if pickup_blocked(code, namespace="item"):
         return jsonify({"error": "too_many_attempts"}), 429
     row = get_item(code)
     if row is None:
-        pickup_failed(code)
+        pickup_failed(code, namespace="item")
         return jsonify({"error": "not_found"}), 404
-    pickup_succeeded(code)
     if row == "expired":
         return jsonify({"error": "expired"}), 410
+    pickup_succeeded(code, namespace="item")
 
     total = int(row["size"])
     max_dl = int(row["max_downloads"] or 0)
     eff_cap = 1 if row["burn"] else max_dl
     is_limited = eff_cap > 0
-    range_header = request.headers.get("Range")
-    is_range_sub = bool(range_header) and not is_limited and not range_header.strip().startswith("bytes=0-")
+    # HEAD is handled inside _serve_range_stream before any consume.
+    is_range_sub = _is_range_subrequest(is_limited)
 
     def _consume():
         if is_range_sub:

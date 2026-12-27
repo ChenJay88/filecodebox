@@ -6,10 +6,10 @@ import os
 import secrets
 import time
 
-from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
+from flask import Blueprint, Response, jsonify, request
 
 from fcb.cleanup import delete_item
-from fcb.config import EXPIRY_OPTIONS, paths
+from fcb.config import EXPIRY_OPTIONS, paths, strict_int
 from fcb.db import (
     effective_max_bytes,
     effective_single_bytes,
@@ -19,9 +19,13 @@ from fcb.db import (
 )
 from fcb.routes.public import (
     _atomic_consume_download,
+    _is_range_subrequest,
+    _parse_burn,
     _parse_max_downloads,
     _serve_range_stream,
     _store_and_insert,
+    _zip_entries_checked,
+    _zip_response,
     get_item,
 )
 from fcb.security import (
@@ -35,9 +39,8 @@ from fcb.security import (
     sanitize_filename,
     storage_error_response,
 )
-from fcb.storage import StorageError, storage_stream
+from fcb.storage import StorageError
 from fcb.webhooks import emit_webhook_event
-from fcb.zip_stream import stream_zip_entries
 
 cli_bp = Blueprint("cli", __name__)
 
@@ -72,10 +75,7 @@ def _resolve_expiry():
     # Direct expires_in seconds if provided
     raw_sec = request.args.get("expires_in") or request.headers.get("X-FCB-Expires-In")
     if raw_sec:
-        try:
-            sec = int(raw_sec)
-        except ValueError:
-            return None
+        sec = strict_int(raw_sec)
         if sec in EXPIRY_OPTIONS:
             return sec
         return None
@@ -89,11 +89,8 @@ def _resolve_expiry():
         or request.headers.get("X-FCB-Expire-Value")
         or "1"
     ).strip()
-    try:
-        val = int(raw_val)
-    except ValueError:
-        return None
-    if val <= 0:
+    val = strict_int(raw_val)
+    if val is None or val <= 0:
         return None
     units = {"minute": 60, "hour": 3600, "day": 86400}
     if style not in units:
@@ -151,13 +148,16 @@ def _handle_cli_upload(raw_filename=None):
     if expires_in is None:
         return jsonify({"error": "bad_expiry"}), 400
 
-    burn = (
-        (request.args.get("burn") or request.headers.get("X-FCB-Burn") or "").strip().lower()
-        in ("1", "true", "yes")
-    )
+    # M19: strict burn/max_downloads -- "false" never burns, invalid
+    # values (incl. legacy "yes") are 400, not silently reinterpreted.
+    burn = _parse_burn(request.args.get("burn") or request.headers.get("X-FCB-Burn"))
+    if burn is None:
+        return jsonify({"error": "bad_burn"}), 400
     max_dl = _parse_max_downloads(
         request.args.get("max_downloads") or request.headers.get("X-FCB-Max-Downloads"), burn
     )
+    if max_dl is None:
+        return jsonify({"error": "bad_max_downloads"}), 400
 
     ip_hash = client_ip_hash()
     err = plain_upload_limits_error("file", None, ip_hash, is_admin=is_admin)
@@ -165,6 +165,8 @@ def _handle_cli_upload(raw_filename=None):
         return err
 
     max_bytes = min(effective_max_bytes(), effective_single_bytes())
+    if request.content_length and request.content_length > max_bytes + 1024 * 1024:
+        return jsonify({"error": "too_large"}), 413
     tmp_path = os.path.join(paths.tmp_dir, "cli-" + secrets.token_hex(8) + ".part")
     size = 0
     kind = "file"
@@ -268,15 +270,15 @@ def cli_raw_pickup(code):
     if get_setting("cli_enabled") != "1":
         return jsonify({"error": "cli_disabled"}), 403
     code = code.strip().upper()
-    if pickup_blocked(code):
+    if pickup_blocked(code, namespace="item"):
         return jsonify({"error": "too_many_attempts"}), 429
     row = get_item(code)
     if row is None:
-        pickup_failed(code)
+        pickup_failed(code, namespace="item")
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410
-    pickup_succeeded(code)
+    pickup_succeeded(code, namespace="item")
 
     # Refuse plaintext dump for E2EE items WITHOUT consuming download count or burning
     if row["encrypted"]:
@@ -288,34 +290,35 @@ def cli_raw_pickup(code):
 
     # Multi-file plaintext parcel (e.g. from MCP share_parcel): stream ZIP!
     if row["files"]:
-        manifest = json.loads(row["files"])
-        zip_headers = {
-            "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
-            "Cache-Control": "no-store",
-            "X-Accel-Buffering": "no",
-        }
+        try:
+            manifest = json.loads(row["files"])
+        except Exception:
+            return jsonify({"error": "not_found"}), 404
+        if not isinstance(manifest, list) or not manifest:
+            return jsonify({"error": "not_found"}), 404
+        # H4: verify all entries exist before consuming/streaming, so a
+        # missing blob neither burns the item nor yields a bad ZIP.
+        entries, err = _zip_entries_checked(row["backend"], manifest)
+        if err:
+            return err
         if request.method == "HEAD":
-            return Response(b"", mimetype="application/zip", headers=zip_headers)
-
+            # M2: HEAD never consumes.
+            return Response(
+                b"", mimetype="application/zip",
+                headers={
+                    "Content-Disposition": build_content_disposition(f"parcel-{code}.zip"),
+                    "Cache-Control": "no-store",
+                    "X-Accel-Buffering": "no",
+                },
+            )
         ok, downloads = _atomic_consume_download(code, row, ttl=1800)
         if not ok:
             return jsonify({"error": "not_found"}), 404
         should_destroy = is_limited and downloads >= eff_cap
         emit_webhook_event("share.picked", {"code": code, "kind": row["kind"], "downloads": downloads})
-
-        def _entries():
-            try:
-                for idx, entry in enumerate(manifest):
-                    name = entry.get("name") or f"file-{idx}"
-                    yield name, storage_stream(row["backend"], entry["key"])
-            finally:
-                if should_destroy:
-                    delete_item(code)
-
-        return Response(
-            stream_with_context(stream_zip_entries(_entries())),
-            mimetype="application/zip",
-            headers=zip_headers,
+        return _zip_response(
+            row["backend"], entries, code,
+            on_complete=(lambda: delete_item(code)) if should_destroy else None,
         )
 
     filename = f"{code}.bin"
@@ -330,7 +333,13 @@ def cli_raw_pickup(code):
     if row["kind"] == "text":
         mime = "text/plain; charset=utf-8"
 
+    # L14: a Range resume (offset > 0) of an unlimited item does not
+    # count as another download; only the initial request counts.
+    is_range_sub = _is_range_subrequest(is_limited)
+
     def _consume():
+        if is_range_sub:
+            return True, None
         ok, downloads = _atomic_consume_download(code, row, ttl=1800)
         if not ok:
             return False, None

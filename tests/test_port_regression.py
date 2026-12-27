@@ -21,8 +21,15 @@ def _upload(client, code=None, payload=b"cipher-bytes" * 10, **extra):
     }
     if code:
         data["code"] = code
+    # H3: when Turnstile is enabled the ticket must arrive via header so the
+    # server can validate it before parsing the multipart body.
+    headers = {}
+    ticket = extra.pop("upload_ticket", None)
+    if ticket:
+        headers["X-Upload-Ticket"] = ticket
     data.update(extra)
-    return client.post("/api/upload", data=data, content_type="multipart/form-data")
+    return client.post("/api/upload", data=data,
+                       content_type="multipart/form-data", headers=headers)
 
 
 # ---- frontend static checks -------------------------------------------------

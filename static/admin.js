@@ -50,7 +50,7 @@ $("btnForcePw").onclick = async () => {
 
 function showDash() {
   $("loginBox").style.display = "none"; $("forcePwBox").style.display = "none"; $("dash").style.display = ""; $("logoutLink").style.display = "";
-  loadStats(); loadSettings(); loadItems();
+  loadStats(); loadSettings(); loadItems(); loadInboxes();
 }
 async function loadStats() {
   const r = await api("/api/admin/stats");
@@ -248,5 +248,31 @@ $("btnPw").onclick = async () => {
   if (r.status === 200) { setMsg("msgPw", "密码已修改。", true); $("pwCur").value = ""; $("pwNew").value = ""; }
   else setMsg("msgPw", "修改失败：" + (r.body && r.body.error ? r.body.error : r.status), false);
 };
+
+async function loadInboxes() {
+  const r = await api("/api/admin/inboxes");
+  if (r.status !== 200) return;
+  const tb = $("inboxesBody"); tb.innerHTML = "";
+  $("inboxesEmpty").style.display = r.body.inboxes.length ? "none" : "";
+  r.body.inboxes.forEach(ib => {
+    const tr = document.createElement("tr");
+    const state = ib.expires * 1000 <= Date.now() ? "已截止" : (ib.closed ? "已封箱" : "接收中");
+    [["mono", ib.code], ["", ib.name], ["", ib.files + " 份"], ["", fmtSize(ib.bytes)],
+     ["", fmtTime(ib.created)], ["", fmtTime(ib.expires)], ["", state]
+    ].forEach(([cls, val]) => { const td = document.createElement("td"); if (cls) td.className = cls; td.textContent = val; tr.appendChild(td); });
+    const td = document.createElement("td");
+    const del = document.createElement("button");
+    del.className = "btn danger small"; del.textContent = "删除";
+    del.onclick = async () => {
+      if (!confirm("删除收件箱 " + ib.code + "（" + ib.name + "）？已收文件将一并删除。")) return;
+      del.disabled = true;
+      const dr = await api("/api/admin/inboxes/" + ib.code, { method: "DELETE" });
+      if (dr.status !== 200) { del.disabled = false; alert("删除失败：" + (dr.body && dr.body.error ? dr.body.error : ("HTTP " + dr.status))); return; }
+      loadInboxes(); loadStats();
+    };
+    td.appendChild(del); tr.appendChild(td);
+    tb.appendChild(tr);
+  });
+}
 
 checkLogin();

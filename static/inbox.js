@@ -1,0 +1,363 @@
+"use strict";
+/* Inbox (收件箱): owner keypair ECDH P-256 generated in browser; public key
+   on server, private key + manage token only in manage-link fragment.
+   Each submission: random AES-256-GCM file key, v3 chunk format, key wrapped
+   via ephemeral ECDH. Filename/submitter metadata encrypted with file key. */
+
+function ibB64u(bytes) {
+  let s = "";
+  const u8 = new Uint8Array(bytes);
+  for (let i = 0; i < u8.length; i += 8192) s += String.fromCharCode.apply(null, u8.subarray(i, i + 8192));
+  return btoa(s).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+}
+function ibEl(tag, cls, text) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  if (text != null) e.textContent = text;
+  return e;
+}
+function ibMsg(el, text, ok) { el.className = "msg " + (ok ? "ok" : "err"); el.textContent = text; }
+function ibErrText(json, status) {
+  const map = { inbox_closed: "ib_err_closed", inbox_expired: "ib_err_expired", inbox_full: "ib_err_full",
+    not_found: "ib_err_not_found", forbidden: "ib_err_forbidden" };
+  if (json && map[json.error]) return t(map[json.error]);
+  if (json && ERR_KEYS[json.error]) return t(ERR_KEYS[json.error]);
+  return t("ib_err_generic", { status: status || "?" });
+}
+function ibMoveTurnstile() {
+  const box = $("turnstileBox"), panel = $("panelInbox");
+  if (box && panel && box.parentElement !== panel) panel.insertBefore(box, panel.firstChild);
+  if (box && !window._uploadTicket && !turnstileToken) box.style.display = "flex";
+}
+
+async function ibCreate() {
+  const msg = $("ibCreateMsg");
+  const name = $("ibName").value.trim();
+  if (!name) { ibMsg(msg, t("ib_need_name")); return; }
+  const btn = $("ibBtnCreate"); btn.disabled = true;
+  try {
+    const kp = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
+    const pubRaw = await crypto.subtle.exportKey("raw", kp.publicKey);
+    const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
+    const r = await postJSON("/api/inbox/create", {
+      name, note: $("ibNote").value.trim(),
+      expires_in: Number($("ibExp").value), max_file_bytes: Number($("ibMax").value),
+      pubkey: ibB64u(pubRaw), ...authFields()
+    });
+    if (r.status !== 200) { ibMsg(msg, ibErrText(r.json, r.status)); return; }
+    const code = r.json.code;
+    const frag = ibB64u(new TextEncoder().encode(JSON.stringify({ k: privJwk, t: r.json.token })));
+    const base = location.origin + "/inbox/" + code;
+    $("ibDropLink").value = base;
+    $("ibManageLink").value = base + "/manage#" + frag;
+    $("ibCreateForm").style.display = "none";
+    $("ibCreated").style.display = "";
+    ibMsg(msg, "", true);
+  } catch (e) {
+    ibMsg(msg, t("ib_err_generic", { status: e.message || "?" }));
+  } finally { btn.disabled = false; }
+}
+
+function ibHeaderBytes(file, from) {
+  return new TextEncoder().encode(JSON.stringify(
+    { name: file.name, type: file.type || "application/octet-stream", from }));
+}
+function ibCtSize(file, header) {
+  const total = 4 + header.length + file.size;
+  return 12 + total + 16 * v3Chunks(total);
+}
+
+async function ibEncryptBundle(file, from, ownerPubB64) {
+  const ownerPub = await crypto.subtle.importKey("raw", b64urlDecode(ownerPubB64),
+    { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
+  const kek = await crypto.subtle.deriveKey({ name: "ECDH", public: ownerPub }, eph.privateKey,
+    { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const fileKey = await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt", "decrypt"]);
+  const rawKey = await crypto.subtle.exportKey("raw", fileKey);
+  const wrapIv = crypto.getRandomValues(new Uint8Array(12));
+  const wrapped = await crypto.subtle.encrypt({ name: "AES-GCM", iv: wrapIv }, kek, rawKey);
+  const metaIv = crypto.getRandomValues(new Uint8Array(12));
+  const meta = { name: file.name, type: file.type || "application/octet-stream", from, size: file.size };
+  const metaCt = await crypto.subtle.encrypt({ name: "AES-GCM", iv: metaIv }, fileKey,
+    new TextEncoder().encode(JSON.stringify(meta)));
+  const ephPub = await crypto.subtle.exportKey("raw", eph.publicKey);
+  return {
+    fileKey,
+    cryptoFields: {
+      wrapped_key: ibB64u(wrapped), eph_pub: ibB64u(ephPub), wrap_iv: ibB64u(wrapIv),
+      meta_ct: ibB64u(metaCt), meta_iv: ibB64u(metaIv)
+    }
+  };
+}
+
+async function ibUploadDirect(code, file, header, fileKey, init, onProgress) {
+  const total = 4 + header.length + file.size;
+  const n = v3Chunks(total);
+  const baseIv = crypto.getRandomValues(new Uint8Array(12));
+  const ctSize = ibCtSize(file, header);
+  const loaded = new Array(n).fill(0);
+  const etags = new Array(n).fill("");
+  let next = 0, aborted = false;
+  async function worker() {
+    while (!aborted) {
+      const i = next++; if (i >= n) return;
+      let ok = false, lastErr = null;
+      for (let tt = 0; tt < 4 && !ok && !aborted; tt++) {
+        try {
+          const plain = await v3PlainChunk(file, header, i);
+          const ct = new Uint8Array(await crypto.subtle.encrypt(
+            { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, plain));
+          let body;
+          if (i === 0) { body = new Uint8Array(12 + ct.length); body.set(baseIv); body.set(ct, 12); }
+          else body = ct;
+          const url = init.multipart ? init.urls[i] : init.url;
+          etags[i] = await putDirect(url, new Blob([body]),
+            sent => { loaded[i] = Math.min(sent, body.length); onProgress(loaded.reduce((a, b) => a + b, 0) / ctSize); });
+          loaded[i] = body.length; ok = true;
+        } catch (err) {
+          lastErr = err; loaded[i] = 0;
+          if (!aborted) await new Promise(r => setTimeout(r, 800 * (tt + 1)));
+        }
+      }
+      if (!ok) { aborted = true; throw lastErr || new Error("part failed"); }
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(V3_PARALLEL, n) }, worker));
+  } catch (e) {
+    postJSON("/api/inbox/" + code + "/submit/abort", { session_id: init.session_id }).catch(() => {});
+    throw e;
+  }
+  const done = await postJSON("/api/inbox/" + code + "/submit/complete",
+    { session_id: init.session_id, etags });
+  if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
+  return done.json;
+}
+
+async function ibUploadSpool(code, file, header, fileKey, cryptoFields, onProgress) {
+  const total = 4 + header.length + file.size;
+  const n = v3Chunks(total);
+  const baseIv = crypto.getRandomValues(new Uint8Array(12));
+  const parts = [];
+  for (let i = 0; i < n; i++) {
+    const plain = await v3PlainChunk(file, header, i);
+    const ct = new Uint8Array(await crypto.subtle.encrypt(
+      { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, plain));
+    if (i === 0) { const b = new Uint8Array(12 + ct.length); b.set(baseIv); b.set(ct, 12); parts.push(b); }
+    else parts.push(ct);
+    onProgress(0.5 * (i + 1) / n);
+  }
+  const fd = new FormData();
+  fd.append("file", new Blob(parts), "cipher.bin");
+  Object.entries(cryptoFields).forEach(([k, v]) => fd.append(k, v));
+  const auth = authFields();
+  fd.append("cf_turnstile_response", auth.cf_turnstile_response);
+  fd.append("upload_ticket", auth.upload_ticket);
+  return new Promise((resolve, reject) => {
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/inbox/" + code + "/submit");
+    xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(0.5 + 0.5 * e.loaded / e.total); };
+    xhr.onload = () => {
+      let j = null; try { j = JSON.parse(xhr.responseText); } catch (_) {}
+      if (j && j.upload_ticket) window._uploadTicket = j.upload_ticket;
+      if (xhr.status === 200) resolve(j);
+      else { const e = new Error("spool HTTP " + xhr.status); e.res = { status: xhr.status, json: j }; reject(e); }
+    };
+    xhr.onerror = () => reject(new Error("network"));
+    xhr.send(fd);
+  });
+}
+
+let ibSubmitFile = null;
+async function ibSubmit(code, info) {
+  const msg = $("ibSubmitMsg");
+  const from = $("ibFrom").value.trim();
+  if (!from) { ibMsg(msg, t("ib_need_from")); return; }
+  if (!ibSubmitFile) { ibMsg(msg, t("need_file")); return; }
+  if (ibSubmitFile.size > info.max_file_bytes) {
+    ibMsg(msg, t("ib_file_too_big", { size: fmtSize(info.max_file_bytes) })); return;
+  }
+  const btn = $("ibBtnSubmit"); btn.disabled = true;
+  const prog = $("ibProgWrap"), bar = $("ibProgBar");
+  prog.style.display = "block"; bar.style.width = "0%";
+  const onProgress = f => { bar.style.width = Math.round(Math.min(1, f) * 100) + "%"; };
+  try {
+    const header = ibHeaderBytes(ibSubmitFile, from);
+    const { fileKey, cryptoFields } = await ibEncryptBundle(ibSubmitFile, from, info.pubkey);
+    const size = ibCtSize(ibSubmitFile, header);
+    const init = await postJSON("/api/inbox/" + code + "/submit/init",
+      { size, ...cryptoFields, ...authFields() });
+    if (init.status !== 200) { ibMsg(msg, ibErrText(init.json, init.status)); return; }
+    if (init.json && init.json.direct) {
+      await ibUploadDirect(code, ibSubmitFile, header, fileKey, init.json, onProgress);
+    } else {
+      await ibUploadSpool(code, ibSubmitFile, header, fileKey, cryptoFields, onProgress);
+    }
+    onProgress(1);
+    ibMsg(msg, t("ib_submit_ok"), true);
+    ibSubmitFile = null; $("ibFileInput").value = "";
+    $("ibDropHint").style.display = ""; $("ibFilePicked").style.display = "none";
+  } catch (e) {
+    if (e.res) ibMsg(msg, ibErrText(e.res.json, e.res.status));
+    else ibMsg(msg, t("ib_submit_fail", { msg: e.message || "?" }));
+  } finally { btn.disabled = false; setTimeout(() => { prog.style.display = "none"; }, 600); }
+}
+
+async function ibUnwrapFileKey(privJwk, f) {
+  const priv = await crypto.subtle.importKey("jwk", privJwk,
+    { name: "ECDH", namedCurve: "P-256" }, false, ["deriveKey"]);
+  const ephPub = await crypto.subtle.importKey("raw", b64urlDecode(f.eph_pub),
+    { name: "ECDH", namedCurve: "P-256" }, false, []);
+  const kek = await crypto.subtle.deriveKey({ name: "ECDH", public: ephPub }, priv,
+    { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
+  const rawKey = await crypto.subtle.decrypt(
+    { name: "AES-GCM", iv: b64urlDecode(f.wrap_iv) }, kek, b64urlDecode(f.wrapped_key));
+  return crypto.subtle.importKey("raw", rawKey, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
+}
+
+async function ibManageDownload(code, token, privJwk, f, meta, btn) {
+  btn.disabled = true;
+  const orig = btn.textContent;
+  try {
+    const fileKey = await ibUnwrapFileKey(privJwk, f);
+    const r = await fetch("/api/inbox/" + code + "/files/" + f.id + "/url",
+      { headers: { "X-Inbox-Token": token } });
+    const j = await r.json().catch(() => null);
+    if (r.status !== 200) throw new Error(ibErrText(j, r.status));
+    const onProgress = frac => { btn.textContent = Math.round(frac * 100) + "%"; };
+    if (j.direct) {
+      const peek = await v3PeekFile(j.url, j.fallback_url || null, f.size, fileKey);
+      const out = await v3StreamDownload(peek, fileKey, null, onProgress);
+      if (out.blob) saveBlob(meta.name, out.blob);
+    } else {
+      const resp = await fetch("/api/inbox/" + code + "/files/" + f.id,
+        { headers: { "X-Inbox-Token": token } });
+      if (!resp.ok) throw new Error("HTTP " + resp.status);
+      const raw = new Uint8Array(await resp.arrayBuffer());
+      const baseIv = raw.slice(0, 12);
+      const n = Math.max(1, Math.ceil(f.size / (V3_CHUNK + 16)));
+      const parts = [];
+      for (let i = 0; i < n; i++) {
+        const start = i === 0 ? 12 : 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
+        const end = Math.min(raw.length, start + (i === 0 ? V3_CHUNK - 12 + 16 : V3_CHUNK + 16));
+        const plain = new Uint8Array(await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, raw.subarray(start, end)));
+        parts.push(i === 0 ? plain.slice(4 + new DataView(plain.buffer, plain.byteOffset).getUint32(0, false)) : plain);
+        onProgress((i + 1) / n);
+      }
+      saveBlob(meta.name, new Blob(parts, { type: meta.type || "application/octet-stream" }));
+    }
+    btn.textContent = t("saved_btn");
+    setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
+  } catch (e) {
+    btn.textContent = orig; btn.disabled = false;
+    ibMsg($("ibManageMsg"), t("ib_download_fail", { msg: e.message || "?" }));
+  }
+}
+
+async function ibRenderManage(code, frag) {
+  const wrap = $("ibManageView");
+  wrap.style.display = "";
+  let cred = null;
+  try { cred = JSON.parse(new TextDecoder().decode(b64urlDecode(frag))); } catch (_) {}
+  if (!cred || !cred.k || !cred.t) { ibMsg($("ibManageMsg"), t("ib_bad_manage_link")); return; }
+  const r = await fetch("/api/inbox/" + code + "/manage", { headers: { "X-Inbox-Token": cred.t } });
+  const j = await r.json().catch(() => null);
+  if (r.status !== 200) { ibMsg($("ibManageMsg"), ibErrText(j, r.status)); return; }
+  $("ibManageTitle").textContent = j.name;
+  $("ibManageMeta").textContent = t("ib_manage_meta", {
+    n: j.files.length, time: fmtTime(j.expires),
+    state: j.expired ? t("ib_state_expired") : (j.closed ? t("ib_state_closed") : t("ib_state_open"))
+  });
+  const list = $("ibFileList"); list.innerHTML = "";
+  if (!j.files.length) list.appendChild(ibEl("p", "note", t("ib_no_files")));
+  for (const f of j.files) {
+    const row = ibEl("div", "file-row");
+    const info = ibEl("div", "file-info");
+    const nameEl = ibEl("div", "file-name", "…");
+    const metaEl = ibEl("div", "file-size", fmtTime(f.created));
+    info.appendChild(nameEl); info.appendChild(metaEl);
+    const btn = ibEl("button", "btn download-btn", t("download_btn"));
+    btn.disabled = true;
+    row.appendChild(info); row.appendChild(btn);
+    list.appendChild(row);
+    (async () => {
+      try {
+        const fileKey = await ibUnwrapFileKey(cred.k, f);
+        const metaPlain = await crypto.subtle.decrypt(
+          { name: "AES-GCM", iv: b64urlDecode(f.meta_iv) }, fileKey, b64urlDecode(f.meta_ct));
+        const meta = JSON.parse(new TextDecoder().decode(metaPlain));
+        nameEl.textContent = meta.name;
+        metaEl.textContent = meta.from + " · " + fmtSize(meta.size) + " · " + fmtTime(f.created);
+        btn.disabled = false;
+        btn.onclick = () => ibManageDownload(code, cred.t, cred.k, f, meta, btn);
+      } catch (_) {
+        nameEl.textContent = t("ib_meta_fail");
+      }
+    })();
+  }
+  const closeBtn = $("ibBtnClose");
+  closeBtn.style.display = (j.closed || j.expired) ? "none" : "";
+  closeBtn.onclick = async () => {
+    if (!confirm(t("ib_close_confirm"))) return;
+    const rr = await fetch("/api/inbox/" + code + "/close",
+      { method: "POST", headers: { "X-Inbox-Token": cred.t } });
+    if (rr.ok) ibRenderManage(code, frag);
+    else ibMsg($("ibManageMsg"), ibErrText(await rr.json().catch(() => null), rr.status));
+  };
+}
+
+async function ibRenderSubmit(code) {
+  const wrap = $("ibSubmitView");
+  wrap.style.display = "";
+  const r = await fetch("/api/inbox/" + code);
+  const j = await r.json().catch(() => null);
+  if (r.status !== 200) { ibMsg($("ibSubmitMsg"), ibErrText(j, r.status)); $("ibSubmitForm").style.display = "none"; return; }
+  $("ibSubmitTitle").textContent = j.name;
+  $("ibSubmitNote").textContent = j.note || "";
+  $("ibSubmitMeta").textContent = t("ib_submit_meta",
+    { size: fmtSize(j.max_file_bytes), time: fmtTime(j.expires) });
+  if (j.expired || j.closed) {
+    $("ibSubmitForm").style.display = "none";
+    ibMsg($("ibSubmitMsg"), t(j.expired ? "ib_err_expired" : "ib_err_closed"));
+    return;
+  }
+  ibMoveTurnstile();
+  $("ibBtnSubmit").onclick = () => ibSubmit(code, j);
+}
+
+function ibInit() {
+  const m = location.pathname.match(/^\/inbox\/([A-Za-z0-9]{6})(\/manage)?\/?$/);
+  if (m) {
+    showTab("inbox");
+    $("ibCreateView").style.display = "none";
+    if (m[2]) ibRenderManage(m[1].toUpperCase(), location.hash.slice(1));
+    else ibRenderSubmit(m[1].toUpperCase());
+  }
+  $("ibBtnCreate").onclick = ibCreate;
+  $("ibBtnAgain").onclick = () => {
+    $("ibCreated").style.display = "none";
+    $("ibCreateForm").style.display = "";
+    ibMoveTurnstile();
+  };
+  const drop = $("ibDrop"), input = $("ibFileInput");
+  drop.onclick = e => { if (e.target.id !== "ibFileRemove") input.click(); };
+  const pick = fs => {
+    if (!fs.length) return;
+    ibSubmitFile = fs[0];
+    $("ibFileName").textContent = ibSubmitFile.name;
+    $("ibFileMeta").textContent = fmtSize(ibSubmitFile.size);
+    $("ibDropHint").style.display = "none";
+    $("ibFilePicked").style.display = "";
+  };
+  input.onchange = () => pick([...input.files]);
+  ["dragover", "dragenter"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.add("over"); }));
+  ["dragleave", "drop"].forEach(ev => drop.addEventListener(ev, e => { e.preventDefault(); drop.classList.remove("over"); }));
+  drop.addEventListener("drop", e => pick([...e.dataTransfer.files]));
+  $("ibFileRemove").onclick = e => {
+    e.stopPropagation(); ibSubmitFile = null; input.value = "";
+    $("ibDropHint").style.display = ""; $("ibFilePicked").style.display = "none";
+  };
+}
+document.addEventListener("DOMContentLoaded", ibInit);

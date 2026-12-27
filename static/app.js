@@ -634,81 +634,95 @@ async function v3Upload(files, code, key, onProgress) {
   if (done.status !== 200) { const e = new Error("direct3 complete failed"); e.res = done; throw e; }
   return done.json;
 }
-async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, state) {
-  const need = end - start + 1;
-  let lastErr = null;
-  for (let tt = 0; tt < 4; tt++) {
-    const useFb = !!(fallbackUrl && ((state && state.useFallback) || tt >= 2));
+/* Download one encrypted chunk as parallel 2MB sub-ranges with resume.
+   Measured 2026-12-24: the accel domain serves Range fine and parallel
+   sub-ranges multiply throughput, while the direct-storage fallback drops
+   connections after a few hundred KB. So: prefer the accel URL for every
+   sub-range, use the fallback only per sub-range after repeated accel
+   failures (never sticky for the whole file), and on a dropped connection
+   resume from the bytes already received instead of restarting 8MB. */
+const V3_SUB = 2 * 1024 * 1024;
+let v3StreamSlots = 16;
+const v3StreamWaiters = [];
+async function v3AcquireStream() {
+  if (v3StreamSlots > 0) { v3StreamSlots--; return; }
+  await new Promise(res => v3StreamWaiters.push(res));
+}
+function v3ReleaseStream() {
+  const w = v3StreamWaiters.shift();
+  if (w) w(); else v3StreamSlots++;
+}
+async function v3FetchSub(url, fallbackUrl, out, outOff, absStart, length, report) {
+  let got = 0, lastErr = null, accelFails = 0;
+  for (let tt = 0; tt < 10 && got < length; tt++) {
+    const useFb = !!(fallbackUrl && accelFails >= 2 && tt % 2 === 0);
     const target = useFb ? fallbackUrl : url;
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    await v3AcquireStream();
     try {
-      if (onChunkBytes) onChunkBytes(0);
-      const r = await fetch(target, { headers: { Range: "bytes=" + start + "-" + end }, signal: ac ? ac.signal : undefined });
-      if (r.status === 206 || (r.status === 200 && ctSize === need)) {
-        if (r.body && r.body.getReader && onChunkBytes) {
+      const r = await fetch(target, {
+        headers: { Range: "bytes=" + (absStart + got) + "-" + (absStart + length - 1) },
+        signal: ac ? ac.signal : undefined
+      });
+      if (r.status === 206 || (r.status === 200 && absStart + got === 0)) {
+        if (r.body && r.body.getReader) {
           const reader = r.body.getReader();
-          const out = new Uint8Array(need);
-          let off = 0;
           try {
-            while (off < need) {
+            while (got < length) {
               const { done, value } = await reader.read();
               if (done) break;
-              const take = Math.min(value.length, need - off);
-              out.set(value.subarray(0, take), off);
-              off += take;
-              onChunkBytes(off);
-            }
-          } catch (readErr) {
-            if (ac) try { ac.abort(); } catch (_) {}
-            throw readErr;
-          }
-          if (off !== need) throw new Error("short range " + off + "/" + need);
-          return out;
-        }
-        const buf = new Uint8Array(await r.arrayBuffer());
-        if (buf.length !== need) throw new Error("short range " + buf.length + "/" + need);
-        if (onChunkBytes) onChunkBytes(need);
-        return buf;
-      }
-      if (r.status === 200) {
-        if (start === 0 && r.body && r.body.getReader) {
-          // Cold CDN edge ignored Range on chunk 0: read only the first `need` bytes and abort immediately.
-          const reader = r.body.getReader();
-          const out = new Uint8Array(need);
-          let off = 0;
-          try {
-            while (off < need) {
-              const { done, value } = await reader.read();
-              if (done) break;
-              const take = Math.min(value.length, need - off);
-              out.set(value.subarray(0, take), off);
-              off += take;
-              if (onChunkBytes) onChunkBytes(off);
+              const take = Math.min(value.length, length - got);
+              out.set(value.subarray(0, take), outOff + got);
+              got += take;
+              report(got);
             }
           } finally {
             try { await reader.cancel(); } catch (_) {}
-            if (ac) try { ac.abort(); } catch (_) {}
           }
-          if (off === need) return out;
-          throw new Error("short stream " + off + "/" + need);
+        } else {
+          const buf = new Uint8Array(await r.arrayBuffer());
+          const take = Math.min(buf.length, length - got);
+          out.set(buf.subarray(0, take), outOff + got);
+          got += take;
+          report(got);
         }
-        if (ac) try { ac.abort(); } catch (_) {}
-        if (r.body && r.body.cancel) { try { await r.body.cancel(); } catch (_) {} }
-        // Sticky fallback to direct R2 presigned URL (guaranteed 206) so subsequent chunks don't stall.
-        if (!useFb && fallbackUrl && state) state.useFallback = true;
-        throw new Error("range ignored (HTTP 200)");
+        if (got >= length) return;
+        throw new Error("short range " + got + "/" + length);
       }
       if (ac) try { ac.abort(); } catch (_) {}
+      if (r.body && r.body.cancel) { try { await r.body.cancel(); } catch (_) {} }
       throw new Error("range HTTP " + r.status);
     } catch (err) {
-      if (ac) try { ac.abort(); } catch (_) {}
-      if (onChunkBytes) onChunkBytes(0);
       lastErr = err;
-      if (!useFb && fallbackUrl && state && tt >= 1) state.useFallback = true;
-      await new Promise(r => setTimeout(r, 300 * (tt + 1)));
+      if (!useFb) accelFails++;
+      if (ac) try { ac.abort(); } catch (_) {}
+    } finally {
+      v3ReleaseStream();
     }
+    if (got < length) await new Promise(r => setTimeout(r, 200 * Math.min(tt + 1, 4)));
   }
-  throw lastErr || new Error("v3 range failed");
+  if (got < length) throw lastErr || new Error("v3 sub-range failed");
+}
+async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, state) {
+  const need = end - start + 1;
+  const out = new Uint8Array(need);
+  const pieces = [];
+  for (let off = 0; off < need; off += V3_SUB) {
+    pieces.push({ off, len: Math.min(V3_SUB, need - off), got: 0 });
+  }
+  const report = () => {
+    if (onChunkBytes) onChunkBytes(pieces.reduce((a, p) => a + p.got, 0));
+  };
+  await Promise.all(pieces.map(async p => {
+    await v3FetchSub(url, fallbackUrl, out, p.off, start + p.off, p.len, got => {
+      p.got = got;
+      report();
+    });
+    p.got = p.len;
+    report();
+  }));
+  if (onChunkBytes) onChunkBytes(need);
+  return out;
 }
 async function v3PeekFile(url, fallbackUrl, ctSize, key) {
   const n = Math.max(1, Math.ceil(ctSize / (V3_CHUNK + 16)));
@@ -857,7 +871,7 @@ async function v3StreamToSW(peek, key, swSink, onProgress) {
     return { header, streamed: true, size: peek.plainSize };
   }
 
-  const WINDOW = 4;
+  const WINDOW = 6;
   const ready = new Map();
   let nextFetch = 1, nextPush = 1, aborted = false, fatalErr = null;
   let windowWaiters = [];
@@ -935,7 +949,7 @@ async function v3StreamToSW(peek, key, swSink, onProgress) {
   }
 
   try {
-    await Promise.all(Array.from({ length: Math.min(3, n - 1) }, worker));
+    await Promise.all(Array.from({ length: Math.min(4, n - 1) }, worker));
     await triggerPump();
     if (fatalErr) throw fatalErr;
     swSink.close();

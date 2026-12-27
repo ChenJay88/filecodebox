@@ -269,10 +269,20 @@
       </div>
       <button class="btn" id="btnPw">修改密码</button>
       <div class="msg" id="msgPw"></div>
+    
+    <!-- inboxes -->
+    <div class="card">
+      <h2>收件箱</h2>
+      <div style="overflow-x:auto"><table>
+        <thead><tr><th>码</th><th>名称</th><th>已收</th><th>密文大小</th><th>创建</th><th>到期</th><th>状态</th><th></th></tr></thead>
+        <tbody id="inboxesBody"></tbody>
+      </table></div>
+      <p class="note" id="inboxesEmpty" style="display:none">暂无收件箱。</p>
     </div>
+</div>
   </div>
 </main>
 
-<script src="/static/admin.js?v=4"></script>
+<script src="/static/admin.js?v=5"></script>
 </body>
 </html>

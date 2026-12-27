@@ -66,6 +66,10 @@ DEFAULT_SETTINGS = {
     "donate_alipay_qr": "",
     "min_free_disk_gb": "15",        # local backend: refuse uploads that would leave less free disk (0 = off)
     "max_text_chars": "200000",
+    "inbox_max_total": "500",          # max live inboxes (0 = unlimited)
+    "inbox_max_files_per_box": "500",  # max submissions per inbox
+    "inbox_create_per_ip_day": "20",   # inbox creations per IP per day
+    "inbox_submit_per_ip_day": "100",  # submissions per IP per day
     "default_backend": "local",
     # S3-compatible
     "s3_endpoint": "",               # empty = AWS, e.g. https://<acct>.r2.cloudflarestorage.com
@@ -179,6 +183,39 @@ def init_db():
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_pickup_fails_ip_ts ON pickup_fails (ip_hash, ts)"
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS inboxes (
+                code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                pubkey TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                max_file_bytes INTEGER NOT NULL,
+                created INTEGER NOT NULL,
+                expires INTEGER NOT NULL,
+                closed INTEGER NOT NULL DEFAULT 0,
+                ip_hash TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS inbox_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                inbox_code TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                backend TEXT NOT NULL DEFAULT 'local',
+                storage_key TEXT NOT NULL,
+                wrapped_key TEXT NOT NULL,
+                eph_pub TEXT NOT NULL,
+                wrap_iv TEXT NOT NULL,
+                meta_ct TEXT NOT NULL,
+                meta_iv TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                ip_hash TEXT
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_inbox_files_box ON inbox_files (inbox_code, created)"
         )
         conn.execute(
             """CREATE TABLE IF NOT EXISTS login_fails (
@@ -1114,6 +1151,12 @@ def robots():
 
 @app.route("/")
 def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+
+@app.route("/inbox/<code>")
+@app.route("/inbox/<code>/manage")
+def inbox_page(code):
     return send_from_directory(app.static_folder, "index.html")
 
 
@@ -2070,6 +2113,439 @@ def fetch(code):
                               mimetype="application/octet-stream", headers=headers)
 
 
+
+# --------------------------------------------------------------------------- #
+# inbox (收件箱): owner creates a drop box; anyone with the link can submit
+# a file encrypted to the owner's public key (ECDH P-256 in the browser).
+# The private key and manage token live only in the manage link's fragment;
+# the server stores the public key, a hash of the token, and ciphertext.
+# --------------------------------------------------------------------------- #
+INBOX_EXPIRY_OPTIONS = {86400, 604800, 2592000}  # 1d / 7d / 30d
+INBOX_MAX_FILE_OPTIONS = {100 * 1024 * 1024, 500 * 1024 * 1024, 1024 * 1024 * 1024}
+
+
+def _inbox_row(code):
+    with db() as conn:
+        return conn.execute("SELECT * FROM inboxes WHERE code = ?", (code.upper(),)).fetchone()
+
+
+def delete_inbox(code):
+    code = code.upper()
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT backend, storage_key FROM inbox_files WHERE inbox_code = ?", (code,)
+        ).fetchall()
+    for r in rows:
+        storage_delete(r["backend"], r["storage_key"])
+    with db() as conn:
+        conn.execute("DELETE FROM inbox_files WHERE inbox_code = ?", (code,))
+        conn.execute("DELETE FROM inboxes WHERE code = ?", (code,))
+
+
+def _inbox_public(row):
+    now = int(time.time())
+    return {
+        "code": row["code"], "name": row["name"], "note": row["note"],
+        "pubkey": row["pubkey"], "max_file_bytes": row["max_file_bytes"],
+        "created": row["created"], "expires": row["expires"],
+        "closed": bool(row["closed"]), "expired": row["expires"] <= now,
+    }
+
+
+def _inbox_manage_ok(row):
+    token = request.headers.get("X-Inbox-Token", "")
+    if not token:
+        return False
+    digest = hashlib.sha256(token.encode()).hexdigest()
+    return hmac.compare_digest(digest, row["token_hash"])
+
+
+def _inbox_submit_gate(row, size):
+    """Shared checks before accepting a submission. Returns error or None."""
+    now = int(time.time())
+    if row["expires"] <= now:
+        return jsonify({"error": "inbox_expired"}), 410
+    if row["closed"]:
+        return jsonify({"error": "inbox_closed"}), 403
+    if get_setting("uploads_enabled") != "1":
+        return jsonify({"error": "uploads_disabled"}), 403
+    if size <= 0 or size > row["max_file_bytes"] + 16 * 1024 * 1024:
+        return jsonify({"error": "too_large"}), 413
+    ip_hash = client_ip_hash()
+    with db() as conn:
+        cap = setting_int("inbox_max_files_per_box", 500)
+        if cap > 0:
+            cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM inbox_files WHERE inbox_code = ?", (row["code"],)
+            ).fetchone()["c"]
+            if cnt >= cap:
+                return jsonify({"error": "inbox_full"}), 429
+        per_day = setting_int("inbox_submit_per_ip_day", 100)
+        if per_day > 0:
+            cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM inbox_files WHERE ip_hash = ? AND created >= ?",
+                (ip_hash, local_day_start()),
+            ).fetchone()["c"]
+            if cnt >= per_day:
+                return jsonify({"error": "rate_limited"}), 429
+    return _disk_guard_error(size)
+
+
+def _inbox_crypto_fields(data):
+    """Validate the wrapped-key bundle the submitter sends. All values are
+    base64url ciphertext / public material; the server cannot decrypt."""
+    out = {}
+    for key, limit in (("wrapped_key", 512), ("eph_pub", 512), ("wrap_iv", 64),
+                       ("meta_ct", 8192), ("meta_iv", 64)):
+        val = str(data.get(key) or "")
+        if not val or len(val) > limit or not re.fullmatch(r"[A-Za-z0-9_-]+", val):
+            return None
+        out[key] = val
+    return out
+
+
+def _inbox_insert_file(code, size, backend, storage_key, crypto, ip_hash):
+    now = int(time.time())
+    with db() as conn:
+        cur = conn.execute(
+            "INSERT INTO inbox_files (inbox_code, size, backend, storage_key, wrapped_key,"
+            " eph_pub, wrap_iv, meta_ct, meta_iv, created, ip_hash)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            (code, size, backend, storage_key, crypto["wrapped_key"], crypto["eph_pub"],
+             crypto["wrap_iv"], crypto["meta_ct"], crypto["meta_iv"], now, ip_hash),
+        )
+        return cur.lastrowid
+
+
+@app.route("/api/inbox/create", methods=["POST"])
+def inbox_create():
+    data = request.get_json(silent=True) or {}
+    name = str(data.get("name") or "").strip()[:80]
+    note = str(data.get("note") or "").strip()[:300]
+    pubkey = str(data.get("pubkey") or "")
+    try:
+        expires_in = int(data.get("expires_in", 604800))
+        max_file_bytes = int(data.get("max_file_bytes", 100 * 1024 * 1024))
+    except (TypeError, ValueError):
+        return jsonify({"error": "bad_params"}), 400
+    if not name or expires_in not in INBOX_EXPIRY_OPTIONS \
+            or max_file_bytes not in INBOX_MAX_FILE_OPTIONS \
+            or not (20 <= len(pubkey) <= 512) \
+            or not re.fullmatch(r"[A-Za-z0-9_-]+", pubkey):
+        return jsonify({"error": "bad_params"}), 400
+    if get_setting("uploads_enabled") != "1":
+        return jsonify({"error": "uploads_disabled"}), 403
+    err = _turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
+    if err:
+        return err
+    ip_hash = client_ip_hash()
+    with db() as conn:
+        cap = setting_int("inbox_max_total", 500)
+        if cap > 0:
+            total = conn.execute("SELECT COUNT(*) AS c FROM inboxes").fetchone()["c"]
+            if total >= cap:
+                return jsonify({"error": "storage_full"}), 429
+        per_day = setting_int("inbox_create_per_ip_day", 20)
+        if per_day > 0:
+            cnt = conn.execute(
+                "SELECT COUNT(*) AS c FROM inboxes WHERE ip_hash = ? AND created >= ?",
+                (ip_hash, local_day_start()),
+            ).fetchone()["c"]
+            if cnt >= per_day:
+                return jsonify({"error": "rate_limited"}), 429
+        while True:
+            code = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+            if conn.execute("SELECT 1 FROM inboxes WHERE code = ?", (code,)).fetchone() is None \
+                    and conn.execute("SELECT 1 FROM items WHERE code = ?", (code,)).fetchone() is None:
+                break
+        token = secrets.token_urlsafe(32)
+        now = int(time.time())
+        conn.execute(
+            "INSERT INTO inboxes (code, name, note, pubkey, token_hash, max_file_bytes,"
+            " created, expires, closed, ip_hash) VALUES (?,?,?,?,?,?,?,?,0,?)",
+            (code, name, note, pubkey, hashlib.sha256(token.encode()).hexdigest(),
+             max_file_bytes, now, now + expires_in, ip_hash),
+        )
+    return jsonify({"code": code, "token": token, "expires_at": now + expires_in,
+                    "upload_ticket": _upload_ticket()})
+
+
+@app.route("/api/inbox/<code>")
+def inbox_info(code):
+    row = _inbox_row(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    return jsonify(_inbox_public(row))
+
+
+@app.route("/api/inbox/<code>/submit/init", methods=["POST"])
+def inbox_submit_init(code):
+    row = _inbox_row(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    data = request.get_json(silent=True) or {}
+    try:
+        size = int(data.get("size", 0))
+    except (TypeError, ValueError):
+        return jsonify({"error": "bad_params"}), 400
+    crypto = _inbox_crypto_fields(data)
+    if crypto is None:
+        return jsonify({"error": "bad_params"}), 400
+    err = _inbox_submit_gate(row, size)
+    if err:
+        return err
+    err = _turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
+    if err:
+        return err
+    if get_setting("default_backend") != "s3":
+        return jsonify({"direct": False, "upload_ticket": _upload_ticket()})
+    cfg = _s3_cfg()
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        return jsonify({"direct": False, "upload_ticket": _upload_ticket()})
+    session_id = secrets.token_hex(8)
+    key = "%s/inbox-%s-%s.bin" % (cfg["prefix"], row["code"], secrets.token_hex(8))
+    try:
+        if size <= V3_PART_SIZE + 12:
+            url = _s3_presign_url(cfg, "PUT", key, expires=3600)
+            meta = {"inbox": row["code"], "size": size, "key": key, "multipart": False,
+                    "s3_upload_id": "", "num_parts": 1, "crypto": crypto,
+                    "ip_hash": client_ip_hash(), "created": int(time.time())}
+            out = {"direct": True, "session_id": session_id, "multipart": False, "url": url}
+        else:
+            part_size = V3_PART_SIZE
+            num_parts = (size + part_size - 1) // part_size
+            _h, body = _s3_small(cfg, "POST", key, query={"uploads": ""})
+            m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+            if not m:
+                raise StorageError("multipart init failed")
+            uid = m.group(1).decode()
+            urls = [_s3_presign_url(cfg, "PUT", key, expires=7200,
+                    query={"partNumber": str(n), "uploadId": uid})
+                    for n in range(1, num_parts + 1)]
+            meta = {"inbox": row["code"], "size": size, "key": key, "multipart": True,
+                    "s3_upload_id": uid, "num_parts": num_parts, "crypto": crypto,
+                    "ip_hash": client_ip_hash(), "created": int(time.time())}
+            out = {"direct": True, "session_id": session_id, "multipart": True,
+                   "part_size": part_size, "urls": urls}
+    except StorageError:
+        return jsonify({"direct": False, "upload_ticket": _upload_ticket()})
+    with open(_direct_meta_path(session_id), "w") as fh:
+        json.dump(meta, fh)
+    out["upload_ticket"] = _upload_ticket()
+    return jsonify(out)
+
+
+@app.route("/api/inbox/<code>/submit/complete", methods=["POST"])
+def inbox_submit_complete(code):
+    data = request.get_json(silent=True) or {}
+    mpath = _direct_meta_path(data.get("session_id", ""))
+    if not mpath or not os.path.exists(mpath):
+        return jsonify({"error": "no_session"}), 404
+    try:
+        with open(mpath) as fh:
+            meta = json.load(fh)
+    except (OSError, ValueError):
+        return jsonify({"error": "no_session"}), 404
+    if meta.get("inbox") != code.upper():
+        return jsonify({"error": "bad_session"}), 400
+    row = _inbox_row(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    err = _inbox_submit_gate(row, meta["size"])
+    if err:
+        return err
+    cfg = _s3_cfg()
+    try:
+        if meta["multipart"]:
+            etags = data.get("etags") or []
+            if len(etags) != meta["num_parts"]:
+                return jsonify({"error": "missing_parts"}), 400
+            xml = ["<CompleteMultipartUpload>"]
+            for n, etag in enumerate(etags, 1):
+                clean = str(etag).strip().strip('"')
+                if not re.fullmatch(r"[A-Za-z0-9._-]+", clean):
+                    return jsonify({"error": "bad_etag"}), 400
+                xml.append('<Part><PartNumber>%d</PartNumber><ETag>"%s"</ETag></Part>' % (n, clean))
+            xml.append("</CompleteMultipartUpload>")
+            _s3_small(cfg, "POST", meta["key"], query={"uploadId": meta["s3_upload_id"]},
+                      data="".join(xml).encode())
+        if _s3_head_size(cfg, meta["key"]) != meta["size"]:
+            raise StorageError("size_mismatch")
+        fid = _inbox_insert_file(row["code"], meta["size"], "s3", meta["key"],
+                                 meta["crypto"], meta["ip_hash"])
+        return jsonify({"ok": True, "id": fid})
+    except (StorageError, FileNotFoundError) as e:
+        return jsonify({"error": "storage_error", "detail": str(e)}), 502
+    finally:
+        try: os.remove(mpath)
+        except OSError: pass
+
+
+@app.route("/api/inbox/<code>/submit/abort", methods=["POST"])
+def inbox_submit_abort(code):
+    data = request.get_json(silent=True) or {}
+    mpath = _direct_meta_path(data.get("session_id", ""))
+    if mpath and os.path.exists(mpath):
+        try:
+            with open(mpath) as fh:
+                meta = json.load(fh)
+            if meta.get("inbox") == code.upper():
+                cfg = _s3_cfg()
+                if meta.get("multipart") and meta.get("s3_upload_id"):
+                    try: _s3_small(cfg, "DELETE", meta["key"], query={"uploadId": meta["s3_upload_id"]})
+                    except Exception: pass
+                storage_delete("s3", meta["key"])
+        except Exception:
+            pass
+        try: os.remove(mpath)
+        except OSError: pass
+    return jsonify({"ok": True})
+
+
+@app.route("/api/inbox/<code>/submit", methods=["POST"])
+def inbox_submit_spool(code):
+    """Fallback when direct-to-S3 is unavailable: ciphertext spools through
+    the server into the configured backend (same as legacy item uploads)."""
+    row = _inbox_row(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    crypto = _inbox_crypto_fields(request.form)
+    if crypto is None:
+        return jsonify({"error": "bad_params"}), 400
+    err = _turnstile_error(request.form.get("cf_turnstile_response", ""),
+                           request.form.get("upload_ticket", ""))
+    if err:
+        return err
+    f = request.files.get("file")
+    if f is None:
+        return jsonify({"error": "bad_params"}), 400
+    tmp_path = os.path.join(TMP_DIR, "inbox-" + secrets.token_hex(8) + ".bin")
+    size = 0
+    try:
+        with open(tmp_path, "wb") as out:
+            while True:
+                chunk = f.stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                size += len(chunk)
+                if size > row["max_file_bytes"] + 16 * 1024 * 1024:
+                    return jsonify({"error": "too_large"}), 413
+                out.write(chunk)
+        err = _inbox_submit_gate(row, size)
+        if err:
+            return err
+        backend = get_setting("default_backend")
+        if backend not in BACKENDS:
+            backend = "local"
+        storage_key = storage_save(backend, "inbox-%s-%s" % (row["code"], secrets.token_hex(8)), tmp_path)
+        fid = _inbox_insert_file(row["code"], size, backend, storage_key, crypto, client_ip_hash())
+        return jsonify({"ok": True, "id": fid, "upload_ticket": _upload_ticket()})
+    except StorageError as e:
+        return jsonify({"error": "storage_error", "detail": str(e)}), 502
+    finally:
+        try: os.remove(tmp_path)
+        except OSError: pass
+
+
+@app.route("/api/inbox/<code>/manage")
+def inbox_manage_list(code):
+    row = _inbox_row(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    if not _inbox_manage_ok(row):
+        return jsonify({"error": "forbidden"}), 403
+    with db() as conn:
+        files = conn.execute(
+            "SELECT id, size, backend, wrapped_key, eph_pub, wrap_iv, meta_ct, meta_iv, created"
+            " FROM inbox_files WHERE inbox_code = ? ORDER BY created, id", (row["code"],)
+        ).fetchall()
+    out = _inbox_public(row)
+    out["files"] = [dict(r) for r in files]
+    return jsonify(out)
+
+
+@app.route("/api/inbox/<code>/close", methods=["POST"])
+def inbox_close(code):
+    row = _inbox_row(code)
+    if row is None:
+        return jsonify({"error": "not_found"}), 404
+    if not _inbox_manage_ok(row):
+        return jsonify({"error": "forbidden"}), 403
+    with db() as conn:
+        conn.execute("UPDATE inboxes SET closed = 1 WHERE code = ?", (row["code"],))
+    return jsonify({"ok": True})
+
+
+def _inbox_file_row(code, fid):
+    row = _inbox_row(code)
+    if row is None or not _inbox_manage_ok(row):
+        return None, None
+    with db() as conn:
+        frow = conn.execute(
+            "SELECT * FROM inbox_files WHERE id = ? AND inbox_code = ?", (fid, row["code"])
+        ).fetchone()
+    return row, frow
+
+
+@app.route("/api/inbox/<code>/files/<int:fid>/url")
+def inbox_file_url(code, fid):
+    row, frow = _inbox_file_row(code, fid)
+    if row is None:
+        return jsonify({"error": "forbidden"}), 403
+    if frow is None:
+        return jsonify({"error": "not_found"}), 404
+    if frow["backend"] != "s3":
+        return jsonify({"direct": False})
+    cfg = _s3_cfg()
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        return jsonify({"direct": False})
+    url = _s3_presign_url(cfg, "GET", frow["storage_key"], expires=3600)
+    fallback = None
+    if cfg.get("public_domain"):
+        fallback = _s3_presign_url(dict(cfg, public_domain=""), "GET",
+                                   frow["storage_key"], expires=3600)
+    return jsonify({"direct": True, "url": url, "fallback_url": fallback, "size": frow["size"]})
+
+
+@app.route("/api/inbox/<code>/files/<int:fid>")
+def inbox_file_stream(code, fid):
+    row, frow = _inbox_file_row(code, fid)
+    if row is None:
+        return jsonify({"error": "forbidden"}), 403
+    if frow is None:
+        return jsonify({"error": "not_found"}), 404
+    total = frow["size"]
+    status, start, end = 200, 0, total - 1
+    range_header = request.headers.get("Range")
+    if range_header:
+        m = re.fullmatch(r"bytes=(\d*)-(\d*)", range_header.strip())
+        if m and (m.group(1) or m.group(2)):
+            if not m.group(1):
+                start = max(0, total - int(m.group(2)))
+            else:
+                start = int(m.group(1))
+                end = int(m.group(2)) if m.group(2) else total - 1
+            end = min(end, total - 1)
+            if start >= total:
+                return app.response_class(b"", status=416,
+                                          headers={"Content-Range": "bytes */%d" % total})
+            if start > 0 or end < total - 1:
+                status = 206
+    try:
+        stream = storage_stream(frow["backend"], frow["storage_key"], start, end)
+    except FileNotFoundError:
+        return jsonify({"error": "not_found"}), 404
+    except StorageError:
+        return jsonify({"error": "storage_error"}), 502
+    headers = {"Accept-Ranges": "bytes", "X-Accel-Buffering": "no",
+               "Cache-Control": "no-store", "Content-Length": str(end - start + 1),
+               "Content-Disposition": "attachment; filename=cipher.bin"}
+    if status == 206:
+        headers["Content-Range"] = "bytes %d-%d/%d" % (start, end, total)
+    return app.response_class(stream, status=status,
+                              mimetype="application/octet-stream", headers=headers)
+
+
 # --------------------------------------------------------------------------- #
 # admin
 # --------------------------------------------------------------------------- #
@@ -2186,7 +2662,7 @@ def admin_settings_post():
             continue  # empty secret field = keep existing
         pairs[key] = str(value)
     # validation
-    for key in ("max_file_size_mb", "max_single_mb", "max_files", "max_items_total", "max_uploads_per_ip_day", "max_bytes_per_ip_day_mb", "max_text_chars", "min_free_disk_gb"):
+    for key in ("max_file_size_mb", "max_single_mb", "max_files", "max_items_total", "max_uploads_per_ip_day", "max_bytes_per_ip_day_mb", "max_text_chars", "min_free_disk_gb", "inbox_max_total", "inbox_max_files_per_box", "inbox_create_per_ip_day", "inbox_submit_per_ip_day"):
         if key in pairs:
             try:
                 v = int(pairs[key])
@@ -2267,6 +2743,26 @@ def admin_item_delete(code):
     return jsonify({"ok": True})
 
 
+@app.route("/api/admin/inboxes")
+@admin_required
+def admin_inboxes():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT i.code, i.name, i.created, i.expires, i.closed, i.max_file_bytes,"
+            " COUNT(f.id) AS files, COALESCE(SUM(f.size),0) AS bytes"
+            " FROM inboxes i LEFT JOIN inbox_files f ON f.inbox_code = i.code"
+            " GROUP BY i.code ORDER BY i.created DESC LIMIT 200"
+        ).fetchall()
+    return jsonify({"inboxes": [dict(r) for r in rows]})
+
+
+@app.route("/api/admin/inboxes/<code>", methods=["DELETE"])
+@admin_required
+def admin_inbox_delete(code):
+    delete_inbox(code)
+    return jsonify({"ok": True})
+
+
 @app.route("/api/admin/password", methods=["POST"])
 @admin_required
 def admin_password():
@@ -2298,6 +2794,10 @@ def cleanup_loop():
                 conn.execute("DELETE FROM login_fails WHERE ts < ?", (now - 1200,))
             for r in rows:
                 delete_item(r["code"])
+            with db() as conn:
+                irows = conn.execute("SELECT code FROM inboxes WHERE expires <= ?", (now,)).fetchall()
+            for r in irows:
+                delete_inbox(r["code"])
             for name in os.listdir(TMP_DIR):
                 path = os.path.join(TMP_DIR, name)
                 if os.path.isdir(path) and name.startswith("up-"):

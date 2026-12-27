@@ -381,7 +381,18 @@ def init_db():
         _chmod_private(d, 0o700)
     with db() as conn:
         if (conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower() != "wal":
-            mode = (conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] or "").lower()
+            # journal_mode changes ignore busy_timeout and fail with
+            # "database is locked" when workers race first init: retry.
+            mode = ""
+            for _ in range(50):
+                try:
+                    mode = (conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] or "").lower()
+                    break
+                except sqlite3.OperationalError:
+                    time.sleep(0.1)
+                    mode = (conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower()
+                    if mode == "wal":
+                        break
             if mode != "wal":
                 # Never silently run in rollback-journal mode: multi-worker
                 # locking assumptions (and busy_timeout behavior) differ.

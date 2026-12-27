@@ -846,13 +846,51 @@
     if ($("colSenderNote").value.trim()) fd.append("sender_note", $("colSenderNote").value.trim());
     if (f) fd.append("file", f, f.name);
     else fd.append("text", txt);
+    // Upload progress: fetch() cannot report upload progress, so submit
+    // via XHR like the send/inbox flows. Bar caps at 99% until the
+    // server confirms, then completes at 100%.
+    const prog = $("colProgWrap"), bar = $("colProgBar");
+    prog.style.display = "block"; bar.style.width = "0%";
+    msg.className = "msg"; msg.textContent = t("uploading", { pct: 0 });
+    const hideProg = () => setTimeout(() => { prog.style.display = "none"; bar.style.width = "0"; }, 600);
     try {
-      // H3: headers mirror the form fields for pre-parse validation.
-      const r = await fetch("/api/collect/" + activeDropCode + "/submit",
-        { method: "POST", body: fd, headers: authHeaders(auth) });
-      const j = await r.json().catch(() => null);
+      const r = await new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/collect/" + activeDropCode + "/submit");
+        // H3: headers mirror the form fields for pre-parse validation.
+        const ah = authHeaders(auth);
+        Object.keys(ah).forEach(k => xhr.setRequestHeader(k, ah[k]));
+        const speed = F.makeSpeedMeter ? F.makeSpeedMeter() : () => 0;
+        let stallTimer = null;
+        const armStall = () => {
+          if (stallTimer) clearTimeout(stallTimer);
+          stallTimer = setTimeout(() => { try { xhr.abort(); } catch (_) {} reject(new Error("collect submit stalled")); }, F.STALL_MS || 120000);
+        };
+        const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
+        armStall();
+        xhr.upload.onprogress = e => {
+          armStall();
+          if (!e.lengthComputable || !e.total) return;
+          const pct = Math.min(99, Math.round(e.loaded / e.total * 100));
+          bar.style.width = pct + "%";
+          const bps = speed(e.loaded);
+          msg.textContent = t("uploading", { pct }) +
+            " · " + fmtSize(e.loaded) + " / " + fmtSize(e.total) +
+            (bps > 0 && F.fmtSpeed ? " · " + F.fmtSpeed(bps) : "");
+        };
+        xhr.onload = () => {
+          clearStall();
+          let j = null; try { j = JSON.parse(xhr.responseText); } catch (_) {}
+          resolve({ ok: xhr.status >= 200 && xhr.status < 300, status: xhr.status, json: j });
+        };
+        xhr.onerror = () => { clearStall(); reject(new Error("network")); };
+        xhr.onabort = () => { clearStall(); reject(new Error("aborted")); };
+        xhr.send(fd);
+      });
+      const j = r.json;
       if (j && j.upload_ticket) window._uploadTicket = j.upload_ticket;
       if (!r.ok) {
+        hideProg();
         const errCode = (j && j.error) || "";
         msg.className = "msg err";
         msg.textContent = t(
@@ -863,11 +901,13 @@
         );
         $("btnColSubmit").disabled = errCode === "box_closed" || errCode === "box_full";
       } else {
+        bar.style.width = "100%"; hideProg();
         $("colSubmitFile").value = ""; $("colSubmitText").value = "";
         msg.className = "msg ok"; msg.textContent = t("col_submitted_ok");
         await lookupCollectBox(activeDropCode, true);
       }
     } catch (_) {
+      hideProg();
       msg.className = "msg err"; msg.textContent = t("err_network");
       $("btnColSubmit").disabled = false;
     }

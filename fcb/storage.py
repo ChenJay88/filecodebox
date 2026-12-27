@@ -10,6 +10,8 @@ import logging
 import os
 import re
 import secrets
+import socket
+import ssl
 import threading
 import time
 import urllib.parse
@@ -20,6 +22,8 @@ from fcb.db import db, get_settings, setting_int
 _log = logging.getLogger("filecodebox")
 from fcb.security import (
     allow_private_storage_endpoints,
+    resolve_and_validate_outbound_url,
+    resolve_pinned_ip,
     validate_outbound_host,
     validate_outbound_url,
 )
@@ -54,24 +58,59 @@ def _hash_file(path, start=0, length=None):
     return h.hexdigest()
 
 
+class _PinnedHTTPSConnection(http.client.HTTPSConnection):
+    """HTTPS pinned to a pre-validated IP, preserving TLS SNI/cert checks
+    against the original hostname (M11, same approach as webhooks)."""
+
+    def __init__(self, pinned_ip, port, server_hostname, timeout=300):
+        super().__init__(
+            pinned_ip, port=port, timeout=timeout,
+            context=ssl.create_default_context(),
+        )
+        self._sni_hostname = server_hostname
+
+    def connect(self):
+        sock = socket.create_connection(
+            (self.host, self.port), self.timeout, self.source_address
+        )
+        self.sock = self._context.wrap_socket(sock, server_hostname=self._sni_hostname)
+
+
 def _http_open(url, method, headers, body_file=None, body_len=None, timeout=300):
-    """Open an HTTP(S) request, streaming body_file if given."""
+    """Open an HTTP(S) request, streaming body_file if given.
+
+    M11: unless private endpoints are explicitly allowed, DNS is resolved
+    once, fail-closed, every answer must be globally routable, and the TCP
+    connection is pinned to a validated IP (Host header / TLS SNI keep the
+    original hostname) so DNS rebinding cannot redirect storage traffic
+    to internal addresses between validation and connect."""
+    allow_private = allow_private_storage_endpoints()
     try:
-        validate_outbound_url(url, allow_private=allow_private_storage_endpoints())
+        _validated, pinned_ip = resolve_and_validate_outbound_url(
+            url, allow_private=allow_private, strict_dns=not allow_private
+        )
     except ValueError as exc:
         raise StorageError(f"Outbound endpoint blocked ({exc})")
     parts = urllib.parse.urlsplit(url)
+    port = parts.port or (443 if parts.scheme == "https" else 80)
     if parts.scheme == "https":
-        conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+        if pinned_ip:
+            conn = _PinnedHTTPSConnection(pinned_ip, port, parts.hostname, timeout=timeout)
+        else:
+            conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
     elif parts.scheme == "http":
-        conn = http.client.HTTPConnection(parts.netloc, timeout=timeout)
+        if pinned_ip:
+            conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=timeout)
+        else:
+            conn = http.client.HTTPConnection(parts.netloc, timeout=timeout)
     else:
         raise StorageError("Unsupported URL scheme: " + (parts.scheme or "(empty)"))
     path = parts.path or "/"
     if parts.query:
         path += "?" + parts.query
     try:
-        conn.putrequest(method, path, skip_accept_encoding=True)
+        conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+        conn.putheader("Host", parts.netloc)
         for k, v in headers.items():
             conn.putheader(k, v)
         if body_len is not None:
@@ -141,7 +180,12 @@ def s3_url(cfg, object_key, query=None):
     else:
         parts = urllib.parse.urlsplit(endpoint)
         host = cfg["bucket"] + "." + parts.netloc
-        url = urllib.parse.urlunsplit((parts.scheme, host, "/" + quoted, "", ""))
+        # L8: keep any path prefix the endpoint carries (e.g. a reverse
+        # proxy mount) instead of silently dropping it.
+        prefix = parts.path.rstrip("/")
+        url = urllib.parse.urlunsplit(
+            (parts.scheme, host, prefix + "/" + quoted, "", "")
+        )
     if query:
         url += "?" + urllib.parse.urlencode(query)
     return url
@@ -227,7 +271,7 @@ def s3_presign_url(
         raise StorageError("S3 configuration incomplete")
     if method == "GET" and public_ok and cfg.get("public_domain"):
         dom = cfg["public_domain"]
-        if not dom.startswith("http"):
+        if not dom.startswith(("http://", "https://")):
             dom = "https://" + dom
         return dom + "/" + urllib.parse.quote(object_key, safe="/-_.~")
     base_url = s3_url(cfg, object_key, None)
@@ -301,53 +345,26 @@ ROTATE_OLD_KEY_GRACE_SECONDS = 3600
 
 
 def s3_copy_rotate(cfg, key, size, no_store=False):
-    """Copy a just-completed object to a fresh random key and delete the
-    old one, so a still-valid presigned PUT URL can only overwrite an
-    orphan. Best-effort: on any failure keep the original key
-    (content-length binding + short PUT TTL bound the residual window).
-    Single CopyObject is capped at 5 GB by S3/R2; larger objects keep
-    their key. Returns the key the item should record."""
+    """Copy a just-completed object to a fresh random key so a still-valid
+    presigned PUT URL can only overwrite an orphan. Best-effort: on any
+    failure keep the original key (content-length binding + short PUT TTL
+    bound the residual window). Single CopyObject is capped at 5 GB by
+    S3/R2; larger objects keep their key. Returns the key the item should
+    record.
+
+    L21: the intent + new key are persisted and the old key is scheduled
+    for deletion after a grace window rather than deleted immediately,
+    so a crash before the caller repoints the DB can be resumed by
+    cleanup instead of leaving the DB pointing at a deleted object."""
     if size > 5 * 1024 * 1024 * 1024:
         return key
-    prefix = cfg["prefix"]
-    base = key.rsplit("/", 1)[-1]
-    stem = base[:-4] if base.endswith(".bin") else base
-    stem = re.sub(r"-[0-9a-f]{16,32}(-\d+)?$", r"\1", stem)
-    new_key = (prefix + "/" if prefix else "") + stem + "-" + secrets.token_hex(16) + ".bin"
+    _record_pending_rotate(key, size, no_store)
+    new_key = _copy_to_fresh_key(cfg, key, size, no_store)
     if new_key == key:
+        _clear_pending_rotate(key)
         return key
-    try:
-        copy_source = "/" + cfg["bucket"] + "/" + urllib.parse.quote(key, safe="/")
-        extra = {"x-amz-copy-source": copy_source}
-        if no_store:
-            extra.update(
-                {
-                    "x-amz-metadata-directive": "REPLACE",
-                    "Cache-Control": "no-store",
-                    "Content-Type": "application/octet-stream",
-                }
-            )
-        status, _h, resp = s3_open(
-            cfg, "PUT", new_key, payload_hash=hashlib.sha256(b"").hexdigest(), extra=extra
-        )
-        body = resp.read()
-        resp.close()
-        if status >= 400 or b"<Error>" in body:
-            raise StorageError(f"copy HTTP {status}")
-        new_size, _etag = s3_head(cfg, new_key)
-        if new_size != size:
-            raise StorageError("copy size mismatch")
-    except Exception as e:
-        _log.warning("s3 copy-rotate failed for %s: %s (keeping original key)", key, e)
-        try:
-            s3_small(cfg, "DELETE", new_key)
-        except Exception:
-            pass
-        return key
-    try:
-        s3_small(cfg, "DELETE", key)
-    except Exception as e:
-        _log.warning("s3 copy-rotate: old key delete failed %s: %s", key, e)
+    _record_rotated_key(key, new_key)
+    _schedule_pending_delete("s3", key)
     return new_key
 
 
@@ -363,50 +380,237 @@ def _schedule_pending_delete(backend, key, delay=ROTATE_OLD_KEY_GRACE_SECONDS):
         _log.exception("schedule pending delete failed for %s", key)
 
 
+# ---- Persisted rotate intent (L21) --------------------------------------- #
+def _record_pending_rotate(old_key, size, no_store):
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT INTO pending_rotates "
+                "(old_key, size, no_store, created, last_attempt) VALUES (?, ?, ?, ?, ?) "
+                "ON CONFLICT(old_key) DO UPDATE SET size = excluded.size, "
+                "no_store = excluded.no_store",
+                (old_key, int(size or 0), 1 if no_store else 0,
+                 int(time.time()), int(time.time())),
+            )
+    except Exception:
+        _log.exception("record pending rotate failed for %s", old_key)
+
+
+def _record_rotated_key(old_key, new_key):
+    try:
+        with db() as conn:
+            conn.execute(
+                "UPDATE pending_rotates SET new_key = ?, last_attempt = ? "
+                "WHERE old_key = ?",
+                (new_key, int(time.time()), old_key),
+            )
+    except Exception:
+        _log.exception("record rotated key failed for %s", old_key)
+
+
+def _clear_pending_rotate(old_key):
+    try:
+        with db() as conn:
+            conn.execute("DELETE FROM pending_rotates WHERE old_key = ?", (old_key,))
+    except Exception:
+        _log.exception("clear pending rotate failed for %s", old_key)
+
+
+def _db_references_key(key):
+    """True if any DB row/manifest still points at this S3 key."""
+    import json as _json
+
+    with db() as conn:
+        if conn.execute(
+            "SELECT 1 FROM items WHERE storage_key = ?", (key,)
+        ).fetchone():
+            return True
+        if conn.execute(
+            "SELECT 1 FROM inbox_files WHERE storage_key = ?", (key,)
+        ).fetchone():
+            return True
+        if conn.execute(
+            "SELECT 1 FROM collect_submissions WHERE storage_key = ?", (key,)
+        ).fetchone():
+            return True
+        for row in conn.execute(
+            "SELECT files FROM items WHERE files IS NOT NULL AND files LIKE ?",
+            ("%" + key + "%",),
+        ):
+            try:
+                entries = _json.loads(row[0])
+            except (ValueError, TypeError):
+                continue
+            if isinstance(entries, list) and any(
+                isinstance(e, dict) and e.get("key") == key for e in entries
+            ):
+                return True
+    return False
+
+
+def _repoint_db_key(old_key, new_key):
+    """Repoint every DB reference from old_key to new_key. Returns rows changed."""
+    import json as _json
+
+    changed = 0
+    with db() as conn:
+        for table in ("items", "inbox_files", "collect_submissions"):
+            cur = conn.execute(
+                f"UPDATE {table} SET storage_key = ? WHERE storage_key = ?",
+                (new_key, old_key),
+            )
+            changed += cur.rowcount or 0
+        for row in conn.execute(
+            "SELECT code, files FROM items WHERE files IS NOT NULL AND files LIKE ?",
+            ("%" + old_key + "%",),
+        ).fetchall():
+            try:
+                entries = _json.loads(row[1])
+            except (ValueError, TypeError):
+                continue
+            if not isinstance(entries, list):
+                continue
+            dirty = False
+            for e in entries:
+                if isinstance(e, dict) and e.get("key") == old_key:
+                    e["key"] = new_key
+                    dirty = True
+            if dirty:
+                conn.execute(
+                    "UPDATE items SET files = ? WHERE code = ?",
+                    (_json.dumps(entries, ensure_ascii=False), row[0]),
+                )
+                changed += 1
+    return changed
+
+
+def resume_pending_rotates(now=None):
+    """Finish persisted rotate intents (L21), called from cleanup.
+
+    Handles every crash window: intent recorded but copy never ran (copy
+    now), copy done but DB never repointed (repoint now), DB repointed
+    but old key not yet scheduled for deletion (schedule it), and item
+    deleted meanwhile (delete the unreferenced copies). A rotated key
+    that the DB references is never deleted here. Rows younger than
+    10 minutes with no new_key are left alone -- an async rotate thread
+    may still be copying."""
+    ts = int(time.time()) if now is None else int(now)
+    try:
+        with db() as conn:
+            rows = conn.execute(
+                "SELECT old_key, new_key, size, no_store, created, attempts, "
+                "last_attempt FROM pending_rotates ORDER BY created LIMIT 20"
+            ).fetchall()
+    except Exception:
+        return 0
+    if not rows:
+        return 0
+    cfg = s3_cfg()
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        return 0
+    done = 0
+    for row in rows:
+        old_key, new_key = row["old_key"], row["new_key"]
+        size, no_store = row["size"], bool(row["no_store"])
+        if not new_key and ts - row["created"] < 600:
+            continue
+        if row["attempts"] and ts - row["last_attempt"] < 300:
+            continue
+        try:
+            refs_old = _db_references_key(old_key)
+            refs_new = _db_references_key(new_key) if new_key else False
+            if refs_new and not refs_old:
+                _schedule_pending_delete("s3", old_key)
+                _clear_pending_rotate(old_key)
+                done += 1
+                continue
+            # Verify the rotated copy before pointing the DB at it.
+            new_ok = False
+            if new_key:
+                try:
+                    new_size, _etag = s3_head(cfg, new_key)
+                    new_ok = (new_size == size)
+                except Exception:
+                    new_ok = False
+            if not refs_old and not refs_new:
+                # Item deleted while rotating: both keys are orphans.
+                if new_key:
+                    storage_delete("s3", new_key)
+                _schedule_pending_delete("s3", old_key, delay=0)
+                _clear_pending_rotate(old_key)
+                done += 1
+                continue
+            if not new_ok:
+                if size > 5 * 1024 * 1024 * 1024:
+                    _log.warning("pending rotate >5GB cannot copy key=%s; dropping intent", old_key)
+                    _clear_pending_rotate(old_key)
+                    continue
+                new_key = _copy_to_fresh_key(cfg, old_key, size, no_store)
+                if new_key == old_key:
+                    raise StorageError("rotate copy failed")
+                _record_rotated_key(old_key, new_key)
+            _repoint_db_key(old_key, new_key)
+            _schedule_pending_delete("s3", old_key)
+            _clear_pending_rotate(old_key)
+            done += 1
+        except Exception:
+            _log.exception("resume pending rotate failed for %s", old_key)
+            try:
+                with db() as conn:
+                    conn.execute(
+                        "UPDATE pending_rotates SET attempts = attempts + 1, "
+                        "last_attempt = ? WHERE old_key = ?",
+                        (ts, old_key),
+                    )
+            except Exception:
+                pass
+    return done
+
+
 def rotate_key_async(cfg, key, size, no_store, on_rotated, multipart=False):
     """Rotate off the presigned-PUT key.
 
     Multipart objects skip rotation entirely: once CompleteMultipartUpload
     succeeds the uploadId is dead, so no presigned part URL can overwrite
-    the finished object, and the original key is already 128-bit random —
+    the finished object, and the original key is already 128-bit random --
     a server-side copy of hundreds of MB buys ~nothing and blocks issuing
     the pickup code. Single-PUT objects keep rotation (their PUT URL
     stays valid until expiry): small ones synchronously, large ones in a
-    background thread so complete returns first (if the process restarts
-    mid-copy the DB still points at the original key and the PUT URL has
-    expired by then, so nothing is lost)."""
+    background thread so complete returns first.
+
+    L21: the rotate intent is persisted (pending_rotates) before any copy
+    starts, for both paths, so a process restart mid-rotate is resumed by
+    cleanup (resume_pending_rotates) instead of silently leaving the
+    still-valid PUT URL able to overwrite the finished object. The old
+    key is only scheduled for deletion after the DB references the new
+    key; an on_rotated failure never deletes a DB-referenced new key.
+    Residual risk until the copy lands: the PUT URL (short TTL,
+    content-length bound, held only by the uploader) could overwrite the
+    object -- the same trust assumption as the uploader choosing the
+    content in the first place."""
     if multipart:
         return key
-    """Rotate key off its presigned-PUT URL without blocking complete on
-    large copies. Small objects rotate synchronously and the returned key
-    is final. Large objects: returns the original key now (caller records
-    it and issues the code), a background thread copies to a fresh key,
-    calls on_rotated(new_key) to repoint the DB record, and schedules the
-    old key for deletion after a grace window (in-flight downloads that
-    already resolved the old key keep working). Residual risk: until the
-    copy lands, the still-valid PUT URL (short TTL, content-length
-    bound, held only by the uploader) could overwrite the object; the
-    copy then faithfully copies that content. This is the same trust
-    assumption as the uploader choosing the content in the first place,
-    traded against minutes of complete latency on large files."""
+    if size > 5 * 1024 * 1024 * 1024:
+        return key
     if size <= SYNC_ROTATE_MAX_BYTES:
+        # s3_copy_rotate persists the intent/new key and schedules the
+        # old key's deletion; caller records/repoints the DB to new_key.
         return s3_copy_rotate(cfg, key, size, no_store=no_store)
+    _record_pending_rotate(key, size, no_store)
 
     def _run():
         started = time.time()
-        # Copy without deleting the old key yet: reuse s3_copy_rotate
-        # logic via a copy that keeps the source until DB repoint+grace.
         new_key = _copy_to_fresh_key(cfg, key, size, no_store)
         if new_key == key:
-            return
+            return  # intent stays persisted; cleanup retries the copy
+        _record_rotated_key(key, new_key)
         try:
             on_rotated(new_key)
         except Exception:
-            _log.exception("async rotate: DB repoint failed for %s", key)
-            try:
-                s3_small(cfg, "DELETE", new_key)
-            except Exception:
-                pass
+            # Do NOT delete new_key: the DB may already reference it, and
+            # if it does not, resume_pending_rotates will repoint or
+            # clean up. Deleting here was the L21 data-loss path.
+            _log.exception("async rotate: DB repoint failed for %s (intent kept)", key)
             return
         _schedule_pending_delete("s3", key)
         _log.info(
@@ -528,6 +732,10 @@ def _s3_put_file(cfg, key, path, size, cache_control=None):
         raise StorageError("S3 multipart init failed: " + body[:300].decode("utf-8", "replace"))
     upload_id = m.group(1).decode()
     etags = []
+    # L19: register + heartbeat this server-side multipart upload so the
+    # sweep can tell a live slow upload from an abandoned one instead of
+    # aborting everything older than 4h.
+    _multipart_heartbeat(key, upload_id, create=True)
     try:
         offset = 0
         part_no = 1
@@ -554,6 +762,7 @@ def _s3_put_file(cfg, key, path, size, cache_control=None):
             etags.append((part_no, etag))
             offset += part_len
             part_no += 1
+            _multipart_heartbeat(key, upload_id)
         xml = ["<CompleteMultipartUpload>"]
         for n, etag in etags:
             xml.append(f'<Part><PartNumber>{n}</PartNumber><ETag>"{etag}"</ETag></Part>')
@@ -569,7 +778,35 @@ def _s3_put_file(cfg, key, path, size, cache_control=None):
         except Exception:
             pass
         raise
+    finally:
+        _multipart_heartbeat(key, upload_id, done=True)
 
+
+
+def _multipart_heartbeat(key, upload_id, create=False, done=False):
+    """Track server-side multipart uploads in DB (L19). Best-effort: a
+    tracking failure must never fail the upload itself."""
+    try:
+        with db() as conn:
+            if done:
+                conn.execute(
+                    "DELETE FROM multipart_uploads WHERE storage_key = ? AND upload_id = ?",
+                    (key, upload_id),
+                )
+            elif create:
+                conn.execute(
+                    "INSERT OR REPLACE INTO multipart_uploads "
+                    "(storage_key, upload_id, created, heartbeat) VALUES (?, ?, ?, ?)",
+                    (key, upload_id, int(time.time()), int(time.time())),
+                )
+            else:
+                conn.execute(
+                    "UPDATE multipart_uploads SET heartbeat = ? "
+                    "WHERE storage_key = ? AND upload_id = ?",
+                    (int(time.time()), key, upload_id),
+                )
+    except Exception:
+        pass
 
 # ---- WebDAV --------------------------------------------------------------- #
 def _dav_cfg():
@@ -649,6 +886,11 @@ def _dav_open(cfg, method, path, body_file=None, body_len=None, extra=None):
             new_p = urllib.parse.urlsplit(location)
             if (new_p.scheme.lower(), new_p.netloc.lower()) != (old_p.scheme.lower(), old_p.netloc.lower()):
                 auth = None
+            elif (auth or "").startswith("Digest"):
+                # L8: a Digest response is bound to the old URI; reusing it
+                # after a redirect fails auth. Drop it so the server
+                # re-challenges and we answer for the new URI.
+                auth = None
             url = location
             continue
         return status, resp_headers, resp
@@ -692,13 +934,24 @@ def _ftp_cfg():
 def _ftp_connect(cfg):
     if not cfg["host"]:
         raise StorageError("FTP host not configured")
+    # M11: resolve once, fail closed, pin the control connection to a
+    # validated IP. Passive data connections go to the control peer's IP
+    # (trust_server_pasv_ipv4_address off), never to a server-supplied
+    # address, so the data channel cannot be bounced internally either.
     try:
-        validate_outbound_host(cfg["host"], allow_private=allow_private_storage_endpoints())
+        pinned = resolve_pinned_ip(
+            cfg["host"], cfg["port"],
+            allow_private=allow_private_storage_endpoints(),
+        )
     except ValueError as exc:
         raise StorageError(f"FTP host blocked ({exc})")
     try:
         ftp = ftplib.FTP_TLS(timeout=60) if cfg["tls"] else ftplib.FTP(timeout=60)
-        ftp.connect(cfg["host"], cfg["port"], timeout=60)
+        if hasattr(ftp, "trust_server_pasv_ipv4_address"):
+            ftp.trust_server_pasv_ipv4_address = False
+        ftp.connect(pinned or cfg["host"], cfg["port"], timeout=60)
+        # TLS SNI/cert verification and EPSV peer checks use the hostname.
+        ftp.host = cfg["host"]
         ftp.login(cfg["username"] or "anonymous", cfg["password"] or "anonymous@")
         if cfg["tls"]:
             ftp.prot_p()
@@ -734,8 +987,13 @@ def _sftp_cfg():
 def _sftp_connect(cfg):
     if not cfg["host"] or not cfg["username"]:
         raise StorageError("SFTP configuration incomplete (host / username)")
+    # M11: resolve once, fail closed, pin to a validated IP (paramiko
+    # has no hostname-based verification to preserve here).
     try:
-        validate_outbound_host(cfg["host"], allow_private=allow_private_storage_endpoints())
+        pinned = resolve_pinned_ip(
+            cfg["host"], cfg["port"],
+            allow_private=allow_private_storage_endpoints(),
+        )
     except ValueError as exc:
         raise StorageError(f"SFTP host blocked ({exc})")
     try:
@@ -744,7 +1002,7 @@ def _sftp_connect(cfg):
         raise StorageError("paramiko is not installed on server")
     transport = None
     try:
-        transport = paramiko.Transport((cfg["host"], cfg["port"]))
+        transport = paramiko.Transport((pinned or cfg["host"], cfg["port"]))
         transport.connect(username=cfg["username"], password=cfg["password"])
         return transport, paramiko.SFTPClient.from_transport(transport)
     except Exception as e:
@@ -839,8 +1097,74 @@ def _stream_from(resp, limit):
         resp.close()
 
 
+class _ClosableStream:
+    """Iterable byte stream whose close() releases the underlying
+    connection even if iteration never started (L7: a generator's finally
+    does not run when close() is called before the first next(), which
+    leaked S3 responses / FTP sockets on HEAD-style paths)."""
+
+    def __init__(self, gen, close_fn):
+        self._gen = gen
+        self._close_fn = close_fn
+        self._closed = False
+
+    def __iter__(self):
+        return self
+
+    def __next__(self):
+        try:
+            return next(self._gen)
+        except StopIteration:
+            self.close()
+            raise
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            self._gen.close()
+        except Exception:
+            pass
+        try:
+            self._close_fn()
+        except Exception:
+            pass
+
+
+def _skip_bytes(resp, count):
+    """Discard `count` bytes (endpoint ignored our Range header, M15)."""
+    remaining = count
+    while remaining > 0:
+        skipped = resp.read(min(STREAM_CHUNK, remaining))
+        if not skipped:
+            break
+        remaining -= len(skipped)
+
+
+def _range_skip_needed(status, headers, start):
+    """How many leading bytes to discard so the stream begins at `start`
+    even when the endpoint ignored Range (200 full body) or answered a
+    Content-Range beginning before the requested offset."""
+    if not start:
+        return 0
+    if status == 200:
+        return start
+    content_range = (headers or {}).get("content-range", "")
+    m = re.match(r"bytes\s+(\d+)-", content_range or "")
+    if m:
+        actual = int(m.group(1))
+        if actual < start:
+            return start - actual
+        if actual > start:
+            raise StorageError("range response starts past requested offset")
+    return 0
+
+
 def storage_stream(backend, key, start=0, end=None):
-    """Stream bytes [start, end] (inclusive; end=None -> EOF) from backend."""
+    """Stream bytes [start, end] (inclusive; end=None -> EOF) from backend.
+    The returned stream is closable; close() releases the underlying
+    connection whether or not iteration started (L7)."""
     limit = None if end is None else end - start + 1
     if backend == "local":
         path = _local_path(key)
@@ -848,30 +1172,36 @@ def storage_stream(backend, key, start=0, end=None):
             raise FileNotFoundError("local blob missing")
         fh = open(path, "rb")
         fh.seek(start)
-        return _stream_from(fh, limit)
+        return _ClosableStream(_stream_from(fh, limit), fh.close)
     if backend == "s3":
         cfg = s3_cfg()
         extra = {}
         if start or end is not None:
             extra["Range"] = f"bytes={start}-{'' if end is None else end}"
-        status, _h, resp = s3_open(cfg, "GET", key, extra=extra or None)
-        s3_check(status, resp, "GET")
-        return _stream_from(resp, limit)
+        status, headers, resp = s3_open(cfg, "GET", key, extra=extra or None)
+        try:
+            s3_check(status, resp, "GET")
+            # M15: S3-compatible endpoints that ignore Range return 200
+            # with the full object; skip to the requested offset instead
+            # of serving misaligned bytes under a 206.
+            _skip_bytes(resp, _range_skip_needed(status, headers, start))
+        except Exception:
+            resp.close()
+            raise
+        return _ClosableStream(_stream_from(resp, limit), resp.close)
     if backend == "webdav":
         cfg = _dav_cfg()
         extra = {}
         if start or end is not None:
             extra["Range"] = f"bytes={start}-{'' if end is None else end}"
-        status, _h, resp = _dav_open(cfg, "GET", key, extra=extra or None)
-        _dav_check(status, resp, "GET")
-        if start and status == 200:
-            to_skip = start
-            while to_skip > 0:
-                skipped = resp.read(min(STREAM_CHUNK, to_skip))
-                if not skipped:
-                    break
-                to_skip -= len(skipped)
-        return _stream_from(resp, limit)
+        status, headers, resp = _dav_open(cfg, "GET", key, extra=extra or None)
+        try:
+            _dav_check(status, resp, "GET")
+            _skip_bytes(resp, _range_skip_needed(status, headers, start))
+        except Exception:
+            resp.close()
+            raise
+        return _ClosableStream(_stream_from(resp, limit), resp.close)
     if backend == "ftp":
         cfg = _ftp_cfg()
         ftp = _ftp_connect(cfg)
@@ -899,14 +1229,23 @@ def storage_stream(backend, key, start=0, end=None):
                         remaining -= len(data)
                     yield data
             finally:
-                sock.close()
-                try:
-                    ftp.voidresp()
-                    ftp.quit()
-                except Exception:
-                    ftp.close()
+                _close_ftp()
 
-        return gen()
+        def _close_ftp():
+            try:
+                sock.close()
+            except Exception:
+                pass
+            try:
+                ftp.voidresp()
+                ftp.quit()
+            except Exception:
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+
+        return _ClosableStream(gen(), _close_ftp)
     if backend == "sftp":
         cfg = _sftp_cfg()
         transport, sftp = _sftp_connect(cfg)
@@ -925,12 +1264,23 @@ def storage_stream(backend, key, start=0, end=None):
             finally:
                 transport.close()
 
-        return gen()
+        def _close_sftp():
+            try:
+                fh.close()
+            except Exception:
+                pass
+            transport.close()
+
+        return _ClosableStream(gen(), _close_sftp)
     raise StorageError("Unknown storage backend: " + backend)
 
 
 def storage_read(backend, key):
-    return b"".join(storage_stream(backend, key))
+    stream = storage_stream(backend, key)
+    try:
+        return b"".join(stream)
+    finally:
+        stream.close()
 
 
 def storage_delete(backend, key):
@@ -959,7 +1309,17 @@ def storage_delete(backend, key):
                 try:
                     ftp.delete(key)
                 except ftplib.error_perm as e:
-                    if not str(e).startswith("550"):
+                    # M16: 550 covers both "no such file" and "permission
+                    # denied". Only an explicit not-found counts as gone;
+                    # anything else returns False so the DB record is kept
+                    # and the delete retried instead of orphaning bytes.
+                    msg = str(e).lower()
+                    not_found = any(
+                        s in msg
+                        for s in ("no such", "not found", "does not exist",
+                                  "no file", "file unavailable")
+                    ) and "permission" not in msg and "denied" not in msg
+                    if not not_found:
                         raise
             finally:
                 try:
@@ -971,8 +1331,14 @@ def storage_delete(backend, key):
             try:
                 try:
                     sftp.remove(key)
-                except OSError:
-                    pass  # already gone
+                except OSError as e:
+                    # M16: only ENOENT means already gone; permission and
+                    # other errors must surface as False.
+                    import errno as _errno
+
+                    if getattr(e, "errno", None) != _errno.ENOENT and \
+                            "no such file" not in str(e).lower():
+                        raise
             finally:
                 sftp.close()
                 transport.close()

@@ -9,7 +9,7 @@ from flask.sessions import SecureCookieSessionInterface
 
 from fcb.cleanup import start_cleanup_thread
 from fcb.config import ABS_MAX_BYTES, paths
-from fcb.db import init_db
+from fcb.db import effective_max_bytes, effective_single_bytes, init_db
 from fcb.routes.admin import admin_bp
 from fcb.routes.cli import cli_bp
 from fcb.routes.collect import collect_bp
@@ -42,6 +42,58 @@ def _is_api_path():
         or p.startswith("/raw/")
     )
 
+
+
+# ---- Per-route request body limits (H3) ---------------------------------- #
+# The global MAX_CONTENT_LENGTH (30GB) is only a backstop. Each route gets
+# a limit sized to what it legitimately accepts, applied in before_request
+# BEFORE any multipart/JSON parsing or auth work, so an unauthenticated
+# client cannot spool gigabytes to disk/tmpfs through a JSON or chunk
+# endpoint. Werkzeug enforces request.max_content_length while parsing
+# forms/JSON and while reading request.stream (chunked bodies included);
+# a declared Content-Length over the limit is rejected immediately.
+_JSON_BODY_LIMIT = 1024 * 1024          # init/complete/admin/p2p/manage JSON
+_PART_BODY_LIMIT = 11 * 1024 * 1024     # 10MiB chunk + multipart overhead
+_MCP_BODY_LIMIT = 25 * 1024 * 1024      # route cap is 24MiB (base64 shares)
+_OVERHEAD = 8 * 1024 * 1024             # multipart/encryption overhead
+
+
+def _configured_limit(single=False):
+    """Configured effective upload ceiling + overhead, ABS-capped."""
+    try:
+        limit = effective_max_bytes()
+        if single:
+            limit = min(limit, effective_single_bytes())
+    except Exception:
+        limit = ABS_MAX_BYTES
+    return min(limit, ABS_MAX_BYTES) + _OVERHEAD
+
+
+def _body_limit_for_request():
+    if request.method not in ("POST", "PUT", "PATCH", "DELETE"):
+        return None
+    path = request.path or ""
+    if path in ("/api/upload/part", "/api/upload/v3/part"):
+        return _PART_BODY_LIMIT
+    if path == "/mcp":
+        return _MCP_BODY_LIMIT
+    if path.startswith("/mcp/upload/"):
+        return _configured_limit(single=True)
+    if path == "/api/upload":
+        # Single-shot (possibly a multi-file encrypted container): the
+        # configured per-item total is the ceiling.
+        return _configured_limit()
+    if path == "/upload" or path.startswith("/upload/"):
+        return _configured_limit(single=True)
+    if path.startswith("/api/collect/") and path.endswith("/submit"):
+        return _configured_limit(single=True)
+    if path.startswith("/api/inbox/") and path.endswith("/submit"):
+        return _configured_limit(single=True)
+    # Everything else with a body is a JSON/form control endpoint
+    # (upload init/complete/abort, admin, p2p signaling, collect/inbox
+    # create+manage, fetch burned, ...). 1MiB covers the largest legit
+    # payloads (multipart etag lists, SDP, file manifests).
+    return _JSON_BODY_LIMIT
 
 class AdaptiveSessionInterface(SecureCookieSessionInterface):
     """Set Secure cookie flag automatically on HTTPS while allowing local HTTP self-hosting."""
@@ -81,6 +133,14 @@ def create_app(data_dir=None, start_cleanup=True):
     app.register_blueprint(collect_bp)
     app.register_blueprint(cli_bp)
     app.register_blueprint(mcp_bp)
+
+    @app.before_request
+    def _limit_request_body():
+        limit = _body_limit_for_request()
+        if limit is not None:
+            request.max_content_length = limit
+            if request.content_length is not None and request.content_length > limit:
+                abort(413)
 
     @app.before_request
     def _block_static_backups():

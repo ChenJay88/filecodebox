@@ -194,7 +194,12 @@ def emit_webhook_event(event, data):
     enabled_events = {
         e.strip() for e in (get_setting("webhook_events") or "").split(",") if e.strip()
     }
-    if enabled_events and event not in enabled_events:
+    # L13: an empty event list means "send none", not "send all". This is
+    # safe for untouched installs: the default setting value is the full
+    # explicit list (config.DEFAULT_SETTINGS), and get_setting falls back
+    # to that default when no row exists -- only an admin who deliberately
+    # cleared the field has an empty stored value.
+    if event not in enabled_events:
         return
     fmt = get_setting("webhook_format") or "auto"
     secret = get_setting("webhook_secret") or ""

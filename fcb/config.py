@@ -151,13 +151,44 @@ import re as _re
 
 def strict_int(value):
     """Parse an int strictly: rejects bool/float/list/dict and non-digit
-    strings (JSON true / 1.5 / "1e3" must not silently become sizes)."""
+    strings (JSON true / 1.5 / "1e3" must not silently become sizes).
+    Absurdly long digit strings return None instead of tripping Python's
+    int-conversion digit cap with a ValueError (L2)."""
     if isinstance(value, bool):
         return None
     if isinstance(value, int):
         return value
-    if isinstance(value, str) and _re.fullmatch(r"-?\d+", value.strip()):
-        return int(value.strip())
+    if isinstance(value, str):
+        s = value.strip()
+        # No legitimate size/count in this app needs >18 digits; rejecting
+        # longer strings here also avoids the 4300-digit int() ValueError.
+        if len(s) <= 19 and _re.fullmatch(r"-?\d+", s):
+            try:
+                return int(s)
+            except ValueError:
+                return None
+    return None
+
+
+def strict_bool(value):
+    """Parse a bool strictly: True/False for bool, int 0/1, and the strings
+    "0"/"1"/"true"/"false" (case-insensitive, stripped). Anything else --
+    including None, "yes", 2, lists -- returns None so callers can 400
+    instead of silently inverting privacy semantics (M19/L1)."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int):
+        if value == 0:
+            return False
+        if value == 1:
+            return True
+        return None
+    if isinstance(value, str):
+        s = value.strip().lower()
+        if s in ("1", "true"):
+            return True
+        if s in ("0", "false"):
+            return False
     return None
 
 

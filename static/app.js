@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "21";
+const I18N_VER = "22";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const MAX_FILE = 30 * 1024 * 1024 * 1024;
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
@@ -1162,6 +1162,7 @@ $("btnSend").onclick = async () => {
     lastResult = { expires_at: done.expires_at, burn: $("chkBurn").checked, max_downloads: done.max_downloads, strong: !!done.secret };
     $("outCode").innerHTML = done.code.split("").map(c => "<span>" + c + "</span>").join("");
     $("outLink").value = link;
+    renderQr("sendQrBox", "sendQrSvg", link);
     renderOutNote();
     $("sendResult").style.display = "block";
     const shareStr = done.secret ? t("share_text_strong", { link }) : t("share_text", { link, code: done.code });
@@ -1183,6 +1184,7 @@ function resetSend() {
   clearPendingAutoCopy();
   lastResult = null; lastSendStatusKey = null;
   $("sendResult").style.display = "none"; $("sendMsg").textContent = "";
+  if ($("sendQrBox")) $("sendQrBox").style.display = "none";
   $("progWrap").style.display = "none"; $("progBar").style.width = "0";
   clearFile(); $("textInput").value = "";
   window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1773,10 +1775,23 @@ $("donateModal").onclick = e => { if (e.target === $("donateModal")) $("donateMo
   });
 });
 
+function renderQr(boxId, svgId, url) {
+  const box = $(boxId), target = $(svgId);
+  if (!box || !target || !window.FCBQR) return;
+  const svg = url ? window.FCBQR.renderQrSvg(url, 156) : "";
+  if (svg) {
+    target.innerHTML = svg;
+    box.style.display = "flex";
+  } else {
+    target.innerHTML = "";
+    box.style.display = "none";
+  }
+}
+
 /* Expose shared helpers to features.js (P2P + Collect Box) */
 window.FCB = {
   $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, copyTextSafe, saveBlob, safeFileName,
-  makeFileRow, swStartDownload, ensureSW, switchMainTab, setCode, doLookup,
+  makeFileRow, swStartDownload, ensureSW, switchMainTab, setCode, doLookup, renderQr,
   uploadEncryptedFiles,
   getSiteConfig: () => siteConfig,
   onLangApplied: null,

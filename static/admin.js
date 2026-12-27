@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "21";
+const I18N_VER = "22";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const I18N = {};
 

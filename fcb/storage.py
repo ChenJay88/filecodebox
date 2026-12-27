@@ -743,7 +743,7 @@ def storage_delete(backend, key):
 
 
 def storage_test(backend):
-    """Write + read back + delete a tiny probe object. Returns (ok, code_or_detail)."""
+    """Write + full read + partial Range read + delete probe object. Returns (ok, code_or_detail)."""
     probe_code = "probe" + secrets.token_hex(3)
     tmp = os.path.join(paths.tmp_dir, probe_code + ".part")
     payload = ("fcb-storage-test-" + probe_code).encode()
@@ -752,9 +752,12 @@ def storage_test(backend):
             fh.write(payload)
         key = storage_save(backend, probe_code, tmp)
         back = storage_read(backend, key)
+        part = b"".join(storage_stream(backend, key, start=4, end=11))
         storage_delete(backend, key)
         if back != payload:
             return False, "mismatch"
+        if part != payload[4:12]:
+            return False, "range_mismatch"
         return True, "ok"
     except FileNotFoundError:
         return False, "not_found_after_write"

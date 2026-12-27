@@ -23,6 +23,7 @@ jobs:
         run: pytest -v
       - name: Verify frontend JS syntax
         run: |
+          node --check static/qr.js
           node --check static/app.js
           node --check static/features.js
           node --check static/admin.js

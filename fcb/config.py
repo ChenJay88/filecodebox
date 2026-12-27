@@ -3,6 +3,22 @@
 import os
 import time
 
+
+def _load_app_version():
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    vpath = os.path.join(root, "VERSION")
+    try:
+        with open(vpath, encoding="utf-8") as fh:
+            ver = fh.read().strip()
+            if ver:
+                return ver
+    except OSError:
+        pass
+    return "2.1.0"
+
+
+APP_VERSION = _load_app_version()
+
 ABS_MAX_BYTES = 30 * 1024 * 1024 * 1024  # 30 GB hard ceiling per item
 EXPIRY_OPTIONS = {600, 3600, 21600, 86400, 604800, 2592000}  # 10m / 1h / 6h / 1d / 7d / 30d
 CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789"

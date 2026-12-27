@@ -93,13 +93,15 @@ def test_ssrf_blocks_private_storage_and_webhook_endpoints(admin_client):
 
 def test_adaptive_session_cookie_secure(app):
     c = app.test_client()
-    # Plain HTTP setup -> no Secure flag so local HTTP works
+    # Plain HTTP setup -> no Secure flag & no HSTS so local HTTP works
     r_http = c.post("/api/admin/setup", json={"password": "StrongPassword!2026"})
     cookie_http = r_http.headers.get("Set-Cookie", "")
     assert "HttpOnly" in cookie_http
     assert "Secure" not in cookie_http
+    assert "Strict-Transport-Security" not in r_http.headers
+    assert "Permissions-Policy" in r_http.headers
 
-    # Spoofed X-Forwarded-Proto from UNTRUSTED remote_addr must NOT flip Secure
+    # Spoofed X-Forwarded-Proto from UNTRUSTED remote_addr must NOT flip Secure or HSTS
     c_spoof = app.test_client()
     r_spoof = c_spoof.post(
         "/api/admin/login",
@@ -107,8 +109,9 @@ def test_adaptive_session_cookie_secure(app):
         headers={"X-Forwarded-Proto": "https"},
     )
     assert "Secure" not in r_spoof.headers.get("Set-Cookie", "")
+    assert "Strict-Transport-Security" not in r_spoof.headers
 
-    # Native HTTPS request -> Secure flag automatically enforced even without trusted_proxies
+    # Native HTTPS request -> Secure flag & HSTS automatically enforced
     c_tls = app.test_client()
     r_tls = c_tls.post(
         "/api/admin/login",
@@ -116,6 +119,7 @@ def test_adaptive_session_cookie_secure(app):
         json={"password": "StrongPassword!2026"},
     )
     assert "Secure" in r_tls.headers.get("Set-Cookie", "")
+    assert "max-age=" in r_tls.headers.get("Strict-Transport-Security", "")
 
     # HTTPS via trusted reverse proxy -> Secure flag automatically enforced
     set_settings({"trusted_proxies": "127.0.0.1"})
@@ -214,7 +218,7 @@ def test_i18n_packs_complete_and_zero_hardcoded_chinese_in_ui():
         assert set(packs[lang].keys()) == base_keys, f"Key mismatch in {lang}"
 
     # Verify every static data-i18n key exists and no CJK copy is hardcoded in UI source
-    for rel in ("static/index.html", "static/admin.html", "static/app.js", "static/features.js", "static/admin.js"):
+    for rel in ("static/index.html", "static/admin.html", "static/qr.js", "static/app.js", "static/features.js", "static/admin.js"):
         txt = open(os.path.join(root, rel), encoding="utf-8").read()
         for key in re.findall(r'data-i18n(?:-(?:html|ph|title))?="([^"]+)"', txt):
             assert key in base_keys, f"Missing i18n key {key} referenced in {rel}"

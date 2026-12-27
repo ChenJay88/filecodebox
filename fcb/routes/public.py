@@ -12,6 +12,7 @@ from flask import Blueprint, Response, current_app, jsonify, request, send_from_
 
 from fcb.cleanup import delete_item
 from fcb.config import (
+    APP_VERSION,
     BACKENDS,
     EXPIRY_OPTIONS,
     crypto_version,
@@ -243,7 +244,14 @@ def apple_touch_icon():
 
 @public_bp.route("/api/health")
 def health():
-    return jsonify({"ok": True})
+    try:
+        with db() as conn:
+            conn.execute("SELECT 1").fetchone()
+        if not os.path.isdir(paths.tmp_dir) or not os.access(paths.tmp_dir, os.W_OK):
+            return jsonify({"ok": False, "error": "storage_unwritable"}), 503
+    except Exception:
+        return jsonify({"ok": False, "error": "db_unavailable"}), 503
+    return jsonify({"ok": True, "version": APP_VERSION})
 
 
 @public_bp.route("/api/config")

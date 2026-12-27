@@ -1,6 +1,6 @@
 # 文件快递柜 · FileCodeBox
 
-端到端加密的文件与文字快传工具（v2.0.0）：默认浏览器端加密、全后端流式大文件传输、WebRTC P2P 直传、反向收件箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
+端到端加密的文件与文字快传工具（v2.1.0）：默认浏览器端加密、全后端流式大文件传输、离线二维码扫码快取、WebRTC P2P 直传、反向收件箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
 
 线上实例：[wjkdg.com](https://wjkdg.com) / [filecodebox.com](https://filecodebox.com)
 
@@ -17,7 +17,7 @@
   - `curl -T file https://host/upload/file.zip?format=code` 一行命令快传，`curl https://host/raw/CODE` 直接拉取（自动拦截 E2EE 密文且不消耗次数）。
   - Streamable HTTP `/mcp`（JSON-RPC `2025-03-26`）：提供 `share_text`、`share_file`、`share_parcel`、`pickup_code`（拒绝解密 E2EE）、`create_drop_slot`、`check_drop_slot`（支持长轮询等待人类投递）、`create_upload_ticket`（一次性流式 PUT 大文件票据）。
   - Webhook 支持飞书 / 钉钉 / Bark / 通用 JSON + `X-FCB-Signature` HMAC-SHA256 签名，内置严格 SSRF/DNS 防护与禁重定向，仅推送元数据。
-- **深色模式 & PWA**：支持跟随系统 / 浅色 / 深色三态切换；安装 PWA 后可从手机系统相册/文件分享菜单直接寄件。
+- **深色模式、PWA 与离线二维码**：支持跟随系统 / 浅色 / 深色三态切换；安装 PWA 后可从手机系统相册/文件分享菜单直接寄件；寄件链接、高强度加密链接、P2P 房间与反向收件箱全部支持**纯本地离线生成标准 SVG 二维码**（不请求外部接口，零密钥泄漏风险），手机扫码即开。
 - **公网防刷与生产级安全基线**：首次访问 `/admin` 向导初始化管理员密码（取消固定默认密码，保留 `data/reset-password.txt` 救援）、`TRUSTED_PROXIES` 反代头防伪造、出站 SSRF 防护、Cloudflare Turnstile 人机验证、单 IP 日次数与日流量限制、本机磁盘保底空间保护、多 Worker 清理文件锁、自适应 HTTPS Cookie。
 - **5 语种独立语言包**：简体中文 / 繁體中文 / English / 日本語 / 한국어，前后台全部由 `/static/i18n/*.json` 驱动。
 

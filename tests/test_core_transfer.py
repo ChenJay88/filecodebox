@@ -15,7 +15,20 @@ from fcb.db import db
 
 def test_health_and_public_config(client):
     r = client.get("/api/health")
-    assert r.status_code == 200 and r.get_json()["ok"] is True
+    hj = r.get_json()
+    assert r.status_code == 200 and hj["ok"] is True and hj["version"]
+
+    # JSON error handlers on API routes return structured JSON instead of HTML
+    r404 = client.get("/api/does-not-exist")
+    assert r404.status_code == 404 and r404.get_json()["error"] == "not_found"
+    r405 = client.delete("/api/health")
+    assert r405.status_code == 405 and r405.get_json()["error"] == "method_not_allowed"
+
+    # Verify performance indexes exist in SQLite
+    with db() as conn:
+        idxs = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+    assert "idx_items_ip_created" in idxs
+    assert "idx_collect_boxes_ip_created" in idxs
 
     cfg = client.get("/api/config").get_json()
     assert cfg["uploads_enabled"] is True
@@ -26,8 +39,10 @@ def test_health_and_public_config(client):
     assert 600 in cfg["expiry_options"]
     assert 86400 in cfg["expiry_options"]
 
-    # PWA manifest and Service Worker served cleanly
+    # PWA manifest, Service Worker, and offline QR script served cleanly
     assert client.get("/manifest.json").status_code == 200
+    qr = client.get("/static/qr.js?v=22")
+    assert qr.status_code == 200 and "immutable" in qr.headers.get("Cache-Control", "")
     sw = client.get("/sw.js")
     assert sw.status_code == 200
     assert sw.headers.get("Service-Worker-Allowed") == "/"

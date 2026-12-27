@@ -22,6 +22,8 @@ def db():
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA busy_timeout=15000")
     conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA temp_store=MEMORY")
+    conn.execute("PRAGMA cache_size=-16000")
     try:
         yield conn
         conn.commit()
@@ -188,6 +190,8 @@ def init_db():
         conn.execute("UPDATE items SET storage_key = code || '.bin' WHERE storage_key IS NULL")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_expires ON items (expires)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_created ON items (created)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_items_ip_created ON items (ip_hash, created)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_collect_boxes_ip_created ON collect_boxes (ip_hash, created)")
 
         # Additive migration for v2.0.0 -> v2.0.1 p2p_rooms ip_hash column
         p2p_cols = {r[1] for r in conn.execute("PRAGMA table_info(p2p_rooms)")}

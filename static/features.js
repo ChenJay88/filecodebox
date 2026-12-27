@@ -82,8 +82,10 @@
       msg.className = "msg err"; msg.textContent = mapApiErr(res, "p2p_create_failed"); return;
     }
     const { code, sender_token: token, ice_servers: iceServers } = res.json;
+    const p2pUrl = location.origin + "/#p2p/" + code;
     $("p2pOutCode").innerHTML = code.split("").map(c => "<span>" + c + "</span>").join("");
-    $("p2pOutLink").value = location.origin + "/#p2p/" + code;
+    $("p2pOutLink").value = p2pUrl;
+    if (F.renderQr) F.renderQr("p2pQrBox", "p2pQrSvg", p2pUrl);
     $("p2pSendResult").style.display = "block";
     $("btnP2pCancel").style.display = "";
     $("btnP2pFallback").style.display = "";
@@ -216,8 +218,10 @@
         body: JSON.stringify({ fallback_code: fbRef })
       });
       cleanupP2p(false);
+      const fbUrl = location.origin + "/#" + fbRef;
       $("p2pOutCode").innerHTML = done.code.split("").map(c => "<span>" + c + "</span>").join("");
-      $("p2pOutLink").value = location.origin + "/#" + fbRef;
+      $("p2pOutLink").value = fbUrl;
+      if (F.renderQr) F.renderQr("p2pQrBox", "p2pQrSvg", fbUrl);
       msg.className = "msg ok"; msg.textContent = t("p2p_fallback_done", { code: done.code });
     } catch (e) {
       msg.className = "msg err"; msg.textContent = e.message || t("network_error");
@@ -413,9 +417,11 @@
     const { drop_code: code, manage_token: token, expires_at } = res.json;
     lastCreatedBox = { code, token, title, expires_at };
     saveRecentBox(lastCreatedBox);
+    const dropUrl = location.origin + "/#collect/" + code;
     $("colOutCode").innerHTML = code.split("").map(c => "<span>" + c + "</span>").join("");
-    $("colOutDropLink").value = location.origin + "/#collect/" + code;
+    $("colOutDropLink").value = dropUrl;
     $("colOutManageLink").value = location.origin + "/#collect-manage/" + code + "." + token;
+    if (F.renderQr) F.renderQr("colQrBox", "colQrSvg", dropUrl);
     $("colCreateResult").style.display = "block";
     msg.className = "msg ok"; msg.textContent = t("col_created_ok");
   };

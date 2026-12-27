@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
 """Flask application factory for FileCodeBox."""
+import logging
 import os
 
-from flask import Flask, request
+from flask import Flask, jsonify, request
 from flask.sessions import SecureCookieSessionInterface
 
 from fcb.cleanup import start_cleanup_thread
@@ -16,6 +17,29 @@ from fcb.routes.p2p import p2p_bp
 from fcb.routes.public import public_bp
 from fcb.security import _is_trusted_proxy, load_or_create_secret_key
 
+_log = logging.getLogger("filecodebox")
+
+
+def _is_effective_https():
+    if request.is_secure:
+        return True
+    if _is_trusted_proxy((request.remote_addr or "").strip()):
+        proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        return proto == "https"
+    return False
+
+
+def _is_api_path():
+    p = request.path or ""
+    return (
+        p.startswith("/api/")
+        or p == "/mcp"
+        or p.startswith("/mcp/")
+        or p == "/upload"
+        or p.startswith("/upload/")
+        or p.startswith("/raw/")
+    )
+
 
 class AdaptiveSessionInterface(SecureCookieSessionInterface):
     """Set Secure cookie flag automatically on HTTPS while allowing local HTTP self-hosting."""
@@ -26,12 +50,7 @@ class AdaptiveSessionInterface(SecureCookieSessionInterface):
             return True
         if mode in ("0", "false", "no"):
             return False
-        if request.is_secure:
-            return True
-        if _is_trusted_proxy((request.remote_addr or "").strip()):
-            proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
-            return proto == "https"
-        return False
+        return _is_effective_https()
 
 
 def create_app(data_dir=None, start_cleanup=True):
@@ -60,11 +79,39 @@ def create_app(data_dir=None, start_cleanup=True):
     app.register_blueprint(cli_bp)
     app.register_blueprint(mcp_bp)
 
+    @app.errorhandler(404)
+    def handle_404(err):
+        if _is_api_path():
+            return jsonify({"error": "not_found"}), 404
+        return err
+
+    @app.errorhandler(405)
+    def handle_405(err):
+        if _is_api_path():
+            return jsonify({"error": "method_not_allowed"}), 405
+        return err
+
+    @app.errorhandler(413)
+    def handle_413(err):
+        if _is_api_path():
+            return jsonify({"error": "too_large"}), 413
+        return err
+
+    @app.errorhandler(500)
+    def handle_500(err):
+        _log.exception("Unhandled server error on %s %s", request.method, request.path)
+        if _is_api_path():
+            return jsonify({"error": "internal_error"}), 500
+        return err
+
     @app.after_request
     def security_headers(resp):
         resp.headers["X-Content-Type-Options"] = "nosniff"
         resp.headers["X-Frame-Options"] = "DENY"
         resp.headers["Referrer-Policy"] = "no-referrer"
+        resp.headers["Permissions-Policy"] = "camera=(), microphone=(), geolocation=(), payment=(), usb=()"
+        if _is_effective_https():
+            resp.headers["Strict-Transport-Security"] = "max-age=15552000"
         resp.headers["Content-Security-Policy"] = (
             "default-src 'self'; "
             "script-src 'self' 'wasm-unsafe-eval' https://challenges.cloudflare.com; "
@@ -75,7 +122,9 @@ def create_app(data_dir=None, start_cleanup=True):
             "frame-src 'self' https://challenges.cloudflare.com; "
             "object-src 'none'; base-uri 'self'; form-action 'self'"
         )
-        if request.path.startswith("/static/") or request.path in (
+        if request.path.startswith("/static/") and request.args.get("v"):
+            resp.headers["Cache-Control"] = "public, max-age=31536000, immutable"
+        elif request.path.startswith("/static/") or request.path in (
             "/favicon.ico",
             "/favicon.svg",
             "/apple-touch-icon.png",

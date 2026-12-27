@@ -362,5 +362,6 @@
   "adm_sec_pw": "Change Admin Password",
   "adm_pw_cur": "Current password",
   "adm_pw_new": "New password (min 8 chars)",
-  "adm_pw_btn": "Update password"
+  "adm_pw_btn": "Update password",
+  "qr_scan_hint": "Scan on your phone to open directly (generated locally offline)"
 }

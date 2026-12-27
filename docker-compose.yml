@@ -1,6 +1,7 @@
 services:
   filecodebox:
     image: 52799chen/filecodebox:latest
+    build: .
     container_name: filecodebox
     restart: unless-stopped
     ports:
@@ -14,7 +15,7 @@ services:
       # Optional: auto (default, sets Secure on HTTPS), 1 (always Secure), 0 (LAN HTTP)
       # - COOKIE_SECURE=auto
     healthcheck:
-      test: ["CMD", "python3", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/api/health')"]
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health', timeout=4)"]
       interval: 30s
       timeout: 5s
       retries: 3

@@ -133,6 +133,9 @@ def run_cleanup_once(now=None):
                             os.remove(path)
                         except OSError:
                             pass
+            with db() as conn:
+                conn.execute("PRAGMA optimize")
+                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         except Exception:
             pass
         return True

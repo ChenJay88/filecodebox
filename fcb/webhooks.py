@@ -10,7 +10,7 @@ import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
-from fcb.config import WEBHOOK_EVENTS, WEBHOOK_FORMATS
+from fcb.config import APP_VERSION, WEBHOOK_EVENTS, WEBHOOK_FORMATS
 from fcb.db import get_setting
 from fcb.security import resolve_and_validate_outbound_url
 
@@ -120,7 +120,7 @@ def send_webhook_once(url, event, data, *, fmt="auto", secret="", allow_private=
     headers = {
         "Host": parts.netloc,
         "Content-Type": "application/json; charset=utf-8",
-        "User-Agent": "FileCodeBox-Webhook/2.0",
+        "User-Agent": f"FileCodeBox-Webhook/{APP_VERSION}",
         "X-FCB-Event": event,
     }
     if secret:

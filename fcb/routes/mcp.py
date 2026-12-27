@@ -14,7 +14,7 @@ import urllib.parse
 from flask import Blueprint, jsonify, request
 
 from fcb.cleanup import delete_item
-from fcb.config import BACKENDS, EXPIRY_OPTIONS, paths
+from fcb.config import APP_VERSION, BACKENDS, EXPIRY_OPTIONS, paths
 from fcb.db import (
     db,
     effective_max_bytes,
@@ -689,7 +689,7 @@ def mcp_endpoint():
                 {
                     "protocolVersion": MCP_PROTOCOL_VERSION,
                     "capabilities": {"tools": {}},
-                    "serverInfo": {"name": "filecodebox", "version": "2.0.1"},
+                    "serverInfo": {"name": "filecodebox", "version": APP_VERSION},
                 },
             )
         )

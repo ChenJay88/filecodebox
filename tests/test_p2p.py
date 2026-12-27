@@ -3,6 +3,12 @@
 import json
 
 
+def _events(client, code, token):
+    r = client.post(f"/api/p2p/room/{code}/events-ticket", headers={"X-P2P-Token": token})
+    assert r.status_code == 200, r.get_data(as_text=True)
+    return client.get(f"/api/p2p/room/{code}/events?once=1&ticket={r.get_json()['ticket']}")
+
+
 def test_p2p_full_signaling_and_fallback_flow(client):
     # Sender creates room
     r = client.post(
@@ -28,7 +34,7 @@ def test_p2p_full_signaling_and_fallback_flow(client):
     assert client.post(f"/api/p2p/room/{code}/join").status_code == 409
 
     # Sender polls SSE (?once=1) and sees peer_joined
-    ev_s = client.get(f"/api/p2p/room/{code}/events?once=1&token={s_tok}")
+    ev_s = _events(client, code, s_tok)
     assert ev_s.status_code == 200
     assert "peer_joined" in ev_s.get_data(as_text=True)
 
@@ -51,7 +57,7 @@ def test_p2p_full_signaling_and_fallback_flow(client):
         ).status_code
         == 200
     )
-    ev_r = client.get(f"/api/p2p/room/{code}/events?once=1&token={r_tok}")
+    ev_r = _events(client, code, r_tok)
     assert "v=0-offer" in ev_r.get_data(as_text=True)
 
     # Receiver cannot trigger fallback (sender-only)
@@ -71,7 +77,7 @@ def test_p2p_full_signaling_and_fallback_flow(client):
         headers={"X-P2P-Token": s_tok},
     )
     assert fb.status_code == 200
-    ev_r2 = client.get(f"/api/p2p/room/{code}/events?once=1&token={r_tok}")
+    ev_r2 = _events(client, code, r_tok)
     assert "XYZ234.secret123456" in ev_r2.get_data(as_text=True)
 
     # Close room

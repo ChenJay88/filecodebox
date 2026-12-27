@@ -7,7 +7,17 @@ import threading
 import time
 import zipfile
 
+import pytest
+
 from fcb.db import set_settings
+
+
+@pytest.fixture(autouse=True)
+def _mcp_token_opt_out(app):
+    # MCP requires a Bearer <redacted> by default; these flow tests opt out
+    # explicitly (the bearer test re-enables it).
+    with app.app_context():
+        set_settings({"mcp_require_token": "0"})
 
 
 def _mcp(client, method, params=None, headers=None):
@@ -86,6 +96,7 @@ def test_mcp_share_text_file_parcel_and_e2ee_refusal(client):
     p_pick = _mcp(client, "tools/call", {"name": "pickup_code", "arguments": {"code": p_code}}).get_json()["result"]["structuredContent"]
     assert p_pick["type"] == "parcel" and p_pick["file_count"] == 2 and p_pick["note"] == "See attached"
 
+    set_settings({"cli_enabled": "1"})  # /raw is the CLI surface, default off
     zr = client.get(f"/raw/{p_code}")
     assert zr.status_code == 200
     with zipfile.ZipFile(io.BytesIO(zr.data)) as zf:
@@ -173,6 +184,7 @@ def test_mcp_upload_ticket_origin_csrf_and_bearer_auth(admin_client, app):
     up = c.put(f"/mcp/upload/{ticket}", data=b"streamed-via-ticket")
     assert up.status_code == 200
     code = up.get_json()["code"]
+    set_settings({"cli_enabled": "1"})
     assert c.get(f"/raw/{code}").data == b"streamed-via-ticket"
 
     # Replay fails with 404
@@ -191,12 +203,12 @@ def test_mcp_notifications_return_202_and_ticket_disk_guard(client, monkeypatch)
     p = _mcp(client, "ping")
     assert p.status_code == 200 and p.get_json()["result"] == {}
 
-    # Upload ticket respects disk_guard_error
+    # Upload ticket respects plain-upload limits/disk guard
     tk = _mcp(
         client,
         "tools/call",
         {"name": "create_upload_ticket", "arguments": {"filename": "huge.bin"}},
     ).get_json()["result"]["structuredContent"]["ticket"]
-    monkeypatch.setattr(mcp_mod, "disk_guard_error", lambda size, already_on_disk=0: (jsonify({"error": "disk_full"}), 429))
+    monkeypatch.setattr(mcp_mod, "plain_upload_limits_error", lambda *a, **k: (jsonify({"error": "disk_full"}), 429))
     r = client.put(f"/mcp/upload/{tk}", data=b"0123456789")
     assert r.status_code == 429 and r.get_json()["error"] == "disk_full"

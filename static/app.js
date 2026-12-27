@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "22";
+const I18N_VER = "23";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const MAX_FILE = 30 * 1024 * 1024 * 1024;
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
@@ -138,11 +138,13 @@ function genCode() {
   return out;
 }
 function genSecret() {
+  // 54-char alphabet: rejection-sample b < 216 (54*4) for uniform picks.
+  // (The old b<220 / b%55 could index past the end and yield "undefined".)
   const A = "ABCDEFGHJKMNPQRSTUVWXYZabcdefghjkmnpqrstuvwxyz23456789";
   let o = "";
   while (o.length < 12) {
     for (const b of crypto.getRandomValues(new Uint8Array(24))) {
-      if (b < 220 && o.length < 12) o += A[b % 55];
+      if (b < 216 && o.length < 12) o += A[b % A.length];
     }
   }
   return o;
@@ -234,9 +236,17 @@ const TAB_MAP = {
   send: ["tabSend", "panelSend"],
   pick: ["tabPick", "panelPick"],
   p2p: ["tabP2p", "panelP2p"],
-  collect: ["tabCollect", "panelCollect"]
+  collect: ["tabCollect", "panelCollect"],
+  inbox: ["tabInbox", "panelInbox"]
 };
 function switchMainTab(name) {
+  // The inbox view borrows the Turnstile box; return it to its home
+  // (above the send panel) when leaving the inbox tab.
+  const tsBox = $("turnstileBox");
+  if (tsBox && name !== "inbox" && tsBox.parentElement && tsBox.parentElement.id === "panelInbox") {
+    const send = $("panelSend");
+    if (send && send.parentElement) send.parentElement.insertBefore(tsBox, send);
+  }
   Object.keys(TAB_MAP).forEach(k => {
     const [tid, pid] = TAB_MAP[k];
     if ($(tid)) $(tid).classList.toggle("active", k === name);
@@ -248,6 +258,7 @@ $("tabSend").onclick = () => switchMainTab("send");
 $("tabPick").onclick = () => switchMainTab("pick");
 $("tabP2p").onclick = () => switchMainTab("p2p");
 $("tabCollect").onclick = () => switchMainTab("collect");
+if ($("tabInbox")) $("tabInbox").onclick = () => switchMainTab("inbox");
 $("btnReplySend").onclick = () => { history.replaceState(null, "", location.pathname); switchMainTab("send"); window.scrollTo({ top: 0, behavior: "smooth" }); };
 
 /* sync burn checkbox and max_downloads select */
@@ -444,10 +455,13 @@ function sendV3Part(uploadId, fileIndex, partIndex, slice, onPartProgress) {
     xhr.send(fd);
   });
 }
-function putDirect(url, slice, onPartProgress) {
+function putDirect(url, slice, onPartProgress, cacheControl) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url); xhr.timeout = 180000;
+    // Signed into the presigned URL for burn/text/inbox objects; the
+    // header must match exactly or storage rejects the PUT.
+    if (cacheControl) xhr.setRequestHeader("Cache-Control", cacheControl);
     xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
@@ -458,6 +472,13 @@ function putDirect(url, slice, onPartProgress) {
     xhr.ontimeout = () => reject(new Error("direct PUT timeout"));
     xhr.send(slice);
   });
+}
+
+/* Complete-phase status: progress caps at 99% and the UI shows
+   "uploaded, generating pickup code…" with elapsed seconds, instead of
+   sitting silently at 100% while the server verifies/completes. */
+function notifyCompleting() {
+  if (window._onCompleting) { try { window._onCompleting(); } catch (_) {} }
 }
 
 function currentMaxDownloads() {
@@ -482,8 +503,8 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
     if (init.json && init.json.direct) {
       sessionId = init.json.session_id;
       if (!init.json.multipart) {
-        await putDirect(init.json.url, new Blob([blobBytes], { type: "application/octet-stream" }), n => onProgress(n / total));
-        onProgress(1);
+        await putDirect(init.json.url, new Blob([blobBytes], { type: "application/octet-stream" }), n => onProgress(n / total), init.json.cache_control);
+        notifyCompleting();
         const done = await postJSON("/api/upload/direct/complete", { session_id: sessionId });
         if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
         return done.json;
@@ -508,6 +529,7 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
         }
       }
       await Promise.all(Array.from({ length: Math.min(UP_PARALLEL, n) }, worker));
+      notifyCompleting();
       const done = await postJSON("/api/upload/direct/complete", { session_id: sessionId, etags });
       if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
       return done.json;
@@ -556,6 +578,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
     }
   }
   await Promise.all(Array.from({ length: Math.min(UP_PARALLEL, chunks) }, worker));
+  notifyCompleting();
   const done = await postJSON("/api/upload/complete", { upload_id: uploadId });
   if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
   return done.json;
@@ -649,7 +672,7 @@ async function v4DirectUpload(files, code, key, onProgress) {
           if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
           else body = ct;
           if (!info.multipart) {
-            await putDirect(info.url, new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
+            await putDirect(info.url, new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); }, info.cache_control);
           } else {
             etags[tk.fi][tk.i] = await putDirect(info.urls[tk.i], new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
           }
@@ -670,6 +693,7 @@ async function v4DirectUpload(files, code, key, onProgress) {
     postJSON("/api/upload/direct3/abort", { session_id: sessionId }).catch(() => {});
     throw e;
   }
+  notifyCompleting();
   const done = await postJSON("/api/upload/direct3/complete", { session_id: sessionId, etags });
   if (done.status !== 200) { const e = new Error("direct3 complete failed"); e.res = done; throw e; }
   return done.json;
@@ -732,6 +756,7 @@ async function v4ServerUpload(files, code, key, onProgress) {
     postJSON("/api/upload/v3/abort", { upload_id: uploadId }).catch(() => {});
     throw e;
   }
+  notifyCompleting();
   const done = await postJSON("/api/upload/v3/complete", { upload_id: uploadId });
   if (done.status !== 200) { const e = new Error("v3 server complete failed"); e.res = done; throw e; }
   return done.json;
@@ -1118,9 +1143,27 @@ $("btnSend").onclick = async () => {
   $("btnSend").disabled = true;
   $("progWrap").style.display = "block";
   try {
+    let completingSince = 0, completingTimer = null;
     const onProg = frac => {
-      $("progBar").style.width = Math.round(frac * 100) + "%";
-      msg.textContent = t("uploading", { pct: Math.round(frac * 100) });
+      if (completingSince) return;
+      const pct = Math.min(99, Math.round(frac * 100));
+      $("progBar").style.width = pct + "%";
+      msg.textContent = t("uploading", { pct });
+    };
+    window._onCompleting = () => {
+      if (completingSince) return;
+      completingSince = Date.now();
+      $("progBar").style.width = "99%";
+      const tick = () => {
+        msg.textContent = t("completing", { sec: Math.floor((Date.now() - completingSince) / 1000) });
+      };
+      tick();
+      completingTimer = setInterval(tick, 1000);
+    };
+    window._stopCompleting = () => {
+      if (completingTimer) clearInterval(completingTimer);
+      completingTimer = null; completingSince = 0;
+      window._onCompleting = null;
     };
     let done = null;
     msg.textContent = t("encrypting");
@@ -1176,6 +1219,7 @@ $("btnSend").onclick = async () => {
   } catch (e) {
     msg.className = "msg err"; msg.textContent = e.message;
   }
+  if (window._stopCompleting) window._stopCompleting();
   $("btnSend").disabled = false;
   $("progWrap").style.display = "none"; $("progBar").style.width = "0";
 };
@@ -1356,6 +1400,9 @@ function renderPickInfo() {
 function parseFragment() {
   const h = location.hash.replace(/^#/, "");
   if (!h) return;
+  // Secrets/tokens live in the fragment: strip it from the address bar
+  // (and history) as soon as it has been read.
+  history.replaceState(null, "", location.pathname + location.search);
   const mColMgr = h.match(/^collect-manage\/([A-Za-z0-9]{6})\.([A-Za-z0-9\-_]+)$/);
   if (mColMgr && window.FCB && window.FCB.openCollectManage) {
     window.FCB.openCollectManage(mColMgr[1].toUpperCase(), mColMgr[2]);
@@ -1400,6 +1447,11 @@ async function doLookup(auto) {
   if (pickMeta.kind === "collect_box" && window.FCB && window.FCB.openCollectDrop) {
     pickMeta = null;
     window.FCB.openCollectDrop(code);
+    return;
+  }
+  if (pickMeta.kind === "inbox") {
+    pickMeta = null;
+    location.href = "/inbox/" + code;
     return;
   }
   if (pickMeta.kind === "p2p" && window.FCB && window.FCB.openP2pReceive) {
@@ -1830,6 +1882,7 @@ async function init() {
     if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key, cfg.turnstile_appearance);
     if (cfg.p2p_enabled === false) $("tabP2p").style.display = "none";
     if (cfg.collect_enabled === false) $("tabCollect").style.display = "none";
+    if (cfg.inbox_enabled === false && $("tabInbox")) $("tabInbox").style.display = "none";
     const wxQr = isSafeUiUrl(cfg.donate_wechat_qr) ? cfg.donate_wechat_qr.trim() : "";
     const aliQr = isSafeUiUrl(cfg.donate_alipay_qr) ? cfg.donate_alipay_qr.trim() : "";
     if (wxQr || aliQr) {

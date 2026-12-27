@@ -14,6 +14,8 @@ from fcb.webhooks import (
 
 
 def test_cli_put_upload_formats_and_raw_pickup(client):
+    from fcb.db import set_settings
+    set_settings({"cli_enabled": "1"})  # default off; opt in for this test
     r = client.put(
         "/upload/hello.txt?format=code",
         data=b"hello from curl!\n",
@@ -81,6 +83,8 @@ def test_webhook_rejects_embedded_credentials_and_pins_dns(monkeypatch):
 
 
 def test_raw_pickup_refuses_e2ee_without_consuming_downloads(client):
+    from fcb.db import set_settings
+    set_settings({"cli_enabled": "1"})
     up = client.post(
         "/api/upload",
         data={
@@ -110,7 +114,7 @@ def test_webhook_formats_hmac_delivery_and_redirect_blocking():
     assert detect_webhook_format("https://example.com/hook") == "json"
 
     p_fs = format_webhook_payload("share.created", {"code": "ABC234", "kind": "file", "size": 42}, "feishu")
-    assert p_fs["msg_type"] == "text" and "ABC234" in p_fs["content"]["text"]
+    assert p_fs["msg_type"] == "text" and "ABC234" not in p_fs["content"]["text"]  # code never pushed
     p_dt = format_webhook_payload("share.picked", {"code": "ABC234", "downloads": 1}, "dingtalk")
     assert p_dt["msgtype"] == "text"
     p_bk = format_webhook_payload("collect.submitted", {"code": "BOX234", "title": "Lab"}, "bark")
@@ -157,8 +161,11 @@ def test_webhook_formats_hmac_delivery_and_redirect_blocking():
         assert ok is True and st == 200
         path, hdrs, body = received[-1]
         assert path == "/ok"
-        assert hdrs.get("X-FCB-Signature") == sign_payload("my-hmac-key", body)
-        assert json.loads(body.decode())["event"] == "share.created"
+        ts = hdrs.get("X-FCB-Timestamp")
+        assert ts and hdrs.get("X-FCB-Signature") == sign_payload("my-hmac-key", body, timestamp=int(ts))
+        payload = json.loads(body.decode())
+        assert payload["event"] == "share.created"
+        assert "ABC234" not in body.decode()  # pickup code never pushed
 
         ok_r, st_r, msg_r = send_webhook_once(
             f"http://127.0.0.1:{port}/redir",

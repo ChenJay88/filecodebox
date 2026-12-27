@@ -1,9 +1,10 @@
 # -*- coding: utf-8 -*-
 """Flask application factory for FileCodeBox."""
+import json
 import logging
 import os
 
-from flask import Flask, jsonify, request
+from flask import Flask, abort, g, jsonify, request
 from flask.sessions import SecureCookieSessionInterface
 
 from fcb.cleanup import start_cleanup_thread
@@ -14,8 +15,9 @@ from fcb.routes.cli import cli_bp
 from fcb.routes.collect import collect_bp
 from fcb.routes.mcp import mcp_bp
 from fcb.routes.p2p import p2p_bp
+from fcb.routes.inbox import inbox_bp
 from fcb.routes.public import public_bp
-from fcb.security import _is_trusted_proxy, load_or_create_secret_key
+from fcb.security import _is_trusted_proxy, issue_upload_ticket, load_or_create_secret_key
 
 _log = logging.getLogger("filecodebox")
 
@@ -73,11 +75,20 @@ def create_app(data_dir=None, start_cleanup=True):
     app.secret_key = load_or_create_secret_key()
 
     app.register_blueprint(public_bp)
+    app.register_blueprint(inbox_bp)
     app.register_blueprint(admin_bp)
     app.register_blueprint(p2p_bp)
     app.register_blueprint(collect_bp)
     app.register_blueprint(cli_bp)
     app.register_blueprint(mcp_bp)
+
+    @app.before_request
+    def _block_static_backups():
+        # Never serve editor/deploy backups that happen to sit in static/.
+        if request.path.startswith("/static/") and (
+            ".bak" in request.path or request.path.endswith("~")
+        ):
+            abort(404)
 
     @app.errorhandler(404)
     def handle_404(err):
@@ -130,6 +141,25 @@ def create_app(data_dir=None, start_cleanup=True):
             "/apple-touch-icon.png",
         ):
             resp.headers["Cache-Control"] = "public, max-age=604800"
+        elif _is_api_path():
+            resp.headers.setdefault("Cache-Control", "no-store")
+        else:
+            resp.headers.setdefault("Cache-Control", "no-cache")
+        # Single-use upload ticket: if this request consumed one (or passed
+        # Turnstile), hand back the next link in the chain on every JSON
+        # response that does not already carry one, so a code_taken retry
+        # does not strand the browser without a ticket.
+        chain = getattr(g, "ticket_chain", None)
+        if chain is not None and resp.mimetype == "application/json" and not resp.direct_passthrough:
+            try:
+                body = resp.get_json(silent=True)
+            except Exception:
+                body = None
+            if isinstance(body, dict) and "upload_ticket" not in body:
+                nxt = issue_upload_ticket(chain)
+                if nxt:
+                    body["upload_ticket"] = nxt
+                    resp.set_data(json.dumps(body))
         return resp
 
     if start_cleanup:

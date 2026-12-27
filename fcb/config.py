@@ -41,7 +41,21 @@ DEFAULT_SETTINGS = {
     "turnstile_appearance": "interaction-only",  # always | interaction-only
     "donate_wechat_qr": "",
     "donate_alipay_qr": "",
-    "min_free_disk_gb": "15",           # local backend reserve (0 = off)
+    "min_free_disk_gb": "15",           # disk reserve for spool/local (0 = off)
+    "max_inflight_sessions": "200",     # concurrent upload sessions, all paths (0 = unlimited)
+    "max_inflight_per_ip": "20",        # concurrent upload sessions per IP (0 = unlimited)
+    "max_tmp_gb": "50",                 # spool/tmp occupancy cap GB (0 = off)
+    "inbox_max_total": "500",           # max live inboxes (0 = unlimited)
+    "inbox_max_files_per_box": "500",   # max submissions per inbox
+    "inbox_create_per_ip_day": "20",    # inbox creations per IP per day
+    "inbox_submit_per_ip_day": "100",   # inbox submissions per IP per day
+    "inbox_max_total_mb_per_box": "10240",   # per-inbox total ciphertext cap MB (0 = unlimited)
+    "inbox_max_bytes_per_ip_day_mb": "5120", # per-IP inbox delivery cap MB/day (0 = unlimited)
+    "collect_max_total_mb_per_box": "10240", # per-collect-box total cap MB (0 = unlimited)
+    "collect_max_bytes_per_ip_day_mb": "5120",  # per-IP collect delivery cap MB/day
+    "collect_submit_per_ip_day": "100",  # collect submissions per IP per day
+    "plain_max_uploads_per_ip_day": "100",   # CLI/MCP plaintext uploads per IP per day
+    "plain_max_bytes_per_ip_day_mb": "5120", # CLI/MCP plaintext bytes per IP per day
     "max_text_chars": "200000",
     "default_backend": "local",
     # Security & network
@@ -78,9 +92,9 @@ DEFAULT_SETTINGS = {
     "p2p_enabled": "1",
     "p2p_ice_servers": "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478",
     "collect_enabled": "1",
-    "cli_enabled": "1",
+    "cli_enabled": "0",  # plaintext, no Turnstile: opt-in only
     "mcp_enabled": "1",
-    "mcp_require_token": "0",
+    "mcp_require_token": "1",  # MCP needs admin Bearer token by default
     "mcp_allow_pickup": "1",
     "webhook_enabled": "0",
     "webhook_url": "",
@@ -92,6 +106,7 @@ DEFAULT_SETTINGS = {
     "admin_password_hash": "",
     "admin_must_change_password": "0",
     "admin_api_token_hash": "",
+    "admin_session_epoch": "0",  # bumped on logout/password change to revoke sessions
 }
 
 SECRET_SETTING_KEYS = {
@@ -103,6 +118,7 @@ SECRET_SETTING_KEYS = {
     "webhook_secret",
     "admin_password_hash",
     "admin_api_token_hash",
+    "admin_session_epoch",
 }
 
 
@@ -119,29 +135,49 @@ class Paths:
         self.db_path = os.path.join(self.data_dir, "items.db")
         self.lock_path = os.path.join(self.data_dir, "cleanup.lock")
         if create:
-            os.makedirs(self.blob_dir, exist_ok=True)
-            os.makedirs(self.tmp_dir, exist_ok=True)
+            for d in (self.data_dir, self.blob_dir, self.tmp_dir):
+                os.makedirs(d, exist_ok=True)
+                try:
+                    os.chmod(d, 0o700)
+                except OSError:
+                    pass
 
 
 paths = Paths()
 
 
-def kdf_version(value):
-    """Normalize client-supplied KDF version: 0=legacy random, 1=PBKDF2, 2=Argon2id, 3=Argon2id+secret."""
-    try:
-        version = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return version if version in (0, 1, 2, 3) else 0
+import re as _re
 
 
-def crypto_version(value):
-    """Normalize chunk crypto framing version: 0=single-shot/legacy, 3=v3 chunked, 4=v4 chunked+AAD."""
-    try:
-        version = int(value)
-    except (TypeError, ValueError):
-        return 0
-    return version if version in (0, 3, 4) else 0
+def strict_int(value):
+    """Parse an int strictly: rejects bool/float/list/dict and non-digit
+    strings (JSON true / 1.5 / "1e3" must not silently become sizes)."""
+    if isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str) and _re.fullmatch(r"-?\d+", value.strip()):
+        return int(value.strip())
+    return None
+
+
+def kdf_version(value, default=2):
+    """Client-supplied KDF version: 0=legacy random, 1=PBKDF2, 2=Argon2id,
+    3=Argon2id+link secret. Absent = default; present-but-invalid returns
+    None so callers reject with 400 instead of silently downgrading."""
+    if value is None or value == "":
+        return default
+    version = strict_int(value)
+    return version if version in (0, 1, 2, 3) else None
+
+
+def crypto_version(value, default=0):
+    """Chunk crypto framing version: 0=single-shot/legacy, 3=v3 chunked,
+    4=v4 chunked+AAD. Absent = default; invalid returns None (reject)."""
+    if value is None or value == "":
+        return default
+    version = strict_int(value)
+    return version if version in (0, 3, 4) else None
 
 
 def local_day_start():

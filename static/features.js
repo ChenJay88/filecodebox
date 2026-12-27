@@ -59,6 +59,17 @@
     $("btnP2pJoin").disabled = false;
   }
 
+  async function openP2pEvents(code, token) {
+    // Exchange room token (header) for a 120s ticket: the long-lived
+    // token must never appear in a URL (logs/history).
+    const r = await fetch("/api/p2p/room/" + code + "/events-ticket", {
+      method: "POST", headers: { "X-P2P-Token": token }
+    });
+    const j = await r.json().catch(() => null);
+    if (!r.ok || !j || !j.ticket) throw new Error("events ticket failed");
+    return new EventSource("/api/p2p/room/" + code + "/events?ticket=" + encodeURIComponent(j.ticket));
+  }
+
   async function p2pSendSignal(code, token, type, data) {
     await fetch("/api/p2p/room/" + code + "/signal", {
       method: "POST",
@@ -75,7 +86,8 @@
     cleanupP2p(true);
     $("btnP2pStart").disabled = true;
     const res = await postJSON("/api/p2p/room", {
-      files: p2pFiles.map(f => ({ name: f.name, size: f.size, type: f.type || "application/octet-stream" }))
+      files: p2pFiles.map(f => ({ name: f.name, size: f.size, type: f.type || "application/octet-stream" })),
+      ...authFields()
     });
     if (res.status !== 200 || !res.json) {
       $("btnP2pStart").disabled = false;
@@ -96,7 +108,7 @@
     dc.binaryType = "arraybuffer";
     dc.bufferedAmountLowThreshold = 256 * 1024;
 
-    const es = new EventSource("/api/p2p/room/" + code + "/events?token=" + encodeURIComponent(token));
+    const es = await openP2pEvents(code, token);
     p2pState = { role: "sender", code, token, pc, dc, es };
     const pendingIce = [];
     let sigChain = Promise.resolve();
@@ -252,7 +264,7 @@
     }
     const { receiver_token: token, ice_servers: iceServers, total_size: totalBytes } = res.json;
     const pc = new RTCPeerConnection({ iceServers: iceServers || [] });
-    const es = new EventSource("/api/p2p/room/" + code + "/events?token=" + encodeURIComponent(token));
+    const es = await openP2pEvents(code, token);
     p2pState = { role: "receiver", code, token, pc, dc: null, es };
     const pendingIce = [];
     let sigChain = Promise.resolve();
@@ -366,8 +378,15 @@
   $("segColManage").onclick = () => setCollectMode("manage");
 
   function loadRecentBoxes() {
+    // Manage tokens are bearer credentials: keep them only for this
+    // browser session, never in persistent localStorage. Purge the
+    // legacy plaintext store from older versions.
+    try { localStorage.removeItem("fcb-collect-boxes"); } catch (_) {}
     let list = [];
-    try { list = JSON.parse(localStorage.getItem("fcb-collect-boxes") || "[]"); } catch (_) {}
+    try { list = JSON.parse(sessionStorage.getItem("fcb-collect-boxes") || "[]"); } catch (_) {}
+    const nowSec = Math.floor(Date.now() / 1000);
+    list = list.filter(b => b && b.code && b.token && (!b.expires_at || b.expires_at > nowSec));
+    try { sessionStorage.setItem("fcb-collect-boxes", JSON.stringify(list)); } catch (_) {}
     const wrap = $("colRecentWrap"), box = $("colRecentList");
     if (!list.length) { wrap.style.display = "none"; return; }
     wrap.style.display = ""; box.innerHTML = "";
@@ -385,12 +404,21 @@
       row.appendChild(info); row.appendChild(btn);
       box.appendChild(row);
     });
+    const clearBtn = document.createElement("button");
+    clearBtn.className = "btn grey small";
+    clearBtn.textContent = t("col_recent_clear");
+    clearBtn.onclick = clearRecentBoxes;
+    box.appendChild(clearBtn);
   }
   function saveRecentBox(entry) {
     let list = [];
-    try { list = JSON.parse(localStorage.getItem("fcb-collect-boxes") || "[]"); } catch (_) {}
+    try { list = JSON.parse(sessionStorage.getItem("fcb-collect-boxes") || "[]"); } catch (_) {}
     list = [entry, ...list.filter(x => x.code !== entry.code)].slice(0, 10);
-    try { localStorage.setItem("fcb-collect-boxes", JSON.stringify(list)); } catch (_) {}
+    try { sessionStorage.setItem("fcb-collect-boxes", JSON.stringify(list)); } catch (_) {}
+    loadRecentBoxes();
+  }
+  function clearRecentBoxes() {
+    try { sessionStorage.removeItem("fcb-collect-boxes"); localStorage.removeItem("fcb-collect-boxes"); } catch (_) {}
     loadRecentBoxes();
   }
 
@@ -467,12 +495,16 @@
     if (!f && !txt) { msg.className = "msg err"; msg.textContent = t("col_need_payload"); return; }
     $("btnColSubmit").disabled = true;
     const fd = new FormData();
+    const auth = authFields();
+    fd.append("cf_turnstile_response", auth.cf_turnstile_response);
+    fd.append("upload_ticket", auth.upload_ticket);
     if ($("colSenderNote").value.trim()) fd.append("sender_note", $("colSenderNote").value.trim());
     if (f) fd.append("file", f, f.name);
     else fd.append("text", txt);
     try {
       const r = await fetch("/api/collect/" + activeDropCode + "/submit", { method: "POST", body: fd });
       const j = await r.json().catch(() => null);
+      if (j && j.upload_ticket) window._uploadTicket = j.upload_ticket;
       if (!r.ok) {
         const errCode = (j && j.error) || "";
         msg.className = "msg err";
@@ -537,8 +569,10 @@
         }
         const dlBtn = document.createElement("button");
         dlBtn.className = "btn teal small"; dlBtn.textContent = t("download_btn");
-        dlBtn.onclick = () => {
-          location.href = "/api/collect/manage/" + code + "/file/" + s.id + "?token=" + encodeURIComponent(token);
+        dlBtn.onclick = async () => {
+          const dr = await fetch("/api/collect/manage/" + code + "/file/" + s.id,
+            { headers: { "X-Collect-Token": token } });
+          if (dr.ok) saveBlob(safeFileName(s.filename || "file"), await dr.blob());
         };
         const delBtn = document.createElement("button");
         delBtn.className = "btn danger small"; delBtn.textContent = t("col_del_item");
@@ -554,9 +588,11 @@
   }
   $("btnColMgrLoad").onclick = () => loadCollectManage($("colMgrCode").value, $("colMgrToken").value);
   $("btnColMgrRefresh").onclick = () => { if (activeMgr) loadCollectManage(activeMgr.code, activeMgr.token); };
-  $("btnColZip").onclick = () => {
+  $("btnColZip").onclick = async () => {
     if (!activeMgr) return;
-    location.href = "/api/collect/manage/" + activeMgr.code + "/zip?token=" + encodeURIComponent(activeMgr.token);
+    const zr = await fetch("/api/collect/manage/" + activeMgr.code + "/zip",
+      { headers: { "X-Collect-Token": activeMgr.token } });
+    if (zr.ok) saveBlob("collect-" + activeMgr.code + ".zip", await zr.blob());
   };
   $("btnColToggle").onclick = async () => {
     if (!activeMgr) return;

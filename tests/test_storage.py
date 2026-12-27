@@ -64,9 +64,11 @@ def test_s3_sigv4_presign_and_randomized_keys(app):
     assert hdrs["Authorization"].startswith("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/")
     assert "x-amz-date" in hdrs
 
-    # Custom public acceleration domain for GET
+    # Custom public acceleration domain only for explicitly public GETs;
+    # default is always a short-lived signed URL.
     cfg_pub = dict(cfg, public_domain="r2.example.com")
-    assert s3_presign_url(cfg_pub, "GET", k1) == f"https://r2.example.com/{k1}"
+    assert s3_presign_url(cfg_pub, "GET", k1, public_ok=True) == f"https://r2.example.com/{k1}"
+    assert "X-Amz-Signature" in s3_presign_url(cfg_pub, "GET", k1)
 
 
 def test_webdav_digest_header_generation():

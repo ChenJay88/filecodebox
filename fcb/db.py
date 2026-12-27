@@ -34,9 +34,17 @@ def db():
         conn.close()
 
 
+def _chmod_private(path, mode):
+    try:
+        os.chmod(path, mode)
+    except OSError:
+        pass
+
+
 def init_db():
-    os.makedirs(paths.blob_dir, exist_ok=True)
-    os.makedirs(paths.tmp_dir, exist_ok=True)
+    for d in (paths.data_dir, paths.blob_dir, paths.tmp_dir):
+        os.makedirs(d, exist_ok=True)
+        _chmod_private(d, 0o700)
     with db() as conn:
         if (conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower() != "wal":
             conn.execute("PRAGMA journal_mode=WAL")
@@ -85,6 +93,60 @@ def init_db():
         )
         conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_login_fails_ip_ts ON login_fails (ip, ts)"
+        )
+        # Single-use upload tickets (Turnstile chain), v1-compatible
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS used_tickets (
+                ticket_hash TEXT PRIMARY KEY,
+                exp INTEGER NOT NULL
+            )"""
+        )
+        # Inbox (收件箱): ECDH P-256 encrypted drop boxes, schema identical
+        # to v1 so live boxes/files/manage links survive the v2 upgrade.
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS inboxes (
+                code TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                note TEXT NOT NULL DEFAULT '',
+                pubkey TEXT NOT NULL,
+                token_hash TEXT NOT NULL,
+                max_file_bytes INTEGER NOT NULL,
+                created INTEGER NOT NULL,
+                expires INTEGER NOT NULL,
+                closed INTEGER NOT NULL DEFAULT 0,
+                ip_hash TEXT
+            )"""
+        )
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS inbox_files (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                inbox_code TEXT NOT NULL,
+                size INTEGER NOT NULL,
+                backend TEXT NOT NULL DEFAULT 'local',
+                storage_key TEXT NOT NULL,
+                wrapped_key TEXT NOT NULL,
+                eph_pub TEXT NOT NULL,
+                wrap_iv TEXT NOT NULL,
+                meta_ct TEXT NOT NULL,
+                meta_iv TEXT NOT NULL,
+                created INTEGER NOT NULL,
+                ip_hash TEXT
+            )"""
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_inbox_files_box ON inbox_files (inbox_code, created)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_inbox_files_ip_created ON inbox_files (ip_hash, created)"
+        )
+        # Old keys from async rotation, deleted after a grace window
+        conn.execute(
+            """CREATE TABLE IF NOT EXISTS pending_deletes (
+                backend TEXT NOT NULL,
+                storage_key TEXT NOT NULL,
+                delete_after INTEGER NOT NULL,
+                PRIMARY KEY (backend, storage_key)
+            )"""
         )
 
         # Reverse Collect Boxes
@@ -193,6 +255,20 @@ def init_db():
         conn.execute("CREATE INDEX IF NOT EXISTS idx_items_ip_created ON items (ip_hash, created)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_collect_boxes_ip_created ON collect_boxes (ip_hash, created)")
 
+        pf_cols = {r[1] for r in conn.execute("PRAGMA table_info(pickup_fails)")}
+        if "code_hash" not in pf_cols:
+            conn.execute("ALTER TABLE pickup_fails ADD COLUMN code_hash TEXT")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_pickup_fails_code_ts ON pickup_fails (code_hash, ts)"
+        )
+        cs_cols = {r[1] for r in conn.execute("PRAGMA table_info(collect_submissions)")}
+        if "ip_hash" not in cs_cols:
+            conn.execute("ALTER TABLE collect_submissions ADD COLUMN ip_hash TEXT")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_collect_subs_ip_created "
+            "ON collect_submissions (ip_hash, created)"
+        )
+
         # Additive migration for v2.0.0 -> v2.0.1 p2p_rooms ip_hash column
         p2p_cols = {r[1] for r in conn.execute("PRAGMA table_info(p2p_rooms)")}
         if "ip_hash" not in p2p_cols:
@@ -225,6 +301,8 @@ def init_db():
                 os.remove(pwfile)
             except OSError:
                 pass
+    for suffix in ("", "-wal", "-shm"):
+        _chmod_private(paths.db_path + suffix, 0o600)
 
 
 def get_setting(key):
@@ -285,6 +363,8 @@ def code_in_use(conn, code):
     if conn.execute("SELECT 1 FROM items WHERE code = ?", (code,)).fetchone():
         return True
     if conn.execute("SELECT 1 FROM collect_boxes WHERE drop_code = ?", (code,)).fetchone():
+        return True
+    if conn.execute("SELECT 1 FROM inboxes WHERE code = ?", (code,)).fetchone():
         return True
     now = int(time.time())
     if conn.execute(

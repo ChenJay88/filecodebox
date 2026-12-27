@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "22";
+const I18N_VER = "23";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const I18N = {};
 
@@ -66,11 +66,18 @@ $("admLangSel").addEventListener("change", async () => {
 
 function fmtSize(n) { if (n < 1024) return n + " B"; if (n < 1048576) return (n / 1024).toFixed(1) + " KB"; if (n < 1073741824) return (n / 1048576).toFixed(2) + " MB"; return (n / 1073741824).toFixed(2) + " GB"; }
 function fmtTime(ts) { const d = new Date(ts * 1000); return d.getFullYear() + "-" + String(d.getMonth() + 1).padStart(2, "0") + "-" + String(d.getDate()).padStart(2, "0") + " " + String(d.getHours()).padStart(2, "0") + ":" + String(d.getMinutes()).padStart(2, "0"); }
+let csrfToken = "";
 async function api(path, opts) {
+  opts = opts || {};
+  const method = (opts.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD" && csrfToken) {
+    opts.headers = Object.assign({}, opts.headers, { "X-CSRF-Token": csrfToken });
+  }
   try {
     const r = await fetch(path, opts);
     let body = null;
     try { body = await r.json(); } catch (_) {}
+    if (body && body.csrf_token) csrfToken = body.csrf_token;
     return { status: r.status, body };
   } catch (_) {
     return { status: 0, body: { error: "network_error" } };

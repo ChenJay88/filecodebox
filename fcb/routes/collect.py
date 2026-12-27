@@ -9,7 +9,7 @@ import time
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from fcb.cleanup import delete_collect_box
-from fcb.config import BACKENDS, EXPIRY_OPTIONS, paths
+from fcb.config import BACKENDS, EXPIRY_OPTIONS, local_day_start, paths, strict_int
 from fcb.db import db, effective_single_bytes, get_setting, new_code, setting_int
 from fcb.security import (
     build_content_disposition,
@@ -17,7 +17,11 @@ from fcb.security import (
     disk_guard_error,
     hash_token,
     is_admin_authenticated,
+    pickup_blocked,
+    pickup_failed,
+    pickup_succeeded,
     sanitize_filename,
+    storage_error_response,
     turnstile_error,
 )
 from fcb.storage import StorageError, storage_delete, storage_save, storage_stream
@@ -69,10 +73,9 @@ def _ext_allowed(filename, mime, allowed_exts):
 
 
 def _get_manage_token():
-    return (
-        (request.headers.get("X-Collect-Token") or "").strip()
-        or (request.args.get("token") or "").strip()
-    )
+    # Header only: ?token= leaks into logs/history. Downloads fetch a
+    # blob with this header instead of navigating to a token URL.
+    return (request.headers.get("X-Collect-Token") or "").strip()
 
 
 def _require_owner_box(drop_code):
@@ -124,11 +127,10 @@ def collect_create():
     if not title:
         return jsonify({"error": "missing_title"}), 400
     description = str(data.get("description") or "").strip()[:MAX_DESC_LEN]
-    try:
-        max_files = int(data.get("max_files", 20))
-        max_file_size = int(data.get("max_file_size", 0))
-        expires_in = int(data.get("expires_in", 86400))
-    except (TypeError, ValueError):
+    max_files = strict_int(data.get("max_files", 20))
+    max_file_size = strict_int(data.get("max_file_size", 0))
+    expires_in = strict_int(data.get("expires_in", 86400))
+    if max_files is None or max_file_size is None or expires_in is None:
         return jsonify({"error": "bad_params"}), 400
     if not (1 <= max_files <= MAX_COLLECT_FILES) or max_file_size < 0:
         return jsonify({"error": "bad_params"}), 400
@@ -188,14 +190,42 @@ def collect_create():
 def collect_public_info(drop_code):
     """Public drop box info — strictly write-isolated (never exposes submissions)."""
     code = drop_code.strip().upper()
+    if pickup_blocked(code):
+        return jsonify({"error": "too_many_attempts"}), 429
     with db() as conn:
         box = conn.execute("SELECT * FROM collect_boxes WHERE drop_code = ?", (code,)).fetchone()
     if not box:
+        pickup_failed(code)
         return jsonify({"error": "not_found"}), 404
     if box["expires"] <= int(time.time()):
         delete_collect_box(box["id"])
         return jsonify({"error": "expired"}), 410
+    pickup_succeeded(code)
     return jsonify(_public_box_dict(box))
+
+
+def _collect_submit_gate(box, size):
+    """Per-box total cap (default 10 GB) + per-IP daily delivery caps,
+    mirroring the inbox limits. Plaintext submissions are server-readable,
+    so anonymous volume must be bounded like every other upload path."""
+    ip_hash = client_ip_hash()
+    box_cap_mb = setting_int("collect_max_total_mb_per_box", 10240)
+    if box_cap_mb > 0 and box["total_size"] + size > box_cap_mb * 1024 * 1024:
+        return jsonify({"error": "box_full"}), 429
+    per_day = setting_int("collect_submit_per_ip_day", 100)
+    ip_cap_mb = setting_int("collect_max_bytes_per_ip_day_mb", 5120)
+    if per_day > 0 or ip_cap_mb > 0:
+        with db() as conn:
+            row = conn.execute(
+                "SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM collect_submissions "
+                "WHERE ip_hash = ? AND created >= ?",
+                (ip_hash, local_day_start()),
+            ).fetchone()
+        if per_day > 0 and row["c"] >= per_day:
+            return jsonify({"error": "rate_limited"}), 429
+        if ip_cap_mb > 0 and row["s"] + size > ip_cap_mb * 1024 * 1024:
+            return jsonify({"error": "ip_bytes_limited"}), 429
+    return disk_guard_error(size, already_on_disk=size)
 
 
 @collect_bp.route("/api/collect/<drop_code>/submit", methods=["POST"])
@@ -203,10 +233,14 @@ def collect_submit(drop_code):
     if get_setting("collect_enabled") != "1":
         return jsonify({"error": "collect_disabled"}), 403
     code = drop_code.strip().upper()
+    if pickup_blocked(code):
+        return jsonify({"error": "too_many_attempts"}), 429
     with db() as conn:
         box = conn.execute("SELECT * FROM collect_boxes WHERE drop_code = ?", (code,)).fetchone()
     if not box:
+        pickup_failed(code)
         return jsonify({"error": "not_found"}), 404
+    pickup_succeeded(code)
     if box["expires"] <= int(time.time()):
         delete_collect_box(box["id"])
         return jsonify({"error": "expired"}), 410
@@ -214,6 +248,14 @@ def collect_submit(drop_code):
         return jsonify({"error": "box_closed"}), 403
     if box["submitted_count"] >= box["max_files"]:
         return jsonify({"error": "box_full"}), 403
+    # Turnstile/ticket on submit (plaintext anonymous write path).
+    _payload = request.get_json(silent=True) or {}
+    err = turnstile_error(
+        request.form.get("cf_turnstile_response", "") or _payload.get("cf_turnstile_response", ""),
+        request.form.get("upload_ticket", "") or _payload.get("upload_ticket", ""),
+    )
+    if err:
+        return err
 
     sender_note = str(
         request.form.get("sender_note")
@@ -249,34 +291,37 @@ def collect_submit(drop_code):
                     out.write(chunk)
             if size == 0:
                 return jsonify({"error": "empty"}), 400
-            err = disk_guard_error(size, already_on_disk=size)
+            err = _collect_submit_gate(box, size)
             if err:
                 return err
 
             backend = get_setting("default_backend")
             if backend not in BACKENDS:
                 backend = "local"
-            storage_key = storage_save(backend, f"COL{code}", tmp_path)
+            storage_key = storage_save(backend, f"COL{code}", tmp_path, no_store=True)
 
+            box_cap = setting_int("collect_max_total_mb_per_box", 10240) * 1024 * 1024
             with db() as conn:
                 cur = conn.execute(
                     "UPDATE collect_boxes SET submitted_count = submitted_count + 1, "
                     "total_size = total_size + ? "
-                    "WHERE id = ? AND is_closed = 0 AND submitted_count < max_files",
-                    (size, box["id"]),
+                    "WHERE id = ? AND is_closed = 0 AND submitted_count < max_files "
+                    "AND (? <= 0 OR total_size + ? <= ?)",
+                    (size, box["id"], box_cap, size, box_cap),
                 )
                 if cur.rowcount == 0:
                     storage_delete(backend, storage_key)
                     return jsonify({"error": "box_full"}), 403
                 sub_cur = conn.execute(
                     "INSERT INTO collect_submissions "
-                    "(box_id, kind, filename, mime, size, backend, storage_key, sender_note, created) "
-                    "VALUES (?,?,?,?,?,?,?,?,?)",
-                    (box["id"], "file", filename, mime, size, backend, storage_key, sender_note, now),
+                    "(box_id, kind, filename, mime, size, backend, storage_key, sender_note, created, ip_hash) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
+                    (box["id"], "file", filename, mime, size, backend, storage_key,
+                     sender_note, now, client_ip_hash()),
                 )
                 sub_id = sub_cur.lastrowid
         except StorageError as exc:
-            return jsonify({"error": "storage_error", "detail": str(exc)}), 502
+            return storage_error_response(exc)
         finally:
             if os.path.exists(tmp_path):
                 try:
@@ -306,20 +351,26 @@ def collect_submit(drop_code):
     box_cap = int(box["max_file_size"] or 0)
     if box_cap > 0 and size > box_cap:
         return jsonify({"error": "too_large"}), 413
+    err = _collect_submit_gate(box, size)
+    if err:
+        return err
+    total_cap = setting_int("collect_max_total_mb_per_box", 10240) * 1024 * 1024
     with db() as conn:
         cur = conn.execute(
             "UPDATE collect_boxes SET submitted_count = submitted_count + 1, "
             "total_size = total_size + ? "
-            "WHERE id = ? AND is_closed = 0 AND submitted_count < max_files",
-            (size, box["id"]),
+            "WHERE id = ? AND is_closed = 0 AND submitted_count < max_files "
+            "AND (? <= 0 OR total_size + ? <= ?)",
+            (size, box["id"], total_cap, size, total_cap),
         )
         if cur.rowcount == 0:
             return jsonify({"error": "box_full"}), 403
         sub_cur = conn.execute(
             "INSERT INTO collect_submissions "
-            "(box_id, kind, filename, mime, size, backend, text_content, sender_note, created) "
-            "VALUES (?,?,?,?,?,?,?,?,?)",
-            (box["id"], "text", "note.txt", "text/plain; charset=utf-8", size, "local", text, sender_note, now),
+            "(box_id, kind, filename, mime, size, backend, text_content, sender_note, created, ip_hash) "
+            "VALUES (?,?,?,?,?,?,?,?,?,?)",
+            (box["id"], "text", "note.txt", "text/plain; charset=utf-8", size, "local",
+             text, sender_note, now, client_ip_hash()),
         )
         sub_id = sub_cur.lastrowid
 
@@ -454,8 +505,8 @@ def collect_manage_delete_sub(drop_code, sub_id):
         ).fetchone()
         if not sub:
             return jsonify({"error": "not_found"}), 404
-        if sub["storage_key"]:
-            storage_delete(sub["backend"], sub["storage_key"])
+        if sub["storage_key"] and not storage_delete(sub["backend"], sub["storage_key"]):
+            return jsonify({"error": "storage_error"}), 502
         conn.execute("DELETE FROM collect_submissions WHERE id = ?", (sub_id,))
         conn.execute(
             "UPDATE collect_boxes SET submitted_count = MAX(0, submitted_count - 1), "

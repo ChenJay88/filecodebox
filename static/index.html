@@ -84,13 +84,13 @@
   #langSel option { background:var(--surface); color:var(--text); }
   #langSel:focus { outline:none; }
 
-  .hero-in { max-width:780px; margin:0 auto; padding:30px 16px 8px; text-align:center; position:relative; }
+  .hero-in { max-width:780px; margin:0 auto; padding:46px 16px 8px; text-align:center; position:relative; }
   .hero h1 { font-size:40px; overflow-wrap:break-word; font-weight:900; line-height:1.25; color:var(--text); }
   .hero h1 em { font-style:normal; background:var(--yellow); color:#22252D; border:3px solid var(--border); border-radius:16px; padding:1px 16px 4px; display:inline-block; transform:rotate(-1.5deg); box-shadow:4px 4px 0 var(--border); margin-left:12px; }
   .hero p { margin-top:16px; color:var(--muted); font-size:15px; font-weight:600; line-height:1.7; }
   .sticker { position:absolute; border:2px solid var(--border); border-radius:999px; padding:4px 13px; font-size:12px; font-weight:800; box-shadow:2px 2px 0 var(--border); z-index:2; }
-  .sticker.s1 { left:3%; top:18px; background:var(--pink); color:#fff; transform:rotate(-8deg); }
-  .sticker.s2 { right:3%; top:80px; background:var(--surface); color:var(--text); transform:rotate(6deg); }
+  .sticker.s1 { left:3%; top:4px; background:var(--pink); color:#fff; transform:rotate(-8deg); }
+  .sticker.s2 { right:3%; top:4px; background:var(--surface); color:var(--text); transform:rotate(6deg); }
 
   main { max-width:780px; margin:20px auto 28px; padding:0 16px; }
   .card { background:var(--surface); border:3px solid var(--border); border-radius:26px; box-shadow:7px 7px 0 var(--border); overflow:hidden; }
@@ -189,17 +189,23 @@
   .feat b { display:block; font-size:15px; font-weight:900; margin-bottom:4px; color:var(--text); }
   .feat span { font-size:12px; color:var(--muted); font-weight:600; line-height:1.55; display:block; }
 
+  .ib-label { display:block; font-size:13.5px; font-weight:800; color:var(--text); margin:14px 0 6px; }
+  .ib-input { width:100%; box-sizing:border-box; border:2.5px solid var(--border); border-radius:14px; padding:11px 13px; font-size:15px; background:var(--surface-soft); color:var(--text); }
+  .ib-title { font-size:20px; font-weight:900; color:var(--text); margin:4px 0 8px; word-break:break-word; }
   footer { padding-bottom:calc(20px + env(safe-area-inset-bottom)); }
   .footer-in { max-width:780px; margin:0 auto; padding:8px 16px 0; color:var(--subtle); font-size:12.5px; font-weight:600; line-height:1.8; display:flex; flex-direction:column; align-items:center; gap:12px; text-align:center; }
   .tg-link { display:inline-flex; align-items:center; gap:8px; padding:10px 22px; min-height:44px; border:2.5px solid var(--border); border-radius:999px; background:var(--teal); color:#22252D !important; font-weight:900; font-size:14px; text-decoration:none; box-shadow:3px 3px 0 var(--border); }
   .tg-link svg { width:17px; height:17px; fill:#22252D; flex:none; }
 
   @media (max-width:640px) {
-    .hero-in { padding-top:24px; }
+    .hero-in { padding-top:18px; }
     .hero h1 { font-size:31px; }
     .hero p { font-size:13.5px; }
-    .sticker.s1 { left:0; top:6px; }
-    .sticker.s2 { right:0; top:112px; }
+    /* Badges flow above the title on mobile: absolute positioning let
+       long badge text (any language) overlap the hero heading. */
+    .sticker { position:static; display:inline-block; margin:0 4px 12px; max-width:92vw; }
+    .sticker.s1 { transform:rotate(-3deg); }
+    .sticker.s2 { transform:rotate(3deg); }
     main { padding:0 12px; margin-top:16px; }
     .card { box-shadow:5px 5px 0 var(--border); }
     .tabs { margin:14px 12px 0; }
@@ -256,6 +262,7 @@
       <div class="tab" id="tabPick" data-i18n="tab_pick">Pick up</div>
       <div class="tab" id="tabP2p" data-i18n="tab_p2p">P2P</div>
       <div class="tab" id="tabCollect" data-i18n="tab_collect">Collect</div>
+      <div class="tab" id="tabInbox" data-i18n="tab_inbox">Inbox</div>
     </div>
     <div id="turnstileBox" style="display:none;justify-content:center;margin:14px 22px 0"></div>
 
@@ -369,6 +376,7 @@
       </div>
       <p class="note" style="margin-bottom:14px" data-i18n="p2p_intro">Direct WebRTC transfer between two online browsers without storing files on the server. Fall back to encrypted locker if NAT blocks connection.</p>
 
+      <p class="note burn-warn" style="margin-bottom:14px" data-i18n="p2p_ip_warn"></p>
       <div id="p2pSendView">
         <div class="drop" id="p2pDrop">
           <div id="p2pDropHint">
@@ -417,6 +425,7 @@
 
       <!-- Create -->
       <div id="colCreateView">
+        <p class="note burn-warn" style="margin-bottom:10px" data-i18n="col_plain_warn"></p>
         <p class="note" style="margin-bottom:14px" data-i18n="col_intro">Collect files from multiple people via one drop link. Submitters cannot see anyone else's files; only the owner with the management token can view and download as ZIP.</p>
         <div class="form-field">
           <label data-i18n="col_title_label">Box title</label>
@@ -525,8 +534,82 @@
         </div>
       </div>
     </div>
-  </div>
 
+    <!-- INBOX -->
+    <div class="panel" id="panelInbox" style="display:none">
+      <div id="ibCreateView">
+        <div id="ibCreateForm">
+          <label class="ib-label" data-i18n="ib_name_label">Inbox name</label>
+          <input class="ib-input" id="ibName" maxlength="80" data-i18n-ph="ib_name_ph" placeholder="">
+          <div class="opts" style="margin:14px 0">
+            <span><span data-i18n="ib_exp_label">Deadline</span>
+              <select id="ibExp">
+                <option value="86400" data-i18n="exp_1d">1 day</option>
+                <option value="604800" selected data-i18n="exp_7d">7 days</option>
+                <option value="2592000" data-i18n="exp_30d">30 days</option>
+              </select>
+            </span>
+            <span><span data-i18n="ib_max_label">Max file</span>
+              <select id="ibMax">
+                <option value="104857600" selected>100 MB</option>
+                <option value="524288000">500 MB</option>
+                <option value="1073741824">1 GB</option>
+              </select>
+            </span>
+          </div>
+          <label class="ib-label" data-i18n="ib_note_label">Note for submitters</label>
+          <input class="ib-input" id="ibNote" maxlength="300" data-i18n-ph="ib_note_ph" placeholder="">
+          <button class="btn cta block" id="ibBtnCreate" style="margin-top:18px" data-i18n="ib_btn_create">Create inbox</button>
+          <p class="note" style="margin-top:12px" data-i18n="ib_create_note"></p>
+        </div>
+        <div id="ibCreated" style="display:none">
+          <div class="ok-line"><span data-i18n="ib_created_ok">Inbox created</span></div>
+          <label class="ib-label" data-i18n="ib_drop_link_label">Drop link (share this)</label>
+          <div class="field"><input id="ibDropLink" readonly><button data-copy="ibDropLink" data-i18n="copy_link">Copy link</button></div>
+          <label class="ib-label" data-i18n="ib_manage_link_label">Manage link (keep private)</label>
+          <div class="field"><input id="ibManageLink" readonly><button data-copy="ibManageLink" data-i18n="copy_link">Copy link</button></div>
+          <p class="note burn-warn" data-i18n="ib_manage_warn"></p>
+          <div style="margin-top:14px"><button class="btn grey" id="ibBtnAgain" data-i18n="ib_btn_again">Create another</button></div>
+        </div>
+        <div class="msg" id="ibCreateMsg"></div>
+      </div>
+
+      <div id="ibSubmitView" style="display:none">
+        <h2 class="ib-title" id="ibSubmitTitle"></h2>
+        <p class="note" id="ibSubmitNote"></p>
+        <p class="note" id="ibSubmitMeta"></p>
+        <div id="ibSubmitForm">
+          <label class="ib-label" data-i18n="ib_from_label">Your name / ID</label>
+          <input class="ib-input" id="ibFrom" maxlength="80" data-i18n-ph="ib_from_ph" placeholder="">
+          <label class="ib-label" data-i18n="ib_file_label">File</label>
+          <div class="drop" id="ibDrop">
+            <div id="ibDropHint">
+              <div class="up-ic"><svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#fff" stroke-width="2" stroke-linecap="round"><path d="M12 16V4m0 0l-4 4m4-4l4 4"/><path d="M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></svg></div>
+              <span data-i18n="drop_hint">Click or drop files here</span>
+            </div>
+            <div id="ibFilePicked" style="display:none">
+              <div class="fname" id="ibFileName"></div>
+              <div class="fmeta" id="ibFileMeta"></div>
+              <span class="rm" id="ibFileRemove" data-i18n="remove_file">Remove</span>
+            </div>
+          </div>
+          <input type="file" id="ibFileInput" style="display:none">
+          <button class="btn cta block" id="ibBtnSubmit" style="margin-top:18px" data-i18n="ib_btn_submit">Encrypt &amp; submit</button>
+          <div class="progress" id="ibProgWrap"><i id="ibProgBar"></i></div>
+          <p class="note" style="margin-top:10px" data-i18n="ib_submit_note"></p>
+        </div>
+        <div class="msg" id="ibSubmitMsg"></div>
+      </div>
+
+      <div id="ibManageView" style="display:none">
+        <h2 class="ib-title" id="ibManageTitle"></h2>
+        <p class="note" id="ibManageMeta"></p>
+        <div id="ibFileList" style="margin-top:8px"></div>
+        <button class="btn grey block" id="ibBtnClose" style="margin-top:18px" data-i18n="ib_btn_close">Close inbox (stop receiving)</button>
+        <div class="msg" id="ibManageMsg"></div>
+      </div>
+    </div>
+  </div>
   <button id="donateBtn" style="display:none;position:fixed;right:16px;bottom:20px;z-index:999;background:#d6336c;color:#fff;border:none;border-radius:999px;padding:10px 18px;font-size:15px;font-weight:600;box-shadow:0 4px 14px rgba(0,0,0,.25);cursor:pointer" data-i18n="donate_btn">❤ Donate</button>
   <div id="donateModal" style="display:none;position:fixed;inset:0;z-index:1000;background:rgba(0,0,0,.55);align-items:center;justify-content:center">
     <div style="background:var(--surface);color:var(--text);border:3px solid var(--border);border-radius:18px;padding:22px;text-align:center;width:min(94vw,520px);max-height:88vh;overflow-y:auto;box-sizing:border-box">
@@ -565,8 +648,9 @@
 </footer>
 
 <script src="/static/argon2.js"></script>
-<script src="/static/qr.js?v=22"></script>
-<script src="/static/app.js?v=22"></script>
-<script src="/static/features.js?v=22"></script>
+<script src="/static/qr.js?v=23"></script>
+<script src="/static/app.js?v=23"></script>
+<script src="/static/features.js?v=23"></script>
+<script src="/static/inbox.js?v=23"></script>
 </body>
 </html>

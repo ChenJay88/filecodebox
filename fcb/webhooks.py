@@ -4,8 +4,10 @@ import hashlib
 import hmac
 import http.client
 import json
+import logging
 import socket
 import ssl
+import threading
 import time
 import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
@@ -15,6 +17,11 @@ from fcb.db import get_setting
 from fcb.security import resolve_and_validate_outbound_url
 
 _executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="fcb-webhook")
+_log = logging.getLogger("filecodebox")
+# Bounded queue: at most 64 pending deliveries; excess events are dropped
+# (logged) instead of growing memory unboundedly under event floods.
+_pending = threading.BoundedSemaphore(64)
+MAX_DELIVERY_ATTEMPTS = 3
 
 
 def detect_webhook_format(url, configured="auto"):
@@ -31,24 +38,32 @@ def detect_webhook_format(url, configured="auto"):
     return "json"
 
 
+def _sanitize_event_data(data):
+    """Never push pickup/drop codes (normal-mode code = decryption key)
+    or user titles to webhook endpoints."""
+    return {
+        k: v for k, v in (data or {}).items()
+        if k not in ("code", "drop_code", "title", "manage_token", "token")
+    }
+
+
 def _event_summary(event, data):
-    code = data.get("code") or data.get("drop_code") or ""
     kind = data.get("kind") or "item"
     size = data.get("size")
     size_str = f" ({size} B)" if isinstance(size, int) and size > 0 else ""
     if event == "share.created":
-        return "FileCodeBox: New Share", f"Code: {code} | Type: {kind}{size_str}"
+        return "FileCodeBox: New Share", f"Type: {kind}{size_str}"
     if event == "share.picked":
         dl = data.get("downloads", "")
-        return "FileCodeBox: Item Picked Up", f"Code: {code} | Type: {kind} | Pickups: {dl}"
+        return "FileCodeBox: Item Picked Up", f"Type: {kind} | Pickups: {dl}"
     if event == "collect.submitted":
-        title = data.get("title") or ""
-        return "FileCodeBox: Collect Submission", f"Box: {code} ({title}) | Size: {size or 0} B"
-    return "FileCodeBox: Webhook Test", f"Event: {event} | Code: {code or 'TEST'}"
+        return "FileCodeBox: Collect Submission", f"Size: {size or 0} B"
+    return "FileCodeBox: Webhook Test", f"Event: {event}"
 
 
 def format_webhook_payload(event, data, fmt="json"):
     """Build webhook body (strictly metadata only — never plaintext content or visitor IPs)."""
+    data = _sanitize_event_data(data)
     ts = int(time.time())
     title, text = _event_summary(event, data)
     if fmt == "feishu":
@@ -74,8 +89,12 @@ def format_webhook_payload(event, data, fmt="json"):
     }
 
 
-def sign_payload(secret, body_bytes):
-    digest = hmac.new(secret.encode("utf-8"), body_bytes, hashlib.sha256).hexdigest()
+def sign_payload(secret, body_bytes, timestamp=None):
+    """HMAC over "<timestamp>.<body>" so receivers can reject replays
+    outside a freshness window. Timestamp travels in X-FCB-Timestamp."""
+    ts = int(time.time()) if timestamp is None else int(timestamp)
+    msg = str(ts).encode("utf-8") + b"." + body_bytes
+    digest = hmac.new(secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
     return f"sha256={digest}"
 
 
@@ -124,7 +143,9 @@ def send_webhook_once(url, event, data, *, fmt="auto", secret="", allow_private=
         "X-FCB-Event": event,
     }
     if secret:
-        headers["X-FCB-Signature"] = sign_payload(secret, body_bytes)
+        ts = int(time.time())
+        headers["X-FCB-Timestamp"] = str(ts)
+        headers["X-FCB-Signature"] = sign_payload(secret, body_bytes, timestamp=ts)
 
     path = parts.path or "/"
     if parts.query:
@@ -179,12 +200,30 @@ def emit_webhook_event(event, data):
     secret = get_setting("webhook_secret") or ""
     allow_private = get_setting("webhook_allow_private") == "1"
 
+    if not _pending.acquire(blocking=False):
+        _log.warning("webhook queue full, dropping %s event", event)
+        return
+
     def _run():
         try:
-            send_webhook_once(
-                url, event, data, fmt=fmt, secret=secret, allow_private=allow_private
-            )
-        except Exception:
-            pass
+            for attempt in range(MAX_DELIVERY_ATTEMPTS):
+                try:
+                    ok, _status, _msg = send_webhook_once(
+                        url, event, data, fmt=fmt, secret=secret,
+                        allow_private=allow_private,
+                    )
+                except Exception:
+                    ok = False
+                if ok:
+                    return
+                if attempt + 1 < MAX_DELIVERY_ATTEMPTS:
+                    time.sleep(2 * (attempt + 1))
+            _log.warning("webhook delivery failed after %d attempts: %s",
+                         MAX_DELIVERY_ATTEMPTS, event)
+        finally:
+            _pending.release()
 
-    _executor.submit(_run)
+    try:
+        _executor.submit(_run)
+    except Exception:
+        _pending.release()

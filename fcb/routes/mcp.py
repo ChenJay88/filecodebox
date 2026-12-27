@@ -32,13 +32,16 @@ from fcb.routes.public import (
 )
 from fcb.security import (
     client_ip_hash,
-    disk_guard_error,
     hash_token,
     is_admin_authenticated,
-    limits_error,
+    pickup_blocked,
+    pickup_failed,
+    pickup_succeeded,
+    plain_upload_limits_error,
     sanitize_filename,
+    storage_error_response,
 )
-from fcb.storage import StorageError, storage_delete, storage_read, storage_save
+from fcb.storage import StorageError, storage_delete, storage_read, storage_save, storage_stream
 from fcb.webhooks import emit_webhook_event
 
 mcp_bp = Blueprint("mcp", __name__)
@@ -220,6 +223,23 @@ def _tool_definitions():
     ]
 
 
+def _read_bounded(backend, key, limit):
+    """Read at most limit bytes (never whole large object into RAM)."""
+    out = b""
+    stream = storage_stream(backend, key, 0, limit - 1)
+    try:
+        for chunk in stream:
+            out += chunk
+            if len(out) >= limit:
+                break
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+    return out[:limit]
+
+
 def _tool_result(structured, summary_text=None):
     return {
         "content": [{"type": "text", "text": summary_text or json.dumps(structured, ensure_ascii=False)}],
@@ -235,7 +255,7 @@ def _call_share_text(args, is_admin):
         return None, (413, "text exceeds max_text_chars")
     raw = text.encode("utf-8")
     ip_hash = client_ip_hash()
-    err = limits_error("text", len(raw), ip_hash, bypass_upload_toggle=is_admin)
+    err = plain_upload_limits_error("text", len(raw), ip_hash, is_admin=is_admin)
     if err:
         return None, (err[1], "limit_exceeded")
     expires_in = _resolve_expires_in(args)
@@ -286,7 +306,7 @@ def _call_share_file(args, is_admin):
     if not raw:
         return None, (400, "empty file")
     ip_hash = client_ip_hash()
-    err = limits_error("file", len(raw), ip_hash, bypass_upload_toggle=is_admin)
+    err = plain_upload_limits_error("file", len(raw), ip_hash, is_admin=is_admin)
     if err:
         return None, (err[1], "limit_exceeded")
     expires_in = _resolve_expires_in(args)
@@ -354,7 +374,7 @@ def _call_share_parcel(args, is_admin):
         total_size += len(raw)
 
     ip_hash = client_ip_hash()
-    err = limits_error("file", total_size, ip_hash, bypass_upload_toggle=is_admin)
+    err = plain_upload_limits_error("file", total_size, ip_hash, is_admin=is_admin)
     if err:
         return None, (err[1], "limit_exceeded")
 
@@ -372,7 +392,7 @@ def _call_share_parcel(args, is_admin):
             try:
                 with open(tmp, "wb") as fh:
                     fh.write(raw)
-                key = storage_save(backend, code, tmp, suffix=str(idx))
+                key = storage_save(backend, code, tmp, suffix=str(idx), no_store=bool(burn))
                 manifest.append({"key": key, "size": len(raw), "name": fname, "mime": mime})
             finally:
                 if os.path.exists(tmp):
@@ -405,7 +425,9 @@ def _call_share_parcel(args, is_admin):
     except (StorageError, sqlite3.IntegrityError) as exc:
         for m in manifest:
             storage_delete(backend, m["key"])
-        return None, (502, str(exc))
+        import logging
+        logging.getLogger("filecodebox").warning("mcp parcel storage_error: %s", exc)
+        return None, (502, "storage_error")
 
     emit_webhook_event(
         "share.created",
@@ -438,12 +460,16 @@ def _call_pickup_code(args):
     code = str(args.get("code") or "").strip().upper()
     if not code:
         return None, (400, "code is required")
+    if pickup_blocked(code):
+        return None, (429, "too_many_attempts")
     include_b64 = bool(args.get("include_binary_base64"))
     row = get_item(code)
     if row is None:
+        pickup_failed(code)
         return None, (404, "not_found")
     if row == "expired":
         return None, (410, "expired")
+    pickup_succeeded(code)
 
     base = request.url_root.rstrip("/")
     # Refuse E2EE without returning ciphertext OR consuming usage!
@@ -473,7 +499,7 @@ def _call_pickup_code(args):
             for entry in manifest:
                 item_info = {"filename": entry.get("name", "file"), "size": entry["size"]}
                 if entry["size"] <= MAX_PICKUP_PREVIEW_BYTES:
-                    raw = storage_read(row["backend"], entry["key"])
+                    raw = _read_bounded(row["backend"], entry["key"], MAX_PICKUP_PREVIEW_BYTES)
                     try:
                         item_info["text_preview"] = raw.decode("utf-8")
                     except UnicodeDecodeError:
@@ -509,7 +535,7 @@ def _call_pickup_code(args):
                 "raw_url": f"{base}/raw/{code}",
             }
             if row["size"] <= MAX_PICKUP_B64_BYTES:
-                raw = storage_read(row["backend"], row["storage_key"])
+                raw = _read_bounded(row["backend"], row["storage_key"], MAX_PICKUP_B64_BYTES)
                 if len(raw) <= MAX_PICKUP_PREVIEW_BYTES:
                     try:
                         res["text_preview"] = raw.decode("utf-8")
@@ -536,6 +562,13 @@ def _call_create_drop_slot(args):
     except (TypeError, ValueError):
         return None, (400, "invalid params")
     allowed_exts = _normalize_exts(args.get("allowed_exts"))
+    with db() as conn:
+        recent = conn.execute(
+            "SELECT COUNT(*) AS c FROM collect_boxes WHERE ip_hash = ? AND created >= ?",
+            (client_ip_hash(), int(time.time()) - 3600),
+        ).fetchone()["c"]
+    if recent >= 30:
+        return None, (429, "rate_limited")
     drop_code = new_code()
     manage_token = secrets.token_urlsafe(32)
     now = int(time.time())
@@ -612,7 +645,7 @@ def _call_check_drop_slot(args):
             entry["text"] = s["text_content"]
         elif s["size"] <= MAX_PICKUP_PREVIEW_BYTES and s["storage_key"]:
             try:
-                raw = storage_read(s["backend"], s["storage_key"])
+                raw = _read_bounded(s["backend"], s["storage_key"], MAX_PICKUP_PREVIEW_BYTES)
                 entry["text_preview"] = raw.decode("utf-8")
             except Exception:
                 pass
@@ -637,6 +670,11 @@ def _call_create_upload_ticket(args):
     ticket = secrets.token_urlsafe(24)
     now = int(time.time())
     with db() as conn:
+        active = conn.execute(
+            "SELECT COUNT(*) AS c FROM mcp_tickets WHERE used = 0 AND expires > ?", (now,)
+        ).fetchone()["c"]
+        if active >= 200:
+            return None, (429, "rate_limited")
         conn.execute("DELETE FROM mcp_tickets WHERE expires <= ? OR used = 1", (now,))
         conn.execute(
             "INSERT INTO mcp_tickets (ticket, filename, expires_in, max_downloads, burn, created, expires, used) "
@@ -762,7 +800,13 @@ def mcp_ticket_upload(ticket):
                 out.write(buf)
         if size == 0:
             return jsonify({"error": "empty"}), 400
-        disk_err = disk_guard_error(size, already_on_disk=size)
+        # The single-use ticket itself is the authorization (issued via
+        # authenticated MCP), so it bypasses the public uploads toggle
+        # but not size/disk/plain caps.
+        disk_err = plain_upload_limits_error(
+            "file", size, client_ip_hash(), is_admin=is_admin_authenticated(),
+            already_on_disk=size, bypass_upload_toggle=True,
+        )
         if disk_err:
             return disk_err
         filename = row["filename"]
@@ -793,7 +837,7 @@ def mcp_ticket_upload(ticket):
             }
         )
     except StorageError as exc:
-        return jsonify({"error": "storage_error", "detail": str(exc)}), 502
+        return storage_error_response(exc)
     finally:
         if os.path.exists(tmp):
             try:

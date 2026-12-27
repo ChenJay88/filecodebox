@@ -28,10 +28,12 @@ from fcb.security import (
     build_content_disposition,
     client_ip_hash,
     is_admin_authenticated,
-    limits_error,
     pickup_blocked,
     pickup_failed,
+    pickup_succeeded,
+    plain_upload_limits_error,
     sanitize_filename,
+    storage_error_response,
 )
 from fcb.storage import StorageError, storage_stream
 from fcb.webhooks import emit_webhook_event
@@ -158,7 +160,7 @@ def _handle_cli_upload(raw_filename=None):
     )
 
     ip_hash = client_ip_hash()
-    err = limits_error("file", None, ip_hash, bypass_upload_toggle=is_admin)
+    err = plain_upload_limits_error("file", None, ip_hash, is_admin=is_admin)
     if err:
         return err
 
@@ -221,7 +223,7 @@ def _handle_cli_upload(raw_filename=None):
         if size == 0:
             return jsonify({"error": "empty"}), 400
 
-        err = limits_error(kind, size, ip_hash, already_on_disk=size, bypass_upload_toggle=is_admin)
+        err = plain_upload_limits_error(kind, size, ip_hash, is_admin=is_admin, already_on_disk=size)
         if err:
             return err
 
@@ -242,7 +244,7 @@ def _handle_cli_upload(raw_filename=None):
         )
         return _format_upload_response(fmt, code, filename, size, res["expires_at"], res["max_downloads"])
     except StorageError as exc:
-        return jsonify({"error": "storage_error", "detail": str(exc)}), 502
+        return storage_error_response(exc)
     finally:
         if os.path.exists(tmp_path):
             try:
@@ -265,15 +267,16 @@ def cli_upload_named(filename):
 def cli_raw_pickup(code):
     if get_setting("cli_enabled") != "1":
         return jsonify({"error": "cli_disabled"}), 403
-    if pickup_blocked():
-        return jsonify({"error": "too_many_attempts"}), 429
     code = code.strip().upper()
+    if pickup_blocked(code):
+        return jsonify({"error": "too_many_attempts"}), 429
     row = get_item(code)
     if row is None:
-        pickup_failed()
+        pickup_failed(code)
         return jsonify({"error": "not_found"}), 404
     if row == "expired":
         return jsonify({"error": "expired"}), 410
+    pickup_succeeded(code)
 
     # Refuse plaintext dump for E2EE items WITHOUT consuming download count or burning
     if row["encrypted"]:

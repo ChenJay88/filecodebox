@@ -4,6 +4,7 @@ import hashlib
 import hmac
 import ipaddress
 import json
+import logging
 import os
 import re
 import secrets
@@ -13,10 +14,20 @@ import time
 import urllib.parse
 import urllib.request
 
-from flask import current_app, jsonify, request, session
+from flask import current_app, g, jsonify, request, session
 
 from fcb.config import CODE_ALPHABET, local_day_start, paths
-from fcb.db import code_in_use, db, effective_max_bytes, get_setting, needs_setup, setting_int
+from fcb.db import (
+    code_in_use,
+    db,
+    effective_max_bytes,
+    get_setting,
+    needs_setup,
+    set_settings,
+    setting_int,
+)
+
+_log = logging.getLogger("filecodebox")
 
 _DENIED_HOST_SUFFIXES = (
     ".local",
@@ -274,22 +285,76 @@ def _secret_bytes():
     return sk if isinstance(sk, bytes) else str(sk).encode("utf-8")
 
 
-def issue_upload_ticket():
+TICKET_MAX_CHAIN = 50  # renewals per Turnstile solve; each ticket single-use
+
+
+def issue_upload_ticket(chain=None):
+    """Mint the next single-use ticket in a chain, or None past the cap.
+    Default chain comes from g (set when a ticket/Turnstile was consumed)."""
+    if chain is None:
+        chain = getattr(g, "ticket_chain", 0) or 0
+    if chain > TICKET_MAX_CHAIN:
+        return None
     exp = int(time.time()) + 600
-    msg = f"up.{client_ip_hash()}.{exp}".encode("utf-8")
+    nonce = secrets.token_hex(8)
+    msg = f"{client_ip_hash()}.{exp}.{chain}.{nonce}".encode("utf-8")
+    sig = hmac.new(_secret_bytes(), msg, hashlib.sha256).hexdigest()
+    return f"{exp}.{chain}.{nonce}.{sig}"
+
+
+def _ticket_consume(ticket):
+    """Validate + burn a ticket. Returns its chain depth or None."""
+    try:
+        exp_s, chain_s, nonce, sig = str(ticket).split(".", 3)
+        exp, chain = int(exp_s), int(chain_s)
+    except Exception:
+        return None
+    if exp < int(time.time()) or chain > TICKET_MAX_CHAIN:
+        return None
+    msg = f"{client_ip_hash()}.{exp}.{chain}.{nonce}".encode("utf-8")
+    want = hmac.new(_secret_bytes(), msg, hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, want):
+        return None
+    digest = hashlib.sha256(str(ticket).encode("utf-8")).hexdigest()
+    try:
+        with db() as conn:
+            conn.execute("DELETE FROM used_tickets WHERE exp < ?", (int(time.time()),))
+            conn.execute(
+                "INSERT INTO used_tickets (ticket_hash, exp) VALUES (?, ?)", (digest, exp)
+            )
+    except Exception:
+        return None  # already used (PK conflict) or DB error: fail closed
+    return chain
+
+
+def verify_upload_ticket(ticket):
+    """Legacy helper: consumes the ticket (single-use). Prefer turnstile_error."""
+    return _ticket_consume(ticket) is not None
+
+
+def storage_error_response(exc):
+    """Unauthenticated callers get only the error code; detail goes to logs."""
+    _log.warning("storage_error: %s", exc)
+    return jsonify({"error": "storage_error"}), 502
+
+
+def issue_scoped_token(scope, subject, ttl=300):
+    """Short-lived HMAC ticket for header-less transports (SSE/download)."""
+    exp = int(time.time()) + int(ttl)
+    msg = f"{scope}.{subject}.{exp}".encode("utf-8")
     sig = hmac.new(_secret_bytes(), msg, hashlib.sha256).hexdigest()
     return f"{exp}.{sig}"
 
 
-def verify_upload_ticket(ticket):
+def verify_scoped_token(scope, subject, token):
     try:
-        exp_s, sig = str(ticket).split(".", 1)
+        exp_s, sig = str(token).split(".", 1)
         exp = int(exp_s)
     except Exception:
         return False
     if exp < int(time.time()):
         return False
-    msg = f"up.{client_ip_hash()}.{exp}".encode("utf-8")
+    msg = f"{scope}.{subject}.{exp}".encode("utf-8")
     want = hmac.new(_secret_bytes(), msg, hashlib.sha256).hexdigest()
     return hmac.compare_digest(sig, want)
 
@@ -316,11 +381,18 @@ def verify_download_token(code, token):
 
 # ---- Turnstile human check ------------------------------------------------ #
 def turnstile_error(token, ticket=""):
-    if ticket and verify_upload_ticket(ticket):
-        return None
+    """Cloudflare Turnstile human check. Disabled unless both keys are set.
+    A valid single-use ticket substitutes for a fresh solve; either way
+    g.ticket_chain is set so the response carries the next ticket."""
+    if ticket:
+        chain = _ticket_consume(ticket)
+        if chain is not None:
+            g.ticket_chain = chain + 1
+            return None
     site = get_setting("turnstile_site_key")
     secret = get_setting("turnstile_secret_key")
     if not site or not secret:
+        g.ticket_chain = getattr(g, "ticket_chain", 0) or 0
         return None
     if not token:
         return jsonify({"error": "captcha_required"}), 403
@@ -337,35 +409,146 @@ def turnstile_error(token, ticket=""):
         ok = False
     if not ok:
         return jsonify({"error": "captcha_failed"}), 403
+    g.ticket_chain = 0
     return None
 
 
 # ---- Upload quotas & code validation -------------------------------------- #
+def code_hash(code):
+    return hashlib.sha256((code or "").upper().encode("utf-8")).hexdigest() if code else None
+
+
 def validate_requested_code(requested_code):
+    """Occupancy check. Callers must run Turnstile/ticket first (oracle).
+    A taken-code answer is recorded as a pickup failure for that code+IP,
+    and repeated probing of one code is throttled like pickup guessing."""
     if len(requested_code) != 6 or any(c not in CODE_ALPHABET for c in requested_code):
         return jsonify({"error": "bad_code"}), 400
+    if pickup_blocked(requested_code):
+        return jsonify({"error": "too_many_attempts"}), 429
     with db() as conn:
-        if code_in_use(conn, requested_code):
-            return jsonify({"error": "code_taken"}), 409
+        taken = code_in_use(conn, requested_code)
+    if taken:
+        pickup_failed(requested_code)
+        return jsonify({"error": "code_taken"}), 409
     return None
 
 
-def disk_guard_error(total_size, already_on_disk=0):
-    if not total_size or get_setting("default_backend") != "local":
-        return None
+_tmp_usage_cache = {"ts": 0, "bytes": 0}
+
+
+def tmp_usage_bytes():
+    now = time.time()
+    if now - _tmp_usage_cache["ts"] < 5:
+        return _tmp_usage_cache["bytes"]
+    total = 0
+    try:
+        for root, _dirs, files in os.walk(paths.tmp_dir):
+            for name in files:
+                try:
+                    total += os.path.getsize(os.path.join(root, name))
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    _tmp_usage_cache.update(ts=now, bytes=total)
+    return total
+
+
+def session_type(meta):
+    """Session kind, inferred for sessions created before the type field
+    existed (in-flight across a deploy) so they still complete."""
+    t = meta.get("type")
+    if t in ("chunked", "chunked3", "direct", "direct3", "inbox"):
+        return t
+    if meta.get("inbox"):
+        return "inbox"
+    if meta.get("v3") or isinstance(meta.get("files"), list):
+        return "direct3"
+    if "sizes" in meta and "parts" in meta:
+        return "chunked3"
+    if "chunks" in meta:
+        return "chunked"
+    return "direct"
+
+
+def inflight_sessions():
+    """In-flight upload sessions (chunked dirs + direct/direct3/inbox meta
+    files) with declared sizes, so quotas count work that has not landed
+    in the items table yet."""
+    out = []
+    try:
+        names = os.listdir(paths.tmp_dir)
+    except OSError:
+        return out
+    for name in names:
+        meta = None
+        try:
+            if (name.startswith("up-") or name.startswith("up3-")) and os.path.isdir(
+                os.path.join(paths.tmp_dir, name)
+            ):
+                with open(os.path.join(paths.tmp_dir, name, "meta.json"), encoding="utf-8") as fh:
+                    meta = json.load(fh)
+            elif name.startswith("dup-") and name.endswith(".json"):
+                with open(os.path.join(paths.tmp_dir, name), encoding="utf-8") as fh:
+                    meta = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if not isinstance(meta, dict):
+            continue
+        size = meta.get("total_size") or meta.get("size") or 0
+        if not size and isinstance(meta.get("files"), list):
+            size = sum(f.get("size", 0) for f in meta["files"] if isinstance(f, dict))
+        try:
+            size = int(size or 0)
+        except (TypeError, ValueError):
+            size = 0
+        out.append(
+            {
+                "ip_hash": meta.get("ip_hash", ""),
+                "size": size,
+                "inbox": meta.get("inbox", ""),
+                "type": session_type(meta),
+            }
+        )
+    return out
+
+
+def disk_guard_error(total_size, already_on_disk=0, spool=True):
+    """Disk/spool guard for every backend (not just local): chunked and
+    spool uploads park ciphertext in tmp even when the final backend is
+    S3, and anonymous uploads must not fill the shared host disk.
+    spool=False (direct-to-S3) does not charge total_size against local
+    disk, but still refuses when free space is already under the reserve."""
     reserve_gb = setting_int("min_free_disk_gb", 15)
+    tmp_cap_gb = setting_int("max_tmp_gb", 50)
+    if tmp_cap_gb > 0 and spool:
+        if tmp_usage_bytes() + max(0, (total_size or 0) - already_on_disk) > tmp_cap_gb * 1024**3:
+            return jsonify({"error": "disk_full"}), 429
     if reserve_gb <= 0:
         return None
     try:
         free = shutil.disk_usage(paths.data_dir).free
     except OSError:
         return None
-    if free + already_on_disk - total_size < reserve_gb * 1024 ** 3:
+    charge = (total_size or 0) if spool else 0
+    if free + already_on_disk - charge < reserve_gb * 1024**3:
         return jsonify({"error": "disk_full"}), 429
     return None
 
 
-def limits_error(kind, total_size, ip_hash, already_on_disk=0, bypass_upload_toggle=False):
+def limits_error(
+    kind,
+    total_size,
+    ip_hash,
+    already_on_disk=0,
+    bypass_upload_toggle=False,
+    spool=True,
+    exclude_inflight=0,
+):
+    """Shared quota checks for every upload path. In-flight sessions count
+    toward item/IP/session caps; exclude_inflight=1 when re-checking at
+    complete time for the session being completed."""
     if not bypass_upload_toggle and get_setting("uploads_enabled") != "1":
         return jsonify({"error": "uploads_disabled"}), 403
     max_bytes = effective_max_bytes()
@@ -373,20 +556,32 @@ def limits_error(kind, total_size, ip_hash, already_on_disk=0, bypass_upload_tog
         max_bytes = min(max_bytes, setting_int("max_text_chars", 200000) * 3 + 4096)
     if total_size is not None and total_size > max_bytes:
         return jsonify({"error": "too_large"}), 413
+    inflight = inflight_sessions()
+    if exclude_inflight and inflight:
+        for i, sess in enumerate(inflight):
+            if sess["ip_hash"] == ip_hash:
+                inflight = inflight[:i] + inflight[i + 1 :]
+                break
+    max_sessions = setting_int("max_inflight_sessions", 200)
+    if max_sessions > 0 and len(inflight) >= max_sessions:
+        return jsonify({"error": "too_many_inflight"}), 429
+    max_per_ip = setting_int("max_inflight_per_ip", 20)
+    ip_inflight = [x for x in inflight if x["ip_hash"] == ip_hash]
+    if max_per_ip > 0 and len(ip_inflight) >= max_per_ip:
+        return jsonify({"error": "too_many_inflight"}), 429
     with db() as conn:
         max_total = setting_int("max_items_total", 0)
         if max_total > 0:
             total = conn.execute("SELECT COUNT(*) AS c FROM items").fetchone()["c"]
-            if total >= max_total:
+            if total + len(inflight) >= max_total:
                 return jsonify({"error": "storage_full"}), 429
         per_day = setting_int("max_uploads_per_ip_day", 0)
         if per_day > 0:
-            day_start = local_day_start()
             cnt = conn.execute(
                 "SELECT COUNT(*) AS c FROM items WHERE ip_hash = ? AND created >= ?",
-                (ip_hash, day_start),
+                (ip_hash, local_day_start()),
             ).fetchone()["c"]
-            if cnt >= per_day:
+            if cnt + len(ip_inflight) >= per_day:
                 return jsonify({"error": "rate_limited"}), 429
         cap_mb = setting_int("max_bytes_per_ip_day_mb", 0)
         if cap_mb > 0 and total_size:
@@ -394,27 +589,91 @@ def limits_error(kind, total_size, ip_hash, already_on_disk=0, bypass_upload_tog
                 "SELECT COALESCE(SUM(size),0) AS s FROM items WHERE ip_hash = ? AND created >= ?",
                 (ip_hash, local_day_start()),
             ).fetchone()["s"]
-            if used + total_size > cap_mb * 1024 * 1024:
+            declared = sum(x["size"] for x in ip_inflight)
+            if used + declared + total_size > cap_mb * 1024 * 1024:
                 return jsonify({"error": "ip_bytes_limited"}), 429
-    return disk_guard_error(total_size, already_on_disk)
+    return disk_guard_error(total_size, already_on_disk, spool=spool)
+
+
+def plain_upload_limits_error(kind, total_size, ip_hash, is_admin=False, already_on_disk=0, bypass_upload_toggle=False):
+    """CLI/MCP plaintext uploads bypass Turnstile, so they get their own
+    non-zero per-IP daily caps on top of the shared limits (admin exempt
+    from the plain caps, still bound by size/disk guards)."""
+    err = limits_error(
+        kind, total_size, ip_hash, already_on_disk=already_on_disk,
+        bypass_upload_toggle=is_admin or bypass_upload_toggle,
+    )
+    if err or is_admin:
+        return err
+    per_day = setting_int("plain_max_uploads_per_ip_day", 100)
+    cap_mb = setting_int("plain_max_bytes_per_ip_day_mb", 5120)
+    if per_day <= 0 and cap_mb <= 0:
+        return None
+    with db() as conn:
+        row = conn.execute(
+            "SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS s FROM items "
+            "WHERE ip_hash = ? AND created >= ? AND encrypted = 0",
+            (ip_hash, local_day_start()),
+        ).fetchone()
+    if per_day > 0 and row["c"] >= per_day:
+        return jsonify({"error": "rate_limited"}), 429
+    if cap_mb > 0 and total_size and row["s"] + total_size > cap_mb * 1024 * 1024:
+        return jsonify({"error": "ip_bytes_limited"}), 429
+    return None
 
 
 # ---- Pickup brute-force protection ---------------------------------------- #
-def pickup_blocked():
-    cutoff = int(time.time()) - 60
+def pickup_blocked(code=None):
+    """Brute-force guard tuned for shared relay IPs: primary lock per
+    code+IP, per-code storm lock, high per-IP ceiling.
+      same code+IP >=10/10min, same code >=20/10min,
+      same IP >=60/1min or >=300/10min."""
+    now = int(time.time())
+    ip_hash = client_ip_hash()
+    ch = code_hash(code) if code else None
     with db() as conn:
-        c = conn.execute(
+        if ch:
+            pair = conn.execute(
+                "SELECT COUNT(*) AS c FROM pickup_fails "
+                "WHERE ip_hash = ? AND code_hash = ? AND ts >= ?",
+                (ip_hash, ch, now - 600),
+            ).fetchone()["c"]
+            if pair >= 10:
+                return True
+            per_code = conn.execute(
+                "SELECT COUNT(*) AS c FROM pickup_fails WHERE code_hash = ? AND ts >= ?",
+                (ch, now - 600),
+            ).fetchone()["c"]
+            if per_code >= 20:
+                return True
+        per_ip_min = conn.execute(
             "SELECT COUNT(*) AS c FROM pickup_fails WHERE ip_hash = ? AND ts >= ?",
-            (client_ip_hash(), cutoff),
+            (ip_hash, now - 60),
         ).fetchone()["c"]
-    return c >= 10
+        if per_ip_min >= 60:
+            return True
+        per_ip_10 = conn.execute(
+            "SELECT COUNT(*) AS c FROM pickup_fails WHERE ip_hash = ? AND ts >= ?",
+            (ip_hash, now - 600),
+        ).fetchone()["c"]
+        return per_ip_10 >= 300
 
 
-def pickup_failed():
+def pickup_failed(code=None):
     with db() as conn:
         conn.execute(
-            "INSERT INTO pickup_fails (ip_hash, ts) VALUES (?, ?)",
-            (client_ip_hash(), int(time.time())),
+            "INSERT INTO pickup_fails (ip_hash, ts, code_hash) VALUES (?, ?, ?)",
+            (client_ip_hash(), int(time.time()), code_hash(code) if code else None),
+        )
+
+
+def pickup_succeeded(code):
+    if not code:
+        return
+    with db() as conn:
+        conn.execute(
+            "DELETE FROM pickup_fails WHERE ip_hash = ? AND code_hash = ?",
+            (client_ip_hash(), code_hash(code)),
         )
 
 
@@ -434,21 +693,53 @@ def verify_admin_bearer():
     return hmac.compare_digest(hash_token(token), stored_hash)
 
 
+def admin_epoch():
+    return setting_int("admin_session_epoch", 0)
+
+
+def bump_admin_epoch():
+    epoch = admin_epoch() + 1
+    set_settings({"admin_session_epoch": str(epoch)})
+    return epoch
+
+
+def admin_session_ok():
+    return bool(session.get("admin")) and session.get("epoch") == admin_epoch()
+
+
+def start_admin_session():
+    session.clear()
+    session["admin"] = True
+    session["epoch"] = admin_epoch()
+    session["csrf"] = secrets.token_hex(16)
+    session.permanent = True
+    return session["csrf"]
+
+
 def is_admin_authenticated():
-    if session.get("admin"):
+    if admin_session_ok():
         return True
     return verify_admin_bearer()
 
 
 def admin_required(fn):
+    """Session must carry the current server-side epoch (logout/password
+    change bump it, revoking every other session), and state-changing
+    session requests must present the per-session CSRF token header.
+    Bearer-token API calls are exempt from CSRF (no ambient cookie)."""
+
     def wrapper(*args, **kwargs):
         if needs_setup():
             return jsonify({"error": "setup_required"}), 428
         if not is_admin_authenticated():
             return jsonify({"error": "unauthorized"}), 401
+        if admin_session_ok() and request.method in ("POST", "DELETE", "PUT", "PATCH"):
+            token = request.headers.get("X-CSRF-Token", "")
+            if not token or not hmac.compare_digest(token, session.get("csrf", "")):
+                return jsonify({"error": "csrf_failed"}), 403
         if (
             fn.__name__ != "admin_password"
-            and session.get("admin")
+            and admin_session_ok()
             and get_setting("admin_must_change_password") == "1"
         ):
             return jsonify({"error": "password_change_required"}), 403

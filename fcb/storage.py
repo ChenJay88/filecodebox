@@ -6,14 +6,18 @@ import hashlib
 import hmac
 import http.client
 import io
+import logging
 import os
 import re
 import secrets
+import threading
 import time
 import urllib.parse
 
 from fcb.config import paths
-from fcb.db import get_settings, setting_int
+from fcb.db import db, get_settings, setting_int
+
+_log = logging.getLogger("filecodebox")
 from fcb.security import (
     allow_private_storage_endpoints,
     validate_outbound_host,
@@ -100,8 +104,8 @@ def _read_error_body(resp):
 
 
 def make_object_name(code, suffix=""):
-    """Generate a non-enumerable object filename (CODE-<16hex>[suffix].bin)."""
-    rand = secrets.token_hex(8)
+    """Generate a non-enumerable object filename (CODE-<32hex>[suffix].bin)."""
+    rand = secrets.token_hex(16)  # 128-bit random segment
     tag = f"-{suffix}" if suffix else ""
     return f"{code}-{rand}{tag}.bin"
 
@@ -194,10 +198,34 @@ def s3_signed_headers(cfg, method, url, payload_hash, extra=None):
     return out
 
 
-def s3_presign_url(cfg, method, object_key, expires=900, query=None):
+def s3_presign_url(
+    cfg,
+    method,
+    object_key,
+    expires=900,
+    query=None,
+    content_length=None,
+    cache_control=None,
+    public_ok=False,
+    object_cache_control=None,
+):
+    """SigV4 query-authenticated presigned URL (UNSIGNED-PAYLOAD).
+
+    - PUTs bind Content-Length into the signature when content_length is
+      given, so a leaked URL cannot park a different-sized object.
+    - GETs are signed against the S3 endpoint. The optional public/CDN
+      domain is only used when public_ok=True (caller decides: non-burn,
+      non-text items whose key already carries a random segment); burn and
+      text items and legacy predictable keys always get a short-lived
+      signed URL, so destroying the item really kills the link.
+    - cache_control, when given, is signed as response-cache-control.
+    - object_cache_control (PUT only) is signed as the Cache-Control
+      request header so it becomes object metadata: burn/inbox objects get
+      "no-store" and the CDN bypasses them entirely. The browser MUST send
+      the identical Cache-Control header or S3 answers 403."""
     if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
         raise StorageError("S3 configuration incomplete")
-    if method == "GET" and cfg.get("public_domain"):
+    if method == "GET" and public_ok and cfg.get("public_domain"):
         dom = cfg["public_domain"]
         if not dom.startswith("http"):
             dom = "https://" + dom
@@ -208,19 +236,27 @@ def s3_presign_url(cfg, method, object_key, expires=900, query=None):
     amz_date = time.strftime("%Y%m%dT%H%M%SZ", now)
     date_stamp = time.strftime("%Y%m%d", now)
     scope = f"{date_stamp}/{cfg['region']}/s3/aws4_request"
+    signed = {"host": parts.netloc}
+    if content_length is not None:
+        signed["content-length"] = str(int(content_length))
+    if object_cache_control:
+        signed["cache-control"] = object_cache_control
+    signed_headers = ";".join(sorted(signed))
     q = dict(query or {})
+    if cache_control:
+        q["response-cache-control"] = cache_control
     q["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256"
     q["X-Amz-Credential"] = cfg["access"] + "/" + scope
     q["X-Amz-Date"] = amz_date
     q["X-Amz-Expires"] = str(int(expires))
-    q["X-Amz-SignedHeaders"] = "host"
+    q["X-Amz-SignedHeaders"] = signed_headers
     canonical_query = "&".join(
         f"{urllib.parse.quote(str(k), safe='-_.~')}={urllib.parse.quote(str(v), safe='-_.~')}"
         for k, v in sorted(q.items())
     )
-    canonical_headers = "host:" + parts.netloc + "\n"
+    canonical_headers = "".join(f"{k}:{signed[k]}\n" for k in sorted(signed))
     canonical_request = "\n".join(
-        [method, parts.path, canonical_query, canonical_headers, "host", "UNSIGNED-PAYLOAD"]
+        [method, parts.path, canonical_query, canonical_headers, signed_headers, "UNSIGNED-PAYLOAD"]
     )
     string_to_sign = "\n".join(
         ["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical_request.encode()).hexdigest()]
@@ -235,6 +271,191 @@ def s3_presign_url(cfg, method, object_key, expires=900, query=None):
     )
     signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
     return base_url + "?" + canonical_query + "&X-Amz-Signature=" + signature
+
+
+def is_legacy_predictable_key(key):
+    """Old items: wjkdg/<CODE>.bin (or <CODE>.bin) — guessable from the code.
+    New keys carry a random segment. Legacy keys must never be served via
+    an unsigned public URL."""
+    base = (key or "").rsplit("/", 1)[-1]
+    return bool(re.fullmatch(r"[A-Z0-9]{6}\.bin", base))
+
+
+def s3_head(cfg, object_key):
+    status, headers, resp = s3_open(cfg, "HEAD", object_key)
+    resp.close()
+    if status == 404:
+        raise FileNotFoundError("s3 object not found")
+    if status >= 400:
+        raise StorageError(f"S3 HEAD failed HTTP {status}")
+    return int(headers.get("content-length", "0")), headers.get("etag", "").strip('"')
+
+
+# Objects at/below this size rotate synchronously inside complete (copy is
+# fast); larger objects rotate in a background thread so complete can
+# issue the pickup code immediately instead of waiting on a server-side
+# copy of hundreds of MB (686 MB item: complete waited on the copy
+# while the UI sat at 100% with no status text).
+SYNC_ROTATE_MAX_BYTES = 64 * 1024 * 1024
+ROTATE_OLD_KEY_GRACE_SECONDS = 3600
+
+
+def s3_copy_rotate(cfg, key, size, no_store=False):
+    """Copy a just-completed object to a fresh random key and delete the
+    old one, so a still-valid presigned PUT URL can only overwrite an
+    orphan. Best-effort: on any failure keep the original key
+    (content-length binding + short PUT TTL bound the residual window).
+    Single CopyObject is capped at 5 GB by S3/R2; larger objects keep
+    their key. Returns the key the item should record."""
+    if size > 5 * 1024 * 1024 * 1024:
+        return key
+    prefix = cfg["prefix"]
+    base = key.rsplit("/", 1)[-1]
+    stem = base[:-4] if base.endswith(".bin") else base
+    stem = re.sub(r"-[0-9a-f]{16,32}(-\d+)?$", r"\1", stem)
+    new_key = (prefix + "/" if prefix else "") + stem + "-" + secrets.token_hex(16) + ".bin"
+    if new_key == key:
+        return key
+    try:
+        copy_source = "/" + cfg["bucket"] + "/" + urllib.parse.quote(key, safe="/")
+        extra = {"x-amz-copy-source": copy_source}
+        if no_store:
+            extra.update(
+                {
+                    "x-amz-metadata-directive": "REPLACE",
+                    "Cache-Control": "no-store",
+                    "Content-Type": "application/octet-stream",
+                }
+            )
+        status, _h, resp = s3_open(
+            cfg, "PUT", new_key, payload_hash=hashlib.sha256(b"").hexdigest(), extra=extra
+        )
+        body = resp.read()
+        resp.close()
+        if status >= 400 or b"<Error>" in body:
+            raise StorageError(f"copy HTTP {status}")
+        new_size, _etag = s3_head(cfg, new_key)
+        if new_size != size:
+            raise StorageError("copy size mismatch")
+    except Exception as e:
+        _log.warning("s3 copy-rotate failed for %s: %s (keeping original key)", key, e)
+        try:
+            s3_small(cfg, "DELETE", new_key)
+        except Exception:
+            pass
+        return key
+    try:
+        s3_small(cfg, "DELETE", key)
+    except Exception as e:
+        _log.warning("s3 copy-rotate: old key delete failed %s: %s", key, e)
+    return new_key
+
+
+def _schedule_pending_delete(backend, key, delay=ROTATE_OLD_KEY_GRACE_SECONDS):
+    try:
+        with db() as conn:
+            conn.execute(
+                "INSERT OR IGNORE INTO pending_deletes (backend, storage_key, delete_after) "
+                "VALUES (?, ?, ?)",
+                (backend, key, int(time.time()) + delay),
+            )
+    except Exception:
+        _log.exception("schedule pending delete failed for %s", key)
+
+
+def rotate_key_async(cfg, key, size, no_store, on_rotated, multipart=False):
+    """Rotate off the presigned-PUT key.
+
+    Multipart objects skip rotation entirely: once CompleteMultipartUpload
+    succeeds the uploadId is dead, so no presigned part URL can overwrite
+    the finished object, and the original key is already 128-bit random —
+    a server-side copy of hundreds of MB buys ~nothing and blocks issuing
+    the pickup code. Single-PUT objects keep rotation (their PUT URL
+    stays valid until expiry): small ones synchronously, large ones in a
+    background thread so complete returns first (if the process restarts
+    mid-copy the DB still points at the original key and the PUT URL has
+    expired by then, so nothing is lost)."""
+    if multipart:
+        return key
+    """Rotate key off its presigned-PUT URL without blocking complete on
+    large copies. Small objects rotate synchronously and the returned key
+    is final. Large objects: returns the original key now (caller records
+    it and issues the code), a background thread copies to a fresh key,
+    calls on_rotated(new_key) to repoint the DB record, and schedules the
+    old key for deletion after a grace window (in-flight downloads that
+    already resolved the old key keep working). Residual risk: until the
+    copy lands, the still-valid PUT URL (short TTL, content-length
+    bound, held only by the uploader) could overwrite the object; the
+    copy then faithfully copies that content. This is the same trust
+    assumption as the uploader choosing the content in the first place,
+    traded against minutes of complete latency on large files."""
+    if size <= SYNC_ROTATE_MAX_BYTES:
+        return s3_copy_rotate(cfg, key, size, no_store=no_store)
+
+    def _run():
+        started = time.time()
+        # Copy without deleting the old key yet: reuse s3_copy_rotate
+        # logic via a copy that keeps the source until DB repoint+grace.
+        new_key = _copy_to_fresh_key(cfg, key, size, no_store)
+        if new_key == key:
+            return
+        try:
+            on_rotated(new_key)
+        except Exception:
+            _log.exception("async rotate: DB repoint failed for %s", key)
+            try:
+                s3_small(cfg, "DELETE", new_key)
+            except Exception:
+                pass
+            return
+        _schedule_pending_delete("s3", key)
+        _log.info(
+            "async rotate done key=%s size=%d elapsed=%.1fs", key, size, time.time() - started
+        )
+
+    threading.Thread(target=_run, daemon=True, name="fcb-rotate").start()
+    return key
+
+
+def _copy_to_fresh_key(cfg, key, size, no_store=False):
+    """Like s3_copy_rotate but keeps the source object (async path)."""
+    if size > 5 * 1024 * 1024 * 1024:
+        _log.warning("async rotate skipped >5GB key=%s (PUT TTL bound only)", key)
+        return key
+    prefix = cfg["prefix"]
+    base = key.rsplit("/", 1)[-1]
+    stem = base[:-4] if base.endswith(".bin") else base
+    stem = re.sub(r"-[0-9a-f]{16,32}(-\d+)?$", r"\1", stem)
+    new_key = (prefix + "/" if prefix else "") + stem + "-" + secrets.token_hex(16) + ".bin"
+    try:
+        copy_source = "/" + cfg["bucket"] + "/" + urllib.parse.quote(key, safe="/")
+        extra = {"x-amz-copy-source": copy_source}
+        if no_store:
+            extra.update(
+                {
+                    "x-amz-metadata-directive": "REPLACE",
+                    "Cache-Control": "no-store",
+                    "Content-Type": "application/octet-stream",
+                }
+            )
+        status, _h, resp = s3_open(
+            cfg, "PUT", new_key, payload_hash=hashlib.sha256(b"").hexdigest(), extra=extra
+        )
+        body = resp.read()
+        resp.close()
+        if status >= 400 or b"<Error>" in body:
+            raise StorageError(f"copy HTTP {status}")
+        new_size, _etag = s3_head(cfg, new_key)
+        if new_size != size:
+            raise StorageError("copy size mismatch")
+    except Exception as e:
+        _log.warning("async copy-rotate failed for %s: %s (keeping original key)", key, e)
+        try:
+            s3_small(cfg, "DELETE", new_key)
+        except Exception:
+            pass
+        return key
+    return new_key
 
 
 def s3_open(cfg, method, object_key, query=None, payload_hash=None, body_file=None, body_len=None, extra=None):
@@ -261,16 +482,10 @@ def s3_check(status, resp, method):
 
 
 def s3_head_size(cfg, object_key):
-    status, headers, resp = s3_open(cfg, "HEAD", object_key)
-    resp.close()
-    if status == 404:
-        raise FileNotFoundError("s3 object not found")
-    if status >= 400:
-        raise StorageError(f"S3 HEAD failed HTTP {status}")
-    return int(headers.get("content-length", "0"))
+    return s3_head(cfg, object_key)[0]
 
 
-def s3_small(cfg, method, object_key, query=None, data=None):
+def s3_small(cfg, method, object_key, query=None, data=None, extra=None):
     payload_hash = hashlib.sha256(data or b"").hexdigest()
     status, headers, resp = s3_open(
         cfg,
@@ -280,6 +495,7 @@ def s3_small(cfg, method, object_key, query=None, data=None):
         payload_hash=payload_hash,
         body_file=io.BytesIO(data) if data is not None else None,
         body_len=len(data) if data is not None else None,
+        extra=extra,
     )
     s3_check(status, resp, method)
     body = resp.read()
@@ -287,7 +503,7 @@ def s3_small(cfg, method, object_key, query=None, data=None):
     return headers, body
 
 
-def _s3_put_file(cfg, key, path, size):
+def _s3_put_file(cfg, key, path, size, cache_control=None):
     if size <= S3_MULTIPART_THRESHOLD:
         with open(path, "rb") as fh:
             status, _h, resp = s3_open(
@@ -297,12 +513,16 @@ def _s3_put_file(cfg, key, path, size):
                 payload_hash=_hash_file(path),
                 body_file=fh,
                 body_len=size,
+                extra={"Cache-Control": cache_control} if cache_control else None,
             )
         s3_check(status, resp, "PUT")
         resp.read()
         resp.close()
         return
-    _h, body = s3_small(cfg, "POST", key, query={"uploads": ""})
+    _h, body = s3_small(
+        cfg, "POST", key, query={"uploads": ""},
+        extra={"Cache-Control": cache_control} if cache_control else None,
+    )
     m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
     if not m:
         raise StorageError("S3 multipart init failed: " + body[:300].decode("utf-8", "replace"))
@@ -546,7 +766,7 @@ def _sftp_mkdirs(sftp, prefix):
 
 
 # ---- Dispatch ------------------------------------------------------------- #
-def storage_save(backend, code, tmp_path, suffix=""):
+def storage_save(backend, code, tmp_path, suffix="", no_store=False):
     """Move/stream spooled tmp_path into the storage backend. Returns storage_key."""
     size = os.path.getsize(tmp_path)
     obj_name = make_object_name(code, suffix=suffix)
@@ -556,14 +776,17 @@ def storage_save(backend, code, tmp_path, suffix=""):
     if backend == "s3":
         cfg = s3_cfg()
         key = _prefixed_key(cfg["prefix"], obj_name)
-        _s3_put_file(cfg, key, tmp_path, size)
+        _s3_put_file(cfg, key, tmp_path, size, cache_control="no-store" if no_store else None)
         return key
     if backend == "webdav":
         cfg = _dav_cfg()
         key = _prefixed_key(cfg["prefix"], obj_name)
         _dav_mkdirs(cfg, key)
         with open(tmp_path, "rb") as fh:
-            status, _h, resp = _dav_open(cfg, "PUT", key, body_file=fh, body_len=size)
+            status, _h, resp = _dav_open(
+                cfg, "PUT", key, body_file=fh, body_len=size,
+                extra={"Cache-Control": "no-store"} if no_store else None,
+            )
         _dav_check(status, resp, "PUT")
         resp.read()
         resp.close()
@@ -711,11 +934,19 @@ def storage_read(backend, key):
 
 
 def storage_delete(backend, key):
+    """Delete one object. Returns True when gone (incl. already missing),
+    False on failure so callers can keep the DB record and retry later."""
     try:
         if backend == "local":
-            os.remove(_local_path(key))
+            try:
+                os.remove(_local_path(key))
+            except FileNotFoundError:
+                pass
         elif backend == "s3":
-            s3_small(s3_cfg(), "DELETE", key)
+            try:
+                s3_small(s3_cfg(), "DELETE", key)
+            except FileNotFoundError:
+                pass
         elif backend == "webdav":
             status, _h, resp = _dav_open(_dav_cfg(), "DELETE", key)
             resp.read()
@@ -725,7 +956,11 @@ def storage_delete(backend, key):
         elif backend == "ftp":
             ftp = _ftp_connect(_ftp_cfg())
             try:
-                ftp.delete(key)
+                try:
+                    ftp.delete(key)
+                except ftplib.error_perm as e:
+                    if not str(e).startswith("550"):
+                        raise
             finally:
                 try:
                     ftp.quit()
@@ -734,12 +969,19 @@ def storage_delete(backend, key):
         elif backend == "sftp":
             transport, sftp = _sftp_connect(_sftp_cfg())
             try:
-                sftp.remove(key)
+                try:
+                    sftp.remove(key)
+                except OSError:
+                    pass  # already gone
             finally:
                 sftp.close()
                 transport.close()
-    except (OSError, FileNotFoundError, StorageError, ftplib.Error):
-        pass
+        else:
+            raise StorageError("Unknown storage backend: " + str(backend))
+        return True
+    except Exception as e:
+        _log.warning("storage_delete failed backend=%s key=%s: %s", backend, key, e)
+        return False
 
 
 def storage_test(backend):

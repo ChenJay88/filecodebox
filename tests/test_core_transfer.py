@@ -34,7 +34,7 @@ def test_health_and_public_config(client):
     assert cfg["uploads_enabled"] is True
     assert cfg["p2p_enabled"] is True
     assert cfg["collect_enabled"] is True
-    assert cfg["cli_enabled"] is True
+    assert cfg["cli_enabled"] is False  # plaintext CLI is opt-in
     assert cfg["mcp_enabled"] is True
     assert 600 in cfg["expiry_options"]
     assert 86400 in cfg["expiry_options"]
@@ -217,6 +217,8 @@ def test_plaintext_parcel_burn_tokenized_zip_and_no_double_consume(client):
     """Plaintext multi-file parcel with burn=True downloads cleanly via tokenized /zip without double-consuming."""
     import zipfile
 
+    from fcb.db import set_settings
+    set_settings({"mcp_require_token": "0"})
     p_res = client.post(
         "/mcp",
         json={

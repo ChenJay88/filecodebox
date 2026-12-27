@@ -2,6 +2,7 @@
 """Multi-worker safe WebRTC P2P signaling blueprint (SSE + authenticated POST via SQLite WAL)."""
 import hmac
 import json
+import re
 import secrets
 import sqlite3
 import time
@@ -9,7 +10,18 @@ import time
 from flask import Blueprint, Response, jsonify, request, stream_with_context
 
 from fcb.db import db, get_setting, new_code
-from fcb.security import client_ip_hash, hash_token, is_admin_authenticated, sanitize_filename
+from fcb.security import (
+    client_ip_hash,
+    hash_token,
+    is_admin_authenticated,
+    issue_scoped_token,
+    pickup_blocked,
+    pickup_failed,
+    pickup_succeeded,
+    sanitize_filename,
+    turnstile_error,
+    verify_scoped_token,
+)
 
 p2p_bp = Blueprint("p2p", __name__)
 
@@ -33,10 +45,9 @@ def _ice_servers():
 
 
 def _get_token():
-    return (
-        (request.headers.get("X-P2P-Token") or "").strip()
-        or (request.args.get("token") or "").strip()
-    )
+    # Header only: ?token= leaks into logs/history. SSE uses a short-lived
+    # scoped ticket from /events-ticket instead of the room token.
+    return (request.headers.get("X-P2P-Token") or "").strip()
 
 
 def _verify_role(room, raw_token):
@@ -64,6 +75,10 @@ def create_p2p_room():
     if get_setting("uploads_enabled") != "1" and not is_admin_authenticated():
         return jsonify({"error": "uploads_disabled"}), 403
     data = request.get_json(silent=True) or {}
+    if not is_admin_authenticated():
+        err = turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
+        if err:
+            return err
     raw_files = data.get("files") or []
     if not isinstance(raw_files, list) or not (1 <= len(raw_files) <= MAX_FILES_PER_ROOM):
         return jsonify({"error": "bad_files"}), 400
@@ -73,9 +88,9 @@ def create_p2p_room():
     for f in raw_files:
         if not isinstance(f, dict):
             return jsonify({"error": "bad_files"}), 400
-        try:
-            sz = int(f.get("size", 0))
-        except (TypeError, ValueError):
+        from fcb.config import strict_int
+        sz = strict_int(f.get("size", 0))
+        if sz is None:
             return jsonify({"error": "bad_files"}), 400
         if sz < 0:
             return jsonify({"error": "bad_files"}), 400
@@ -133,38 +148,56 @@ def create_p2p_room():
     )
 
 
+def _join_fail(code, outcome):
+    pickup_failed(code)
+    if outcome == "not_found":
+        return jsonify({"error": "not_found"}), 404
+    return jsonify({"error": "room_already_paired"}), 409
+
+
 @p2p_bp.route("/api/p2p/room/<code>/join", methods=["POST"])
 def join_p2p_room(code):
     if get_setting("p2p_enabled") != "1":
         return jsonify({"error": "p2p_disabled"}), 403
     code = code.strip().upper()
+    if pickup_blocked(code):
+        return jsonify({"error": "too_many_attempts"}), 429
     now = int(time.time())
     receiver_token = secrets.token_urlsafe(32)
+    outcome = None
+    fallback = None
+    files = []
+    total_size = 0
     with db() as conn:
         room = conn.execute("SELECT * FROM p2p_rooms WHERE code = ?", (code,)).fetchone()
         if not room or room["expires"] <= now or room["state"] == "closed":
-            return jsonify({"error": "not_found"}), 404
-        if room["state"] == "fallback":
-            return jsonify(
-                {
-                    "code": code,
-                    "state": "fallback",
-                    "fallback_code": room["fallback_code"],
-                    "files": json.loads(room["files_json"] or "[]"),
-                    "total_size": room["total_size"],
-                }
+            outcome = "not_found"
+        elif room["state"] == "fallback":
+            fallback = {
+                "code": code,
+                "state": "fallback",
+                "fallback_code": room["fallback_code"],
+                "files": json.loads(room["files_json"] or "[]"),
+                "total_size": room["total_size"],
+            }
+        else:
+            # Atomic pairing guard so two receivers cannot hijack the same room
+            cur = conn.execute(
+                "UPDATE p2p_rooms SET receiver_token_hash = ?, state = 'paired', expires = ? "
+                "WHERE code = ? AND state = 'waiting' AND receiver_token_hash IS NULL",
+                (hash_token(receiver_token), now + ROOM_TTL_SECONDS, code),
             )
-        # Atomic pairing guard so two receivers cannot hijack the same room
-        cur = conn.execute(
-            "UPDATE p2p_rooms SET receiver_token_hash = ?, state = 'paired', expires = ? "
-            "WHERE code = ? AND state = 'waiting' AND receiver_token_hash IS NULL",
-            (hash_token(receiver_token), now + ROOM_TTL_SECONDS, code),
-        )
-        if cur.rowcount == 0:
-            return jsonify({"error": "room_already_paired"}), 409
-        _push_signal(conn, code, "sender", {"type": "peer_joined"})
-        files = json.loads(room["files_json"] or "[]")
-        total_size = room["total_size"]
+            if cur.rowcount == 0:
+                outcome = "paired"
+            else:
+                _push_signal(conn, code, "sender", {"type": "peer_joined"})
+                files = json.loads(room["files_json"] or "[]")
+                total_size = room["total_size"]
+    if outcome:
+        return _join_fail(code, outcome)
+    if fallback:
+        return jsonify(fallback)
+    pickup_succeeded(code)
     return jsonify(
         {
             "code": code,
@@ -201,7 +234,8 @@ def post_p2p_signal(code):
         target = "receiver" if role == "sender" else "sender"
         payload = {"type": sig_type, "data": data.get("data")}
         conn.execute(
-            "UPDATE p2p_rooms SET signal_count = signal_count + 1, expires = ? WHERE code = ?",
+            "UPDATE p2p_rooms SET signal_count = signal_count + 1, "
+            "expires = MIN(?, created + 3600) WHERE code = ?",
             (now + ROOM_TTL_SECONDS, code),
         )
         _push_signal(conn, code, target, payload)
@@ -212,8 +246,11 @@ def post_p2p_signal(code):
 def p2p_fallback(code):
     code = code.strip().upper()
     data = request.get_json(silent=True) or {}
-    fallback_code = str(data.get("fallback_code") or "").strip()
-    if not fallback_code or len(fallback_code) > 64:
+    raw_fb = str(data.get("fallback_code") or "").strip()
+    m_fb = re.fullmatch(r"([A-Za-z0-9]{6})(\.[A-Za-z0-9_-]{1,64})?", raw_fb)
+    # Code part is case-insensitive; the secret part is not.
+    fallback_code = (m_fb.group(1).upper() + (m_fb.group(2) or "")) if m_fb else ""
+    if not m_fb:
         return jsonify({"error": "bad_fallback_code"}), 400
     token = _get_token()
     now = int(time.time())
@@ -247,6 +284,23 @@ def close_p2p_room(code):
     return jsonify({"ok": True})
 
 
+@p2p_bp.route("/api/p2p/room/<code>/events-ticket", methods=["POST"])
+def p2p_events_ticket(code):
+    """Exchange the room token (header) for a 120s SSE ticket so the
+    long-lived room token never appears in a URL."""
+    code = code.strip().upper()
+    token = _get_token()
+    now = int(time.time())
+    with db() as conn:
+        room = conn.execute("SELECT * FROM p2p_rooms WHERE code = ?", (code,)).fetchone()
+    if not room or room["expires"] <= now or room["state"] == "closed":
+        return jsonify({"error": "not_found"}), 404
+    role = _verify_role(room, token)
+    if not role:
+        return jsonify({"error": "forbidden"}), 403
+    return jsonify({"ticket": issue_scoped_token("p2p-events", code + ":" + role, ttl=120)})
+
+
 @p2p_bp.route("/api/p2p/room/<code>/events")
 def p2p_events(code):
     code = code.strip().upper()
@@ -263,6 +317,12 @@ def p2p_events(code):
         if not room or room["expires"] <= now or room["state"] == "closed":
             return jsonify({"error": "not_found"}), 404
         role = _verify_role(room, token)
+        if not role:
+            ticket = (request.args.get("ticket") or "").strip()
+            for cand in ("sender", "receiver"):
+                if verify_scoped_token("p2p-events", code + ":" + cand, ticket):
+                    role = cand
+                    break
         if not role:
             return jsonify({"error": "forbidden"}), 403
 

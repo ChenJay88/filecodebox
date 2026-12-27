@@ -9,7 +9,7 @@ import time
 from flask import Blueprint, jsonify, request, session
 from werkzeug.security import check_password_hash, generate_password_hash
 
-from fcb.cleanup import delete_collect_box, delete_item
+from fcb.cleanup import delete_collect_box, delete_inbox, delete_item
 from fcb.config import (
     ABS_MAX_BYTES,
     BACKENDS,
@@ -24,9 +24,12 @@ from fcb.config import (
 from fcb.db import db, get_setting, get_settings, needs_setup, set_settings
 from fcb.security import (
     admin_required,
+    admin_session_ok,
+    bump_admin_epoch,
     get_client_ip,
     hash_token,
     is_admin_authenticated,
+    start_admin_session,
     validate_outbound_host,
     validate_outbound_url,
     validate_public_domain,
@@ -57,13 +60,16 @@ _BOOL_SETTING_KEYS = {
 def admin_me():
     setup = needs_setup()
     logged_in = False if setup else is_admin_authenticated()
-    return jsonify(
-        {
-            "logged_in": logged_in,
-            "needs_setup": setup,
-            "must_change_password": logged_in and get_setting("admin_must_change_password") == "1",
-        }
-    )
+    out = {
+        "logged_in": logged_in,
+        "needs_setup": setup,
+        "must_change_password": logged_in and get_setting("admin_must_change_password") == "1",
+    }
+    if admin_session_ok():
+        if not session.get("csrf"):
+            session["csrf"] = secrets.token_hex(16)
+        out["csrf_token"] = session["csrf"]
+    return jsonify(out)
 
 
 @admin_bp.route("/api/admin/setup", methods=["POST"])
@@ -90,9 +96,8 @@ def admin_setup():
         conn.execute(
             "UPDATE settings SET value = '0' WHERE key = 'admin_must_change_password'"
         )
-    session["admin"] = True
-    session.permanent = True
-    return jsonify({"ok": True})
+    csrf = start_admin_session()
+    return jsonify({"ok": True, "csrf_token": csrf})
 
 
 @admin_bp.route("/api/admin/login", methods=["POST"])
@@ -111,14 +116,14 @@ def admin_login():
     data = request.get_json(silent=True) or {}
     pw = data.get("password", "")
     stored_hash = get_setting("admin_password_hash")
-    if pw and stored_hash and check_password_hash(stored_hash, pw):
-        session["admin"] = True
-        session.permanent = True
+    if pw and isinstance(pw, str) and stored_hash and check_password_hash(stored_hash, pw):
+        csrf = start_admin_session()
         with db() as conn:
             conn.execute("DELETE FROM login_fails WHERE ip = ?", (ip,))
         return jsonify(
             {
                 "ok": True,
+                "csrf_token": csrf,
                 "must_change_password": get_setting("admin_must_change_password") == "1",
             }
         )
@@ -129,7 +134,15 @@ def admin_login():
 
 @admin_bp.route("/api/admin/logout", methods=["POST"])
 def admin_logout():
-    session.pop("admin", None)
+    # Server-side revocation: bump the epoch so copies of this (or any
+    # other) admin session cookie stop working immediately.
+    if admin_session_ok():
+        token = request.headers.get("X-CSRF-Token", "")
+        import hmac as _hmac
+        if not token or not _hmac.compare_digest(token, session.get("csrf", "")):
+            return jsonify({"error": "csrf_failed"}), 403
+        bump_admin_epoch()
+    session.clear()
     return jsonify({"ok": True})
 
 
@@ -195,6 +208,7 @@ def admin_settings_post():
         "admin_password_hash",
         "admin_must_change_password",
         "admin_api_token_hash",
+        "admin_session_epoch",
     }
     for key, value in data.items():
         if key.endswith("_clear") and key[:-6] in SECRET_SETTING_KEYS:
@@ -218,6 +232,20 @@ def admin_settings_post():
         "max_bytes_per_ip_day_mb",
         "max_text_chars",
         "min_free_disk_gb",
+        "max_inflight_sessions",
+        "max_inflight_per_ip",
+        "max_tmp_gb",
+        "inbox_max_total",
+        "inbox_max_files_per_box",
+        "inbox_create_per_ip_day",
+        "inbox_submit_per_ip_day",
+        "inbox_max_total_mb_per_box",
+        "inbox_max_bytes_per_ip_day_mb",
+        "collect_max_total_mb_per_box",
+        "collect_max_bytes_per_ip_day_mb",
+        "collect_submit_per_ip_day",
+        "plain_max_uploads_per_ip_day",
+        "plain_max_bytes_per_ip_day_mb",
     )
     for key in int_keys:
         if key in pairs:
@@ -438,6 +466,26 @@ def admin_collect_delete(drop_code):
     return jsonify({"ok": True})
 
 
+@admin_bp.route("/api/admin/inboxes")
+@admin_required
+def admin_inboxes():
+    with db() as conn:
+        rows = conn.execute(
+            "SELECT i.code, i.name, i.created, i.expires, i.closed, i.max_file_bytes,"
+            " COUNT(f.id) AS files, COALESCE(SUM(f.size),0) AS bytes"
+            " FROM inboxes i LEFT JOIN inbox_files f ON f.inbox_code = i.code"
+            " GROUP BY i.code ORDER BY i.created DESC LIMIT 200"
+        ).fetchall()
+    return jsonify({"inboxes": [dict(r) for r in rows]})
+
+
+@admin_bp.route("/api/admin/inboxes/<code>", methods=["DELETE"])
+@admin_required
+def admin_inbox_delete(code):
+    delete_inbox(code)
+    return jsonify({"ok": True})
+
+
 @admin_bp.route("/api/admin/password", methods=["POST"])
 @admin_required
 def admin_password():
@@ -454,8 +502,14 @@ def admin_password():
         {
             "admin_password_hash": generate_password_hash(new),
             "admin_must_change_password": "0",
+            # Password change revokes the API Bearer token too.
+            "admin_api_token_hash": "",
         }
     )
+    if admin_session_ok():
+        session["epoch"] = bump_admin_epoch()
+        session["csrf"] = secrets.token_hex(16)
+        return jsonify({"ok": True, "csrf_token": session["csrf"]})
     return jsonify({"ok": True})
 
 

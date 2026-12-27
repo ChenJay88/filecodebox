@@ -1,3 +1,3 @@
-flask>=3,<4
-gunicorn>=22,<24
-paramiko>=3,<6
+flask==3.1.3
+gunicorn==23.0.0
+paramiko==4.0.0

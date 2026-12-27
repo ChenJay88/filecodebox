@@ -4,6 +4,19 @@
    Each submission: random AES-256-GCM file key, v3 chunk format, key wrapped
    via ephemeral ECDH. Filename/submitter metadata encrypted with file key. */
 
+/* crypto.subtle requires a secure context (HTTPS or localhost); on LAN
+   HTTP it is undefined. Mirror of app.js requireSubtle() (kept local so
+   this file never depends on load order), invoked at every inbox crypto
+   entry point: create keypair, encrypt bundle, unwrap file key. The
+   inline chunk encrypt/decrypt sites only run with keys produced by
+   those guarded entries. */
+function ibRequireSubtle() {
+  if (!window.isSecureContext || !window.crypto || !crypto.subtle) {
+    throw userError(t("err_insecure_context"));
+  }
+  return crypto.subtle;
+}
+
 function ibB64u(bytes) {
   let s = "";
   const u8 = new Uint8Array(bytes);
@@ -36,6 +49,7 @@ async function ibCreate() {
   if (!name) { ibMsg(msg, t("ib_need_name")); return; }
   const btn = $("ibBtnCreate"); btn.disabled = true;
   try {
+    ibRequireSubtle();
     const kp = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
     const pubRaw = await crypto.subtle.exportKey("raw", kp.publicKey);
     const privJwk = await crypto.subtle.exportKey("jwk", kp.privateKey);
@@ -54,7 +68,8 @@ async function ibCreate() {
     $("ibCreated").style.display = "";
     ibMsg(msg, "", true);
   } catch (e) {
-    ibMsg(msg, t("ib_err_generic", { status: e.message || "?" }));
+    if (e && e.userMsg) ibMsg(msg, e.message);
+    else ibMsg(msg, t("ib_err_generic", { status: e.message || "?" }));
   } finally { btn.disabled = false; }
 }
 
@@ -68,6 +83,7 @@ function ibCtSize(file, header) {
 }
 
 async function ibEncryptBundle(file, from, ownerPubB64) {
+  ibRequireSubtle();
   const ownerPub = await crypto.subtle.importKey("raw", b64urlDecode(ownerPubB64),
     { name: "ECDH", namedCurve: "P-256" }, false, []);
   const eph = await crypto.subtle.generateKey({ name: "ECDH", namedCurve: "P-256" }, true, ["deriveKey"]);
@@ -203,12 +219,14 @@ async function ibSubmit(code, info) {
     ibSubmitFile = null; $("ibFileInput").value = "";
     $("ibDropHint").style.display = ""; $("ibFilePicked").style.display = "none";
   } catch (e) {
-    if (e.res) ibMsg(msg, ibErrText(e.res.json, e.res.status));
+    if (e && e.userMsg) ibMsg(msg, e.message);
+    else if (e.res) ibMsg(msg, ibErrText(e.res.json, e.res.status));
     else ibMsg(msg, t("ib_submit_fail", { msg: e.message || "?" }));
   } finally { btn.disabled = false; setTimeout(() => { prog.style.display = "none"; }, 600); }
 }
 
 async function ibUnwrapFileKey(privJwk, f) {
+  ibRequireSubtle();
   const priv = await crypto.subtle.importKey("jwk", privJwk,
     { name: "ECDH", namedCurve: "P-256" }, false, ["deriveKey"]);
   const ephPub = await crypto.subtle.importKey("raw", b64urlDecode(f.eph_pub),
@@ -355,7 +373,8 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
     setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
   } catch (e) {
     btn.textContent = orig; btn.disabled = false;
-    if (!e || e.name !== "AbortError") {
+    if (e && e.userMsg) ibMsg($("ibManageMsg"), e.message);
+    else if (!e || e.name !== "AbortError") {
       ibMsg($("ibManageMsg"), t("ib_download_fail", { msg: e.message || "?" }));
     }
   }
@@ -397,8 +416,9 @@ async function ibRenderManage(code, frag) {
         metaEl.textContent = meta.from + " · " + fmtSize(meta.size) + " · " + fmtTime(f.created);
         btn.disabled = false;
         btn.onclick = () => ibManageDownload(code, cred.t, cred.k, f, meta, btn);
-      } catch (_) {
+      } catch (e) {
         nameEl.textContent = t("ib_meta_fail");
+        if (e && e.userMsg) ibMsg($("ibManageMsg"), e.message);
       }
     })();
   }

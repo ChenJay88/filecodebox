@@ -99,6 +99,7 @@
  "saved_btn": "保存済み",
  "saved_all": "全 {n} 件のファイルを保存しました。",
  "decrypt_failed": "復号に失敗しました。受取コードが違うか、データが不完全です。",
+ "err_insecure_context": "暗号化にはセキュアコンテキストが必要です。HTTPS または localhost でこのページを開いてください。（LAN の HTTP ではブラウザが WebCrypto を無効化するため、暗号化送信・受取・受信箱は利用できません。）",
  "downloaded": "復号しました。ダウンロード中：{name}",
  "saved_file": "保存しました：{name}",
  "decrypted_text": "復号しました。内容は下にあります。",

@@ -99,6 +99,7 @@
  "saved_btn": "Saved",
  "saved_all": "All {n} files saved.",
  "decrypt_failed": "Decryption failed: wrong code, or the data is incomplete.",
+ "err_insecure_context": "Encryption needs a secure context: please open this page over HTTPS or via localhost. (On LAN HTTP the browser disables WebCrypto, so encrypted send/pickup/inbox cannot run.)",
  "downloaded": "Decrypted, downloading: {name}",
  "saved_file": "Saved: {name}",
  "decrypted_text": "Decrypted — the content is below.",

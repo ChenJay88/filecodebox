@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "25";
+const I18N_VER = "26";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const MAX_FILE = 30 * 1024 * 1024 * 1024;
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
@@ -128,6 +128,19 @@ const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
 const TEXT_ENC = new TextEncoder();
 const TEXT_DEC = new TextDecoder();
 
+/* crypto.subtle exists only in secure contexts (HTTPS or localhost).
+   On LAN HTTP it is undefined and every encrypt/decrypt would die with
+   a raw TypeError; fail fast with a clear, localized message instead.
+   Called at every central crypto entry point below (key derivation,
+   encrypt/decrypt helpers, v3/v4 upload+peek), so all encrypted
+   send/pickup/inbox paths are covered before any network traffic. */
+function requireSubtle() {
+  if (!window.isSecureContext || !window.crypto || !crypto.subtle) {
+    throw userError(t("err_insecure_context"));
+  }
+  return crypto.subtle;
+}
+
 function genCode() {
   let out = "";
   while (out.length < 6) {
@@ -150,12 +163,14 @@ function genSecret() {
   return o;
 }
 async function deriveKeyFromCode(code) {
+  requireSubtle();
   const base = await crypto.subtle.importKey("raw", TEXT_ENC.encode(code), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
     { name: "PBKDF2", salt: TEXT_ENC.encode("wjkdg.com:" + code), iterations: 600000, hash: "SHA-256" },
     base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 async function deriveKeyArgon2(code) {
+  requireSubtle();
   const res = await argon2.hash({
     pass: code, salt: "wjkdg.com:" + code,
     time: 3, mem: 65536, hashLen: 32, parallelism: 1,
@@ -164,6 +179,7 @@ async function deriveKeyArgon2(code) {
   return crypto.subtle.importKey("raw", res.hash, { name: "AES-GCM" }, false, ["encrypt", "decrypt"]);
 }
 async function encryptWithKey(key, plain) {
+  requireSubtle();
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv }, key, plain));
   const blob = new Uint8Array(iv.length + ct.length);
@@ -171,6 +187,7 @@ async function encryptWithKey(key, plain) {
   return blob;
 }
 async function decryptWithKey(key, blob) {
+  requireSubtle();
   const iv = blob.slice(0, 12);
   const ct = blob.slice(12);
   return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv }, key, ct));
@@ -184,6 +201,7 @@ function b64urlDecode(str) {
   return out;
 }
 async function decryptBytes(blob, keyB64) {
+  requireSubtle();
   const raw = b64urlDecode(keyB64);
   const key = await crypto.subtle.importKey("raw", raw, { name: "AES-GCM" }, false, ["decrypt"]);
   return decryptWithKey(key, blob);
@@ -640,6 +658,7 @@ async function v3PlainChunk(f, header, i) {
 }
 
 async function v4DirectUpload(files, code, key, onProgress) {
+  requireSubtle();
   const sizes = files.map(v3CtSize);
   const totalCt = sizes.reduce((a, b) => a + b, 0);
   const init = await postJSON("/api/upload/direct3/init", {
@@ -712,6 +731,7 @@ async function v4DirectUpload(files, code, key, onProgress) {
 
 /* Universal server-side streaming v4 E2EE (works on Local / WebDAV / FTP / SFTP, no 500MB limit!) */
 async function v4ServerUpload(files, code, key, onProgress) {
+  requireSubtle();
   const sizes = files.map(v3CtSize);
   const partCounts = files.map(f => v3Chunks(v3PlainSize(f).total));
   const totalCt = sizes.reduce((a, b) => a + b, 0);
@@ -847,6 +867,7 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
 }
 
 async function v3PeekFile(url, fallbackUrl, ctSize, key, fileIndex, cryptoVer) {
+  requireSubtle();
   const n = Math.max(1, Math.ceil(ctSize / (V3_CHUNK + 16)));
   const end0 = Math.min(ctSize - 1, V3_CHUNK + 15);
   const raw0 = await v3FetchRange(url, fallbackUrl, 0, end0, ctSize);
@@ -1932,7 +1953,7 @@ window.FCB = {
   $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, authHeaders, copyTextSafe, saveBlob, safeFileName,
   streamFetchDownload,
   makeFileRow, swStartDownload, ensureSW, switchMainTab, setCode, doLookup, renderQr,
-  uploadEncryptedFiles,
+  uploadEncryptedFiles, requireSubtle,
   getSiteConfig: () => siteConfig,
   onLangApplied: null,
   openCollectDrop: null,

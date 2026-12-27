@@ -99,6 +99,7 @@
  "saved_btn": "저장됨",
  "saved_all": "파일 {n}개를 모두 저장했습니다.",
  "decrypt_failed": "복호화 실패: 코드가 틀렸거나 데이터가 완전하지 않습니다.",
+ "err_insecure_context": "암호화에는 보안 컨텍스트가 필요합니다. HTTPS 또는 localhost로 이 페이지를 열어 주세요. (LAN HTTP에서는 브라우저가 WebCrypto를 비활성화하여 암호화 전송/수령/수신함을 사용할 수 없습니다.)",
  "downloaded": "복호화 완료, 다운로드 중: {name}",
  "saved_file": "저장 완료: {name}",
  "decrypted_text": "복호화되었습니다. 내용이 아래에 있습니다.",

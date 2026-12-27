@@ -84,27 +84,157 @@
     $("btnP2pJoin").disabled = false;
   }
 
+  /* Signaling channel with managed reconnect (second audit, item 2).
+     The server ends each SSE stream after FCB_SSE_MAX_STREAM_SECONDS
+     (default 240s, below gunicorn's timeout) with an `event: reconnect`
+     frame. Plain EventSource auto-reconnect would reuse the same URL,
+     whose ticket (120s TTL) has expired by then, so reconnecting must
+     fetch a FRESH ticket and resume from the last signal id (after=).
+     Returns a handle with the EventSource subset callers use
+     (onmessage/onerror/readyState/close): transient drops and planned
+     rotations are recovered internally and never reach onerror; only
+     giving up (ticket rejected / repeated failures) fires onerror with
+     readyState CLOSED, preserving the L10 error handling. Terminal
+     signals (closed/fallback) stop reconnecting. The initial connect
+     still throws on failure so buttons/PC are cleaned up by callers. */
   async function openP2pEvents(code, token) {
-    // Exchange room token (header) for a 120s ticket: the long-lived
-    // token must never appear in a URL (logs/history).
-    // L10: retry transient failures; a hard failure must surface to the
-    // caller so buttons are re-enabled instead of hanging disabled.
-    let lastErr = null;
-    for (let attempt = 0; attempt < 3; attempt++) {
-      if (attempt) await new Promise(r => setTimeout(r, 500 * attempt));
-      try {
-        const r = await fetch("/api/p2p/room/" + code + "/events-ticket", {
-          method: "POST", headers: { "X-P2P-Token": token }
-        });
-        const j = await r.json().catch(() => null);
-        if (r.ok && j && j.ticket) {
-          return new EventSource("/api/p2p/room/" + code + "/events?ticket=" + encodeURIComponent(j.ticket));
-        }
-        lastErr = new Error("events ticket failed (HTTP " + r.status + ")");
-        if (r.status >= 400 && r.status < 500) break; // token/room problem: retrying won't help
-      } catch (e) { lastErr = e; }
+    const handle = {
+      onmessage: null, onerror: null,
+      readyState: EventSource.CONNECTING,
+      close() {
+        this._closed = true;
+        this.readyState = EventSource.CLOSED;
+        if (this._timer) { clearTimeout(this._timer); this._timer = null; }
+        if (this._es) { try { this._es.close(); } catch (_) {} this._es = null; }
+      },
+      _closed: false, _terminal: false, _es: null, _timer: null,
+      _lastId: 0, _failures: 0
+    };
+
+    async function fetchTicket() {
+      let lastErr = null;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        if (attempt) await new Promise(r => setTimeout(r, 500 * attempt));
+        try {
+          const r = await fetch("/api/p2p/room/" + code + "/events-ticket", {
+            method: "POST", headers: { "X-P2P-Token": token }
+          });
+          const j = await r.json().catch(() => null);
+          if (r.ok && j && j.ticket) return j.ticket;
+          lastErr = new Error("events ticket failed (HTTP " + r.status + ")");
+          if (r.status >= 400 && r.status < 500) break; // token/room problem
+        } catch (e) { lastErr = e; }
+      }
+      throw lastErr || new Error("events ticket failed");
     }
-    throw lastErr || new Error("events ticket failed");
+
+    function giveUp() {
+      if (handle._closed) return;
+      handle._closed = true;
+      handle.readyState = EventSource.CLOSED;
+      if (handle._timer) { clearTimeout(handle._timer); handle._timer = null; }
+      if (handle._es) { try { handle._es.close(); } catch (_) {} handle._es = null; }
+      if (handle.onerror) { try { handle.onerror(new Event("error")); } catch (_) {} }
+    }
+
+    function scheduleReconnect(immediate) {
+      if (handle._closed || handle._terminal) return;
+      if (handle._timer) return;
+      handle.readyState = EventSource.CONNECTING;
+      const delay = immediate ? 0
+        : Math.min(15000, 1000 * Math.pow(2, Math.min(handle._failures, 4)));
+      handle._timer = setTimeout(() => {
+        handle._timer = null;
+        connect(false).catch(() => {});
+      }, delay);
+    }
+
+    async function connect(isFirst) {
+      let ticket;
+      try {
+        ticket = await fetchTicket();
+      } catch (e) {
+        if (isFirst) throw e;
+        handle._failures++;
+        // A rejected ticket (room closed/expired/disabled) will never
+        // succeed again; transient network errors get bounded retries.
+        if (/HTTP 4\d\d/.test(e.message || "") || handle._failures > 12) giveUp();
+        else scheduleReconnect(false);
+        return;
+      }
+      if (handle._closed) return;
+      const url = "/api/p2p/room/" + code + "/events?ticket=" +
+        encodeURIComponent(ticket) +
+        (handle._lastId ? "&after=" + handle._lastId : "");
+      const es = new EventSource(url);
+      handle._es = es;
+      handle.readyState = EventSource.CONNECTING;
+      let ready = false;
+      const firstReady = isFirst ? new Promise((resolve, reject) => {
+        const tm = setTimeout(() => reject(new Error("events connect timeout")), 10000);
+        es.addEventListener("ready", () => { clearTimeout(tm); resolve(); }, { once: true });
+        es.addEventListener("error", () => {
+          if (!ready && es.readyState === EventSource.CLOSED) {
+            clearTimeout(tm);
+            reject(new Error("events connect failed"));
+          }
+        });
+      }) : null;
+      es.addEventListener("ready", () => {
+        ready = true;
+        handle._failures = 0;
+        if (!handle._closed) handle.readyState = EventSource.OPEN;
+      });
+      es.addEventListener("reconnect", () => {
+        // Planned server-side rotation: drop this stream before
+        // EventSource auto-reconnects with the expired ticket, then
+        // reconnect immediately with a fresh ticket + after=lastId.
+        try { es.close(); } catch (_) {}
+        if (handle._es === es) handle._es = null;
+        scheduleReconnect(true);
+      });
+      es.onmessage = ev => {
+        const id = parseInt(ev.lastEventId, 10);
+        if (Number.isFinite(id) && id > handle._lastId) handle._lastId = id;
+        try {
+          const m = JSON.parse(ev.data);
+          if (m && (m.type === "closed" || m.type === "fallback")) {
+            handle._terminal = true;
+          }
+        } catch (_) {}
+        if (handle.onmessage) handle.onmessage(ev);
+      };
+      es.onerror = () => {
+        if (handle._closed || handle._es !== es) return;
+        // EventSource retries transient drops itself (same URL); only
+        // a CLOSED state means it gave up (e.g. expired ticket / 429),
+        // which we recover from with a fresh ticket instead of
+        // surfacing an error that would tear down the peer connection.
+        if (es.readyState === EventSource.CLOSED) {
+          handle._es = null;
+          if (handle._terminal) { handle.readyState = EventSource.CLOSED; return; }
+          if (!isFirst || ready) {
+            handle._failures++;
+            if (handle._failures > 12) giveUp();
+            else scheduleReconnect(false);
+          }
+        }
+      };
+      if (firstReady) {
+        try {
+          await firstReady;
+        } catch (e) {
+          try { es.close(); } catch (_) {}
+          if (handle._es === es) handle._es = null;
+          handle._closed = true;
+          handle.readyState = EventSource.CLOSED;
+          throw e;
+        }
+      }
+    }
+
+    await connect(true);
+    return handle;
   }
 
   async function p2pSendSignal(code, token, type, data) {

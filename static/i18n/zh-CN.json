@@ -99,6 +99,7 @@
  "saved_btn": "已保存",
  "saved_all": "全部 {n} 个文件已保存完成。",
  "decrypt_failed": "解密失败：取件码不对，或者数据不完整。",
+ "err_insecure_context": "加密功能需要安全上下文：请通过 HTTPS 或 localhost 打开本页。（局域网 HTTP 下浏览器会禁用 WebCrypto，加密发送/取件/收件箱无法运行。）",
  "downloaded": "开始下载：{name}",
  "saved_file": "已保存：{name}",
  "decrypted_text": "已解密，内容在下面。",

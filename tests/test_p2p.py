@@ -1,0 +1,81 @@
+# -*- coding: utf-8 -*-
+"""WebRTC P2P signaling tests (SQLite WAL multi-worker safe)."""
+import json
+
+
+def test_p2p_full_signaling_and_fallback_flow(client):
+    # Sender creates room
+    r = client.post(
+        "/api/p2p/room",
+        json={"files": [{"name": "video.mp4", "size": 102400, "type": "video/mp4"}]},
+    )
+    assert r.status_code == 200
+    room = r.get_json()
+    code = room["code"]
+    s_tok = room["sender_token"]
+    assert len(code) == 6 and s_tok
+
+    # Smart pickup lookup identifies P2P room
+    info = client.get(f"/api/item/{code}").get_json()
+    assert info["kind"] == "p2p" and info["p2p_state"] == "waiting"
+
+    # Receiver joins room
+    j = client.post(f"/api/p2p/room/{code}/join")
+    assert j.status_code == 200
+    r_tok = j.get_json()["receiver_token"]
+
+    # Second receiver cannot hijack paired room
+    assert client.post(f"/api/p2p/room/{code}/join").status_code == 409
+
+    # Sender polls SSE (?once=1) and sees peer_joined
+    ev_s = client.get(f"/api/p2p/room/{code}/events?once=1&token={s_tok}")
+    assert ev_s.status_code == 200
+    assert "peer_joined" in ev_s.get_data(as_text=True)
+
+    # Forged token rejected on signal relay
+    assert (
+        client.post(
+            f"/api/p2p/room/{code}/signal",
+            json={"type": "offer", "data": {"sdp": "v=0"}},
+            headers={"X-P2P-Token": "wrong-token"},
+        ).status_code
+        == 403
+    )
+
+    # Sender relays offer -> Receiver receives it via SSE
+    assert (
+        client.post(
+            f"/api/p2p/room/{code}/signal",
+            json={"type": "offer", "data": {"sdp": "v=0-offer"}},
+            headers={"X-P2P-Token": s_tok},
+        ).status_code
+        == 200
+    )
+    ev_r = client.get(f"/api/p2p/room/{code}/events?once=1&token={r_tok}")
+    assert "v=0-offer" in ev_r.get_data(as_text=True)
+
+    # Receiver cannot trigger fallback (sender-only)
+    assert (
+        client.post(
+            f"/api/p2p/room/{code}/fallback",
+            json={"fallback_code": "XYZ234"},
+            headers={"X-P2P-Token": r_tok},
+        ).status_code
+        == 403
+    )
+
+    # Sender triggers fallback -> Receiver gets fallback signal
+    fb = client.post(
+        f"/api/p2p/room/{code}/fallback",
+        json={"fallback_code": "XYZ234.secret123456"},
+        headers={"X-P2P-Token": s_tok},
+    )
+    assert fb.status_code == 200
+    ev_r2 = client.get(f"/api/p2p/room/{code}/events?once=1&token={r_tok}")
+    assert "XYZ234.secret123456" in ev_r2.get_data(as_text=True)
+
+    # Close room
+    assert (
+        client.delete(f"/api/p2p/room/{code}", headers={"X-P2P-Token": s_tok}).status_code == 200
+    )
+    assert client.get(f"/api/item/{code}").status_code == 404

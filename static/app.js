@@ -1,9 +1,36 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "13";
+const I18N_VER = "20";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
-const MAX_FILE = 10 * 1024 * 1024 * 1024; // fallback until /api/config answers; matches backend default
+const MAX_FILE = 30 * 1024 * 1024 * 1024;
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
+let siteConfig = { p2p_enabled: true, collect_enabled: true, p2p_ice_servers: [] };
+
+/* ---------- Theme (system / light / dark) ---------- */
+const THEME_MODES = ["system", "light", "dark"];
+let themeMode = localStorage.getItem("wjkdg-theme") || "system";
+if (!THEME_MODES.includes(themeMode)) themeMode = "system";
+const darkMq = window.matchMedia ? window.matchMedia("(prefers-color-scheme: dark)") : null;
+function applyTheme() {
+  const isDark = themeMode === "dark" || (themeMode === "system" && darkMq && darkMq.matches);
+  document.documentElement.dataset.theme = isDark ? "dark" : "light";
+  const meta = $("metaThemeColor");
+  if (meta) meta.setAttribute("content", isDark ? "#14161D" : "#FFFBF0");
+  const btn = $("themeBtn");
+  if (btn) {
+    const icon = themeMode === "dark" ? "🌙 " : (themeMode === "light" ? "☀️ " : "🌓 ");
+    btn.textContent = icon + t("theme_" + themeMode);
+  }
+}
+if (darkMq && darkMq.addEventListener) {
+  darkMq.addEventListener("change", () => { if (themeMode === "system") applyTheme(); });
+}
+$("themeBtn").onclick = () => {
+  const idx = (THEME_MODES.indexOf(themeMode) + 1) % THEME_MODES.length;
+  themeMode = THEME_MODES[idx];
+  localStorage.setItem("wjkdg-theme", themeMode);
+  applyTheme();
+};
 
 /* ---------- i18n (loaded from standalone /static/i18n/*.json packs) ---------- */
 const I18N = {};
@@ -48,10 +75,10 @@ function renderSizeHint() {
 }
 function renderOutNote() {
   if (!lastResult) return;
-  $("outNote").textContent = t("out_note", {
-    time: fmtTime(lastResult.expires_at),
-    tail: lastResult.burn ? t("out_note_burn") : t("out_note_multi")
-  });
+  let tail = t("out_note_multi");
+  if (lastResult.burn) tail = t("out_note_burn");
+  else if (lastResult.max_downloads > 0) tail = t("out_note_limit", { n: lastResult.max_downloads });
+  $("outNote").textContent = t("out_note", { time: fmtTime(lastResult.expires_at), tail });
   const okEl = $("okLineText");
   const noteEl = $("resultNote");
   const codeWrap = $("outCodeWrap");
@@ -72,6 +99,7 @@ function applyLang() {
   document.querySelectorAll("[data-i18n-ph]").forEach(el => { el.placeholder = t(el.getAttribute("data-i18n-ph")); });
   document.querySelectorAll("[data-i18n-title]").forEach(el => { el.title = t(el.getAttribute("data-i18n-title")); });
   $("langSel").value = lang;
+  applyTheme();
   renderSizeHint();
   renderFileMeta();
   renderOutNote();
@@ -86,6 +114,7 @@ function applyLang() {
   }
   const wxBar = $("wechatBanner");
   if (wxBar) wxBar.textContent = t("wechat_banner");
+  if (window.FCB && window.FCB.onLangApplied) window.FCB.onLangApplied();
 }
 $("langSel").addEventListener("change", async () => {
   lang = $("langSel").value;
@@ -94,8 +123,11 @@ $("langSel").addEventListener("change", async () => {
   applyLang();
 });
 
-/* ---------- crypto helpers ---------- */
+/* ---------- crypto helpers (v0-v4, with v4 GCM AAD) ---------- */
 const CODE_ALPHABET = "ABCDEFGHJKMNPQRSTUVWXYZ23456789";
+const TEXT_ENC = new TextEncoder();
+const TEXT_DEC = new TextDecoder();
+
 function genCode() {
   let out = "";
   while (out.length < 6) {
@@ -116,10 +148,9 @@ function genSecret() {
   return o;
 }
 async function deriveKeyFromCode(code) {
-  const enc = new TextEncoder();
-  const base = await crypto.subtle.importKey("raw", enc.encode(code), "PBKDF2", false, ["deriveKey"]);
+  const base = await crypto.subtle.importKey("raw", TEXT_ENC.encode(code), "PBKDF2", false, ["deriveKey"]);
   return crypto.subtle.deriveKey(
-    { name: "PBKDF2", salt: enc.encode("wjkdg.com:" + code), iterations: 600000, hash: "SHA-256" },
+    { name: "PBKDF2", salt: TEXT_ENC.encode("wjkdg.com:" + code), iterations: 600000, hash: "SHA-256" },
     base, { name: "AES-GCM", length: 256 }, false, ["encrypt", "decrypt"]);
 }
 async function deriveKeyArgon2(code) {
@@ -156,7 +187,7 @@ async function decryptBytes(blob, keyB64) {
   return decryptWithKey(key, blob);
 }
 function packFile(headerObj, fileBytes) {
-  const header = new TextEncoder().encode(JSON.stringify(headerObj));
+  const header = TEXT_ENC.encode(JSON.stringify(headerObj));
   const out = new Uint8Array(4 + header.length + fileBytes.length);
   new DataView(out.buffer).setUint32(0, header.length, false);
   out.set(header, 4);
@@ -165,7 +196,7 @@ function packFile(headerObj, fileBytes) {
 }
 function unpackFile(plain) {
   const n = new DataView(plain.buffer, plain.byteOffset).getUint32(0, false);
-  const header = JSON.parse(new TextDecoder().decode(plain.slice(4, 4 + n)));
+  const header = JSON.parse(TEXT_DEC.decode(plain.slice(4, 4 + n)));
   return { header, bytes: plain.slice(4 + n) };
 }
 function userError(msg) {
@@ -190,26 +221,55 @@ const ERR_KEYS = {
   uploads_disabled: "err_uploads_disabled",
   storage_full: "err_storage_full",
   disk_full: "err_disk_full",
-  rate_limited: "err_rate_limited", ip_bytes_limited: "err_ip_bytes", captcha_required: "err_captcha", captcha_failed: "err_captcha",
+  rate_limited: "err_rate_limited",
+  ip_bytes_limited: "err_ip_bytes",
+  captcha_required: "err_captcha",
+  captcha_failed: "err_captcha",
   storage_error: "err_storage_error",
   bad_code: "err_bad_code"
 };
 
-/* tabs */
-function showTab(pick) {
-  $("tabSend").classList.toggle("active", !pick);
-  $("tabPick").classList.toggle("active", pick);
-  $("panelSend").style.display = pick ? "none" : "";
-  $("panelPick").style.display = pick ? "" : "none";
+/* ---------- Top Tabs (Send / Pick / P2P / Collect) ---------- */
+const TAB_MAP = {
+  send: ["tabSend", "panelSend"],
+  pick: ["tabPick", "panelPick"],
+  p2p: ["tabP2p", "panelP2p"],
+  collect: ["tabCollect", "panelCollect"]
+};
+function switchMainTab(name) {
+  Object.keys(TAB_MAP).forEach(k => {
+    const [tid, pid] = TAB_MAP[k];
+    if ($(tid)) $(tid).classList.toggle("active", k === name);
+    if ($(pid)) $(pid).style.display = k === name ? "" : "none";
+  });
 }
-$("tabSend").onclick = () => showTab(false);
-$("tabPick").onclick = () => showTab(true);
-$("btnReplySend").onclick = () => { history.replaceState(null, "", location.pathname); showTab(false); window.scrollTo({ top: 0, behavior: "smooth" }); };
+function showTab(pick) { switchMainTab(pick ? "pick" : "send"); }
+$("tabSend").onclick = () => switchMainTab("send");
+$("tabPick").onclick = () => switchMainTab("pick");
+$("tabP2p").onclick = () => switchMainTab("p2p");
+$("tabCollect").onclick = () => switchMainTab("collect");
+$("btnReplySend").onclick = () => { history.replaceState(null, "", location.pathname); switchMainTab("send"); window.scrollTo({ top: 0, behavior: "smooth" }); };
+
+/* sync burn checkbox and max_downloads select */
+$("chkBurn").addEventListener("change", () => {
+  if ($("chkBurn").checked) $("selMaxDl").value = "1";
+  else if ($("selMaxDl").value === "1") $("selMaxDl").value = "0";
+});
+$("selMaxDl").addEventListener("change", () => {
+  $("chkBurn").checked = $("selMaxDl").value === "1";
+});
 
 /* send mode */
 let mode = "file";
-$("segFile").onclick = () => { mode = "file"; $("segFile").classList.add("active"); $("segText").classList.remove("active"); $("fileBox").style.display = ""; $("textBox").style.display = "none"; };
-$("segText").onclick = () => { mode = "text"; $("segText").classList.add("active"); $("segFile").classList.remove("active"); $("textBox").style.display = ""; $("fileBox").style.display = "none"; };
+function setSendMode(m) {
+  mode = m;
+  $("segFile").classList.toggle("active", m === "file");
+  $("segText").classList.toggle("active", m === "text");
+  $("fileBox").style.display = m === "file" ? "" : "none";
+  $("textBox").style.display = m === "text" ? "" : "none";
+}
+$("segFile").onclick = () => setSendMode("file");
+$("segText").onclick = () => setSendMode("text");
 
 /* file picking */
 let pickedFiles = [];
@@ -233,40 +293,7 @@ function clearFile() {
   $("dropHint").style.display = "";
 }
 
-/* bundle multiple files into one stored (uncompressed) ZIP in-browser */
-const CRC_TABLE = (() => { const tb = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; tb[n] = c >>> 0; } return tb; })();
-function crc32(bytes) { let c = 0xFFFFFFFF; for (let i = 0; i < bytes.length; i++) c = CRC_TABLE[(c ^ bytes[i]) & 0xFF] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; }
-async function zipFiles(fs) {
-  const enc = new TextEncoder(), parts = [], central = [];
-  let offset = 0; const seen = {};
-  for (const f of fs) {
-    let name = f.name || "file";
-    if (seen[name]) { const i = name.lastIndexOf("."); name = i > 0 ? name.slice(0, i) + " (" + seen[name] + ")" + name.slice(i) : name + " (" + seen[name] + ")"; }
-    seen[f.name] = (seen[f.name] || 0) + 1;
-    const nameB = enc.encode(name), data = new Uint8Array(await f.arrayBuffer()), crc = crc32(data);
-    const lh = new DataView(new ArrayBuffer(30));
-    lh.setUint32(0, 0x04034b50, true); lh.setUint16(4, 20, true); lh.setUint16(6, 0x0800, true);
-    lh.setUint32(14, crc, true); lh.setUint32(18, data.length, true); lh.setUint32(22, data.length, true);
-    lh.setUint16(26, nameB.length, true);
-    parts.push(new Uint8Array(lh.buffer), nameB, data);
-    const ch = new DataView(new ArrayBuffer(46));
-    ch.setUint32(0, 0x02014b50, true); ch.setUint16(4, 20, true); ch.setUint16(6, 20, true); ch.setUint16(8, 0x0800, true);
-    ch.setUint32(16, crc, true); ch.setUint32(20, data.length, true); ch.setUint32(24, data.length, true);
-    ch.setUint16(28, nameB.length, true); ch.setUint32(42, offset, true);
-    central.push(new Uint8Array(ch.buffer), nameB);
-    offset += 30 + nameB.length + data.length;
-  }
-  const cdSize = central.reduce((a, b) => a + b.length, 0);
-  const end = new DataView(new ArrayBuffer(22));
-  end.setUint32(0, 0x06054b50, true); end.setUint16(8, fs.length, true); end.setUint16(10, fs.length, true);
-  end.setUint32(12, cdSize, true); end.setUint32(16, offset, true);
-  const all = [...parts, ...central, new Uint8Array(end.buffer)];
-  const out = new Uint8Array(all.reduce((a, b) => a + b.length, 0));
-  let pos = 0; for (const b of all) { out.set(b, pos); pos += b.length; }
-  return out;
-}
-
-/* copy buttons with fallback and error feedback */
+/* copy buttons with fallback */
 let pendingAutoCopyCleanup = null;
 function clearPendingAutoCopy() {
   if (pendingAutoCopyCleanup) { pendingAutoCopyCleanup(); pendingAutoCopyCleanup = null; }
@@ -278,15 +305,11 @@ async function copyTextSafe(text, el) {
   if (el && el.select) {
     try { el.focus(); el.select(); if (document.execCommand("copy")) return true; } catch (e) {}
   }
-  // Off-screen textarea fallback for execCommand when no input element was passed
   try {
     const ta = document.createElement("textarea");
-    ta.value = text;
-    ta.setAttribute("readonly", "");
+    ta.value = text; ta.setAttribute("readonly", "");
     ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0";
-    document.body.appendChild(ta);
-    ta.focus();
-    ta.select();
+    document.body.appendChild(ta); ta.focus(); ta.select();
     const ok = document.execCommand("copy");
     ta.remove();
     if (ok) return true;
@@ -311,8 +334,7 @@ function scheduleAutoCopy(text, okKey) {
   const onFocus = () => { setTimeout(tryNow, 50); };
   const onPointer = e => {
     if (e.target && e.target.closest && e.target.closest("[data-copy], #btnAgain, #btnReset")) {
-      clearPendingAutoCopy();
-      return;
+      clearPendingAutoCopy(); return;
     }
     tryNow();
   };
@@ -329,16 +351,15 @@ document.querySelectorAll("[data-copy]").forEach(btn => {
     clearPendingAutoCopy();
     const id = btn.getAttribute("data-copy");
     const el = $(id);
-    if (el.select) el.select();
-    const ok = await copyTextSafe(el.value, el);
-    const labelKey = id === "outLink" ? "copy_link" : "copy_text";
+    if (el && el.select) el.select();
+    const ok = await copyTextSafe(el ? el.value : "", el);
+    const labelKey = id === "textOut" ? "copy_text" : "copy_link";
     if (ok) {
       btn.textContent = t("copied");
       setTimeout(() => { btn.textContent = t(labelKey); }, 1200);
     } else {
       const msgEl = id === "outLink" ? $("sendMsg") : $("pickMsg");
-      msgEl.className = "msg err";
-      msgEl.textContent = t("copy_failed");
+      if (msgEl) { msgEl.className = "msg err"; msgEl.textContent = t("copy_failed"); }
     }
   };
 });
@@ -354,9 +375,7 @@ function resetTurnstile() {
   }
 }
 function authFields() {
-  if (window._uploadTicket) {
-    return { cf_turnstile_response: "", upload_ticket: window._uploadTicket };
-  }
+  if (window._uploadTicket) return { cf_turnstile_response: "", upload_ticket: window._uploadTicket };
   return { cf_turnstile_response: turnstileToken, upload_ticket: "" };
 }
 function setupTurnstile(siteKey, appearance) {
@@ -376,7 +395,7 @@ function setupTurnstile(siteKey, appearance) {
   document.head.appendChild(sc);
 }
 
-/* ---------- chunked parallel upload ---------- */
+/* ---------- JSON / XHR upload primitives ---------- */
 const CHUNK_SIZE = 4 * 1024 * 1024, UP_PARALLEL = 4;
 
 function postJSON(url, obj) {
@@ -385,7 +404,6 @@ function postJSON(url, obj) {
       const j = await r.json().catch(() => null);
       if (j && j.upload_ticket) {
         window._uploadTicket = j.upload_ticket;
-        // Turnstile token was exchanged for a reusable ticket; clear the spent token.
         turnstileToken = "";
       }
       if (r.status === 403 && j && (j.error === "captcha_required" || j.error === "captcha_failed")) {
@@ -395,7 +413,6 @@ function postJSON(url, obj) {
       return { status: r.status, json: j };
     });
 }
-
 function sendPart(uploadId, index, slice, onPartProgress) {
   return new Promise((resolve, reject) => {
     const fd = new FormData();
@@ -405,15 +422,28 @@ function sendPart(uploadId, index, slice, onPartProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload/part");
     xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
-    xhr.onload = () => {
-      if (xhr.status === 200) resolve();
-      else reject(new Error("part HTTP " + xhr.status));
-    };
+    xhr.onload = () => xhr.status === 200 ? resolve() : reject(new Error("part HTTP " + xhr.status));
     xhr.onerror = () => reject(new Error("part network error"));
     xhr.send(fd);
   });
 }
-
+function sendV3Part(uploadId, fileIndex, partIndex, slice, onPartProgress) {
+  return new Promise((resolve, reject) => {
+    const fd = new FormData();
+    fd.append("upload_id", uploadId);
+    fd.append("file_index", String(fileIndex));
+    fd.append("part_index", String(partIndex));
+    fd.append("chunk", slice, "part.bin");
+    const xhr = new XMLHttpRequest();
+    xhr.open("POST", "/api/upload/v3/part");
+    xhr.timeout = 180000;
+    xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
+    xhr.onload = () => xhr.status === 200 ? resolve() : reject(new Error("v3 part HTTP " + xhr.status));
+    xhr.onerror = () => reject(new Error("v3 part network error"));
+    xhr.ontimeout = () => reject(new Error("v3 part timeout"));
+    xhr.send(fd);
+  });
+}
 function putDirect(url, slice, onPartProgress) {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
@@ -422,9 +452,7 @@ function putDirect(url, slice, onPartProgress) {
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "");
-      } else {
-        reject(new Error("direct PUT HTTP " + xhr.status));
-      }
+      } else reject(new Error("direct PUT HTTP " + xhr.status));
     };
     xhr.onerror = () => reject(new Error("direct PUT network/CORS error"));
     xhr.ontimeout = () => reject(new Error("direct PUT timeout"));
@@ -432,15 +460,22 @@ function putDirect(url, slice, onPartProgress) {
   });
 }
 
+function currentMaxDownloads() {
+  if ($("chkBurn").checked) return 1;
+  return parseInt($("selMaxDl").value, 10) || 0;
+}
+
 async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
   const total = blobBytes.length;
   let sessionId = null;
+  const maxDl = currentMaxDownloads();
   try {
     const init = await postJSON("/api/upload/direct/init", {
       kind, code, kdf: window._sendKdf || 2,
       expires_in: $("selExp").value,
       ...authFields(),
       burn: $("chkBurn").checked,
+      max_downloads: maxDl,
       total_size: total
     });
     if (init.status !== 200) { const e = new Error("init failed"); e.res = init; throw e; }
@@ -452,35 +487,30 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
         const done = await postJSON("/api/upload/direct/complete", { session_id: sessionId });
         if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
         return done.json;
-      } else {
-        const urls = init.json.urls;
-        const partSize = init.json.part_size;
-        const n = urls.length;
-        const loaded = new Array(n).fill(0);
-        const etags = new Array(n).fill("");
-        const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / total));
-        let next = 0, aborted = false;
-        async function worker() {
-          while (!aborted) {
-            const i = next++;
-            if (i >= n) return;
-            const start = i * partSize;
-            const slice = new Blob([blobBytes.subarray(start, Math.min(total, start + partSize))], { type: "application/octet-stream" });
-            let ok = false, lastErr = null;
-            for (let tt = 0; tt < 3 && !ok && !aborted; tt++) {
-              try {
-                etags[i] = await putDirect(urls[i], slice, bytes => { loaded[i] = Math.min(bytes, slice.size); report(); });
-                loaded[i] = slice.size; report(); ok = true;
-              } catch (err) { lastErr = err; loaded[i] = 0; report(); }
-            }
-            if (!ok) { aborted = true; throw lastErr || new Error("direct part failed"); }
-          }
-        }
-        await Promise.all(Array.from({ length: Math.min(UP_PARALLEL, n) }, worker));
-        const done = await postJSON("/api/upload/direct/complete", { session_id: sessionId, etags });
-        if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
-        return done.json;
       }
+      const urls = init.json.urls, partSize = init.json.part_size, n = urls.length;
+      const loaded = new Array(n).fill(0), etags = new Array(n).fill("");
+      const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / total));
+      let next = 0, aborted = false;
+      async function worker() {
+        while (!aborted) {
+          const i = next++; if (i >= n) return;
+          const start = i * partSize;
+          const slice = new Blob([blobBytes.subarray(start, Math.min(total, start + partSize))], { type: "application/octet-stream" });
+          let ok = false, lastErr = null;
+          for (let tt = 0; tt < 3 && !ok && !aborted; tt++) {
+            try {
+              etags[i] = await putDirect(urls[i], slice, bytes => { loaded[i] = Math.min(bytes, slice.size); report(); });
+              loaded[i] = slice.size; report(); ok = true;
+            } catch (err) { lastErr = err; loaded[i] = 0; report(); }
+          }
+          if (!ok) { aborted = true; throw lastErr || new Error("direct part failed"); }
+        }
+      }
+      await Promise.all(Array.from({ length: Math.min(UP_PARALLEL, n) }, worker));
+      const done = await postJSON("/api/upload/direct/complete", { session_id: sessionId, etags });
+      if (done.status !== 200) { const e = new Error("complete failed"); e.res = done; throw e; }
+      return done.json;
     }
   } catch (err) {
     if (err && err.res) throw err;
@@ -498,6 +528,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
     expires_in: $("selExp").value,
     ...authFields(),
     burn: $("chkBurn").checked,
+    max_downloads: currentMaxDownloads(),
     total_size: total, chunks
   });
   if (init.status !== 200) { const e = new Error("init failed"); e.res = init; throw e; }
@@ -507,8 +538,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
   let next = 0, aborted = false;
   async function worker() {
     while (!aborted) {
-      const i = next++;
-      if (i >= chunks) return;
+      const i = next++; if (i >= chunks) return;
       const start = i * CHUNK_SIZE;
       const slice = new Blob([blobBytes.subarray(start, Math.min(total, start + CHUNK_SIZE))], { type: "application/octet-stream" });
       let ok = false, lastErr = null;
@@ -531,10 +561,10 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
   return done.json;
 }
 
-/* ---------- v3 per-file direct R2, chunk-encrypted streaming ---------- */
+/* ---------- v4 chunk-encrypted streaming (AAD-authenticated, S3 direct + universal server v3!) ---------- */
 const V3_CHUNK = 8 * 1024 * 1024, V3_PARALLEL = 4;
 function v3PlainSize(f) {
-  const header = new TextEncoder().encode(JSON.stringify({ name: f.name, type: f.type || "application/octet-stream" }));
+  const header = TEXT_ENC.encode(JSON.stringify({ name: f.name, type: f.type || "application/octet-stream" }));
   return { header, total: 4 + header.length + f.size };
 }
 function v3Chunks(total) { return total <= V3_CHUNK - 12 ? 1 : 1 + Math.ceil((total - (V3_CHUNK - 12)) / V3_CHUNK); }
@@ -548,6 +578,14 @@ function v3Iv(baseIv, i) {
   dv.setUint32(8, (dv.getUint32(8, false) ^ i) >>> 0, false);
   return iv;
 }
+function v4Aad(fi, i, isFinal) {
+  return TEXT_ENC.encode("fcb-v4:" + fi + ":" + i + ":" + (isFinal ? "final" : "part"));
+}
+function gcmParams(baseIv, fi, i, isFinal, cryptoVer) {
+  const p = { name: "AES-GCM", iv: v3Iv(baseIv, i) };
+  if (cryptoVer >= 4) p.additionalData = v4Aad(fi, i, isFinal);
+  return p;
+}
 async function v3PlainChunk(f, header, i) {
   const start = i === 0 ? 0 : (V3_CHUNK - 12) + (i - 1) * V3_CHUNK;
   const end = Math.min(4 + header.length + f.size, start + (i === 0 ? V3_CHUNK - 12 : V3_CHUNK));
@@ -559,26 +597,27 @@ async function v3PlainChunk(f, header, i) {
   const fs = Math.max(start, headPack.length) - headPack.length;
   const fe = end - headPack.length;
   if (fe > fs) {
-    try {
-      parts.push(new Uint8Array(await f.slice(fs, fe).arrayBuffer()));
-    } catch (err) {
-      throw userError(t("read_fail", { msg: err.message || String(err) }));
-    }
+    try { parts.push(new Uint8Array(await f.slice(fs, fe).arrayBuffer())); }
+    catch (err) { throw userError(t("read_fail", { msg: err.message || String(err) })); }
   }
   const out = new Uint8Array(end - start);
   let off = 0; parts.forEach(x => { out.set(x, off); off += x.length; });
   return out;
 }
-async function v3Upload(files, code, key, onProgress) {
+
+async function v4DirectUpload(files, code, key, onProgress) {
   const sizes = files.map(v3CtSize);
   const totalCt = sizes.reduce((a, b) => a + b, 0);
   const init = await postJSON("/api/upload/direct3/init", {
-    code, kdf: window._sendKdf || 2, expires_in: $("selExp").value,
+    code, kdf: window._sendKdf || 2, crypto_ver: 4,
+    expires_in: $("selExp").value,
     ...authFields(),
-    burn: $("chkBurn").checked, sizes
+    burn: $("chkBurn").checked,
+    max_downloads: currentMaxDownloads(),
+    sizes
   });
   if (init.status !== 200 || !init.json || !init.json.direct) {
-    const e = new Error("direct3 init failed");
+    const e = new Error("direct3 unavailable");
     if (init.status !== 200) e.res = init;
     throw e;
   }
@@ -603,7 +642,9 @@ async function v3Upload(files, code, key, onProgress) {
       for (let tt = 0; tt < 4 && !ok && !aborted; tt++) {
         try {
           const plain = await v3PlainChunk(tk.f, tk.header, tk.i);
-          const ct = new Uint8Array(await crypto.subtle.encrypt({ name: "AES-GCM", iv: v3Iv(tk.baseIv, tk.i) }, key, plain));
+          const ct = new Uint8Array(await crypto.subtle.encrypt(
+            gcmParams(tk.baseIv, tk.fi, tk.i, tk.i === tk.n - 1, 4), key, plain
+          ));
           let body;
           if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
           else body = ct;
@@ -615,12 +656,11 @@ async function v3Upload(files, code, key, onProgress) {
           loaded[ti] = body.length; report(); ok = true;
         } catch (err) {
           if (err && err.userMsg) { aborted = true; throw err; }
-          lastErr = err;
-          loaded[ti] = 0; report();
+          lastErr = err; loaded[ti] = 0; report();
           if (!aborted) await new Promise(r => setTimeout(r, 800 * (tt + 1)));
         }
       }
-      if (!ok) { aborted = true; throw lastErr || new Error("v3 part failed"); }
+      if (!ok) { aborted = true; throw lastErr || new Error("v4 direct part failed"); }
     }
   }
   try {
@@ -634,6 +674,69 @@ async function v3Upload(files, code, key, onProgress) {
   if (done.status !== 200) { const e = new Error("direct3 complete failed"); e.res = done; throw e; }
   return done.json;
 }
+
+/* Universal server-side streaming v4 E2EE (works on Local / WebDAV / FTP / SFTP, no 500MB limit!) */
+async function v4ServerUpload(files, code, key, onProgress) {
+  const sizes = files.map(v3CtSize);
+  const partCounts = files.map(f => v3Chunks(v3PlainSize(f).total));
+  const totalCt = sizes.reduce((a, b) => a + b, 0);
+  const init = await postJSON("/api/upload/v3/init", {
+    code, kdf: window._sendKdf || 2, crypto_ver: 4,
+    expires_in: $("selExp").value,
+    ...authFields(),
+    burn: $("chkBurn").checked,
+    max_downloads: currentMaxDownloads(),
+    sizes, parts: partCounts
+  });
+  if (init.status !== 200) { const e = new Error("v3 server init failed"); e.res = init; throw e; }
+  const uploadId = init.json.upload_id;
+  const tasks = [];
+  files.forEach((f, fi) => {
+    const { header, total } = v3PlainSize(f);
+    const n = v3Chunks(total);
+    const baseIv = crypto.getRandomValues(new Uint8Array(12));
+    for (let i = 0; i < n; i++) tasks.push({ f, fi, header, i, n, baseIv });
+  });
+  const loaded = new Array(tasks.length).fill(0);
+  const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / totalCt));
+  let next = 0, aborted = false;
+  async function worker() {
+    while (!aborted) {
+      const ti = next++; if (ti >= tasks.length) return;
+      const tk = tasks[ti];
+      let ok = false, lastErr = null;
+      for (let tt = 0; tt < 4 && !ok && !aborted; tt++) {
+        try {
+          const plain = await v3PlainChunk(tk.f, tk.header, tk.i);
+          const ct = new Uint8Array(await crypto.subtle.encrypt(
+            gcmParams(tk.baseIv, tk.fi, tk.i, tk.i === tk.n - 1, 4), key, plain
+          ));
+          let body;
+          if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
+          else body = ct;
+          await sendV3Part(uploadId, tk.fi, tk.i, new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
+          loaded[ti] = body.length; report(); ok = true;
+        } catch (err) {
+          if (err && err.userMsg) { aborted = true; throw err; }
+          lastErr = err; loaded[ti] = 0; report();
+          if (!aborted) await new Promise(r => setTimeout(r, 800 * (tt + 1)));
+        }
+      }
+      if (!ok) { aborted = true; throw lastErr || new Error("v4 server part failed"); }
+    }
+  }
+  try {
+    await Promise.all(Array.from({ length: Math.min(V3_PARALLEL, tasks.length) }, worker));
+  } catch (e) {
+    aborted = true;
+    postJSON("/api/upload/v3/abort", { upload_id: uploadId }).catch(() => {});
+    throw e;
+  }
+  const done = await postJSON("/api/upload/v3/complete", { upload_id: uploadId });
+  if (done.status !== 200) { const e = new Error("v3 server complete failed"); e.res = done; throw e; }
+  return done.json;
+}
+
 async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, state) {
   const need = end - start + 1;
   let lastErr = null;
@@ -655,8 +758,7 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
               if (done) break;
               const take = Math.min(value.length, need - off);
               out.set(value.subarray(0, take), off);
-              off += take;
-              onChunkBytes(off);
+              off += take; onChunkBytes(off);
             }
           } catch (readErr) {
             if (ac) try { ac.abort(); } catch (_) {}
@@ -672,7 +774,6 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
       }
       if (r.status === 200) {
         if (start === 0 && r.body && r.body.getReader) {
-          // Cold CDN edge ignored Range on chunk 0: read only the first `need` bytes and abort immediately.
           const reader = r.body.getReader();
           const out = new Uint8Array(need);
           let off = 0;
@@ -682,8 +783,7 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
               if (done) break;
               const take = Math.min(value.length, need - off);
               out.set(value.subarray(0, take), off);
-              off += take;
-              if (onChunkBytes) onChunkBytes(off);
+              off += take; if (onChunkBytes) onChunkBytes(off);
             }
           } finally {
             try { await reader.cancel(); } catch (_) {}
@@ -694,7 +794,6 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
         }
         if (ac) try { ac.abort(); } catch (_) {}
         if (r.body && r.body.cancel) { try { await r.body.cancel(); } catch (_) {} }
-        // Sticky fallback to direct R2 presigned URL (guaranteed 206) so subsequent chunks don't stall.
         if (!useFb && fallbackUrl && state) state.useFallback = true;
         throw new Error("range ignored (HTTP 200)");
       }
@@ -710,7 +809,8 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
   }
   throw lastErr || new Error("v3 range failed");
 }
-async function v3PeekFile(url, fallbackUrl, ctSize, key) {
+
+async function v3PeekFile(url, fallbackUrl, ctSize, key, fileIndex, cryptoVer) {
   const n = Math.max(1, Math.ceil(ctSize / (V3_CHUNK + 16)));
   const end0 = Math.min(ctSize - 1, V3_CHUNK + 15);
   const raw0 = await v3FetchRange(url, fallbackUrl, 0, end0, ctSize);
@@ -719,28 +819,30 @@ async function v3PeekFile(url, fallbackUrl, ctSize, key) {
   const ct0 = raw0.subarray(12);
   let first;
   try {
-    first = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, 0) }, key, ct0));
+    first = new Uint8Array(await crypto.subtle.decrypt(
+      gcmParams(baseIv, fileIndex, 0, n === 1, cryptoVer), key, ct0
+    ));
   } catch (e) {
     throw userError(t("decrypt_failed"));
   }
   const hlen = new DataView(first.buffer, first.byteOffset).getUint32(0, false);
-  const header = JSON.parse(new TextDecoder().decode(first.slice(4, 4 + hlen)));
+  const header = JSON.parse(TEXT_DEC.decode(first.slice(4, 4 + hlen)));
   const headLen = 4 + hlen;
   const plainSize = Math.max(0, ctSize - 12 - 16 * n - headLen);
-  return { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen, plainSize };
+  return { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen, plainSize, fileIndex, cryptoVer };
 }
-/* ---------- Service Worker native streaming download (zero RAM OOM, zero folder-picker errors) ---------- */
+
+/* ---------- Service Worker native streaming download ---------- */
 let swRegPromise = null;
 async function ensureSW() {
   if (!("serviceWorker" in navigator)) return null;
   try {
     if (!swRegPromise) {
-      swRegPromise = navigator.serviceWorker.register("/sw.js?v=1", { scope: "/" }).catch(() => null);
+      swRegPromise = navigator.serviceWorker.register("/sw.js?v=2", { scope: "/" }).catch(() => null);
     }
     const reg = await swRegPromise;
     if (!reg) return null;
     if (navigator.serviceWorker.controller) return navigator.serviceWorker.controller;
-    // Wait briefly for clients.claim() on first visit
     await new Promise(resolve => {
       const timer = setTimeout(resolve, 2500);
       const onCtrl = () => { clearTimeout(timer); navigator.serviceWorker.removeEventListener("controllerchange", onCtrl); resolve(); };
@@ -748,59 +850,38 @@ async function ensureSW() {
       if (navigator.serviceWorker.controller) onCtrl();
     });
     return navigator.serviceWorker.controller || null;
-  } catch (e) {
-    return null;
-  }
+  } catch (e) { return null; }
 }
+
 async function swStartDownload(filename, size, mime) {
   const sw = await ensureSW();
   if (!sw) return null;
   const id = Array.from(crypto.getRandomValues(new Uint8Array(12)), b => b.toString(16).padStart(2, "0")).join("");
   const mc = new MessageChannel();
-  let cancelled = false;
-  let outstanding = 0;
-  let pullWaiters = [];
-  let readyResolve = null;
+  let cancelled = false, outstanding = 0, pullWaiters = [], readyResolve = null;
   const readyPromise = new Promise((res, rej) => {
     readyResolve = res;
     setTimeout(() => rej(new Error("SW timeout")), 2500);
   });
-
   function wakeWaiters(err) {
-    const ws = pullWaiters;
-    pullWaiters = [];
+    const ws = pullWaiters; pullWaiters = [];
     ws.forEach(w => err ? w.rej(err) : w.res());
   }
-
   mc.port1.onmessage = ev => {
     const m = ev.data;
     if (!m) return;
-    if (m.type === "ready" && readyResolve) {
-      const r = readyResolve; readyResolve = null; r();
-    } else if (m.type === "pull") {
-      outstanding = Math.max(0, outstanding - 1);
-      if (outstanding < 2) wakeWaiters(null);
-    } else if (m.type === "cancel") {
-      cancelled = true;
-      const err = new Error("Download cancelled");
-      err.name = "AbortError";
-      wakeWaiters(err);
-    }
+    if (m.type === "ready" && readyResolve) { const r = readyResolve; readyResolve = null; r(); }
+    else if (m.type === "pull") { outstanding = Math.max(0, outstanding - 1); if (outstanding < 2) wakeWaiters(null); }
+    else if (m.type === "cancel") { cancelled = true; const err = new Error("Download cancelled"); err.name = "AbortError"; wakeWaiters(err); }
   };
-
   sw.postMessage({ type: "register", id, filename, size, mime: mime || "application/octet-stream" }, [mc.port2]);
-  try {
-    await readyPromise;
-  } catch (e) {
-    try { mc.port1.close(); } catch (_) {}
-    return null;
-  }
+  try { await readyPromise; }
+  catch (e) { try { mc.port1.close(); } catch (_) {} return null; }
 
   const iframe = document.createElement("iframe");
   iframe.style.display = "none";
   iframe.src = "/_dl/" + id + "/" + encodeURIComponent(filename);
   document.body.appendChild(iframe);
-
   const keepalive = setInterval(() => {
     if (!cancelled) { try { mc.port1.postMessage({ type: "ping" }); } catch (_) {} }
   }, 10000);
@@ -831,11 +912,11 @@ async function swStartDownload(filename, size, mime) {
     }
   };
 }
+
 async function v3StreamToSW(peek, key, swSink, onProgress) {
-  const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen } = peek;
+  const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen, fileIndex, cryptoVer } = peek;
   const rangeState = { useFallback: false };
-  let pushedBytes = first.length + 28;
-  let readyBytes = 0;
+  let pushedBytes = first.length + 28, readyBytes = 0;
   const inFlight = new Map();
   let maxFrac = 0, lastPaint = 0;
   function reportProgress(force) {
@@ -848,109 +929,67 @@ async function v3StreamToSW(peek, key, swSink, onProgress) {
     maxFrac = frac;
     onProgress(frac);
   }
-  // Slice chunk 0 so peek.first stays reusable if user retries
   await swSink.write(first.slice(headLen));
   reportProgress(true);
-  if (n <= 1) {
-    swSink.close();
-    onProgress(1);
-    return { header, streamed: true, size: peek.plainSize };
-  }
+  if (n <= 1) { swSink.close(); onProgress(1); return { header, streamed: true, size: peek.plainSize }; }
 
   const WINDOW = 4;
   const ready = new Map();
   let nextFetch = 1, nextPush = 1, aborted = false, fatalErr = null;
-  let windowWaiters = [];
-  let pumpRunning = false;
-  let pumpPromise = Promise.resolve();
-
-  function wakeWindow() {
-    const ws = windowWaiters;
-    windowWaiters = [];
-    ws.forEach(fn => fn());
-  }
-
+  let windowWaiters = [], pumpRunning = false, pumpPromise = Promise.resolve();
+  function wakeWindow() { const ws = windowWaiters; windowWaiters = []; ws.forEach(fn => fn()); }
   function triggerPump() {
     if (pumpRunning || aborted) return pumpPromise;
     pumpRunning = true;
     pumpPromise = (async () => {
       try {
         while (!aborted && ready.has(nextPush)) {
-          const chunk = ready.get(nextPush);
-          ready.delete(nextPush);
+          const chunk = ready.get(nextPush); ready.delete(nextPush);
           const cLen = chunk.length + 16;
           readyBytes = Math.max(0, readyBytes - cLen);
-          pushedBytes += cLen;
-          nextPush++;
-          wakeWindow();
+          pushedBytes += cLen; nextPush++; wakeWindow();
           await swSink.write(chunk);
           reportProgress(false);
         }
-      } catch (e) {
-        aborted = true;
-        fatalErr = e;
-        wakeWindow();
-      } finally {
-        pumpRunning = false;
-        if (!aborted && ready.has(nextPush)) triggerPump();
-      }
+      } catch (e) { aborted = true; fatalErr = e; wakeWindow(); }
+      finally { pumpRunning = false; if (!aborted && ready.has(nextPush)) triggerPump(); }
     })();
     return pumpPromise;
   }
-
   async function worker() {
     while (!aborted) {
-      if (swSink.isCancelled()) {
-        aborted = true;
-        const e = new Error("Download cancelled"); e.name = "AbortError";
-        fatalErr = e; wakeWindow(); return;
-      }
+      if (swSink.isCancelled()) { aborted = true; const e = new Error("Download cancelled"); e.name = "AbortError"; fatalErr = e; wakeWindow(); return; }
       if (nextFetch >= n) return;
-      if (nextFetch >= nextPush + WINDOW) {
-        await new Promise(res => windowWaiters.push(res));
-        continue;
-      }
-      const i = nextFetch++;
-      if (i >= n) return;
+      if (nextFetch >= nextPush + WINDOW) { await new Promise(res => windowWaiters.push(res)); continue; }
+      const i = nextFetch++; if (i >= n) return;
       const start = 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
       const end = Math.min(ctSize - 1, start + (V3_CHUNK + 16) - 1);
-      const ct = await v3FetchRange(url, fallbackUrl, start, end, ctSize, loaded => {
-        inFlight.set(i, loaded);
-        reportProgress(false);
-      }, rangeState);
+      const ct = await v3FetchRange(url, fallbackUrl, start, end, ctSize, loaded => { inFlight.set(i, loaded); reportProgress(false); }, rangeState);
       inFlight.delete(i);
       if (aborted) return;
       let plain;
       try {
-        plain = new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
-      } catch (e) {
-        throw new Error("chunk " + i + " decrypt failed (" + (e.name || "OperationError") + ")");
-      }
+        plain = new Uint8Array(await crypto.subtle.decrypt(gcmParams(baseIv, fileIndex, i, i === n - 1, cryptoVer), key, ct));
+      } catch (e) { throw new Error("chunk " + i + " decrypt failed"); }
       if (aborted) return;
-      ready.set(i, plain);
-      readyBytes += plain.length + 16;
-      reportProgress(false);
-      triggerPump();
+      ready.set(i, plain); readyBytes += plain.length + 16; reportProgress(false); triggerPump();
     }
   }
-
   try {
     await Promise.all(Array.from({ length: Math.min(3, n - 1) }, worker));
     await triggerPump();
     if (fatalErr) throw fatalErr;
-    swSink.close();
-    onProgress(1);
+    swSink.close(); onProgress(1);
     return { header, streamed: true, size: peek.plainSize };
   } catch (e) {
-    aborted = true;
-    wakeWindow();
+    aborted = true; wakeWindow();
     swSink.abort((e && e.message) || "error");
     throw e;
   }
 }
 
 async function v3StreamDownload(peek, key, saveHandle, onProgress) {
-  const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen } = peek;
+  const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen, fileIndex, cryptoVer } = peek;
   const rangeState = { useFallback: false };
   let doneBytes = first.length + 28;
   const inFlight = new Map();
@@ -959,41 +998,29 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
     const now = Date.now();
     if (!force && now - lastPaint < 120) return;
     lastPaint = now;
-    let cur = doneBytes;
-    inFlight.forEach(v => { cur += v; });
+    let cur = doneBytes; inFlight.forEach(v => { cur += v; });
     const frac = Math.min(0.999, Math.max(maxFrac, cur / ctSize));
-    maxFrac = frac;
-    onProgress(frac);
+    maxFrac = frac; onProgress(frac);
   }
   reportProgress(true);
-  let writable = null;
-  if (saveHandle) {
-    writable = await saveHandle.createWritable();
-  }
+  let writable = saveHandle ? await saveHandle.createWritable() : null;
   let writeChain = Promise.resolve();
   function queueWrite(position, data) {
     writeChain = writeChain.then(() => writable.write({ type: "write", position, data }));
     return writeChain;
   }
   const plainParts = writable ? null : new Array(n);
-  if (writable) {
-    await queueWrite(0, first.slice(headLen));
-  } else {
-    plainParts[0] = first.slice(headLen);
-  }
+  if (writable) await queueWrite(0, first.slice(headLen));
+  else plainParts[0] = first.slice(headLen);
+
   async function fetchChunk(i) {
     const start = 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
     const end = Math.min(ctSize - 1, start + (V3_CHUNK + 16) - 1);
-    const ct = await v3FetchRange(url, fallbackUrl, start, end, ctSize, loaded => {
-      inFlight.set(i, loaded);
-      reportProgress(false);
-    }, rangeState);
+    const ct = await v3FetchRange(url, fallbackUrl, start, end, ctSize, loaded => { inFlight.set(i, loaded); reportProgress(false); }, rangeState);
     inFlight.delete(i);
     try {
-      return new Uint8Array(await crypto.subtle.decrypt({ name: "AES-GCM", iv: v3Iv(baseIv, i) }, key, ct));
-    } catch (e) {
-      throw new Error("chunk " + i + " decrypt failed (" + (e.name || "OperationError") + ")");
-    }
+      return new Uint8Array(await crypto.subtle.decrypt(gcmParams(baseIv, fileIndex, i, i === n - 1, cryptoVer), key, ct));
+    } catch (e) { throw new Error("chunk " + i + " decrypt failed"); }
   }
   let next = 1, aborted = false;
   async function worker() {
@@ -1004,11 +1031,8 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
       if (writable) {
         const plainOffset = (V3_CHUNK - 12) + (i - 1) * V3_CHUNK;
         await queueWrite(plainOffset - headLen, plain);
-      } else {
-        plainParts[i] = plain;
-      }
-      doneBytes += plain.length + 16;
-      reportProgress(false);
+      } else plainParts[i] = plain;
+      doneBytes += plain.length + 16; reportProgress(false);
     }
   }
   try {
@@ -1019,18 +1043,16 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
     if (writable) { try { await writable.abort(); } catch (_) {} }
     throw e;
   }
-  if (writable) {
-    await writable.close();
-    onProgress(1);
-    return { header, blob: null, streamed: true, size: peek.plainSize };
-  }
+  if (writable) { await writable.close(); onProgress(1); return { header, blob: null, streamed: true, size: peek.plainSize }; }
   onProgress(1);
   return { header, blob: new Blob(plainParts, { type: header.type || "application/octet-stream" }), size: peek.plainSize };
 }
-async function v3DownloadFile(url, fallbackUrl, ctSize, key, onProgress) {
-  const peek = await v3PeekFile(url, fallbackUrl, ctSize, key);
+
+async function v3DownloadFile(url, fallbackUrl, ctSize, key, onProgress, fileIndex, cryptoVer) {
+  const peek = await v3PeekFile(url, fallbackUrl, ctSize, key, fileIndex, cryptoVer);
   return v3StreamDownload(peek, key, null, onProgress);
 }
+
 function saveBlob(name, blob) {
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
@@ -1039,7 +1061,35 @@ function saveBlob(name, blob) {
   setTimeout(() => URL.revokeObjectURL(url), 8000);
 }
 
-/* send */
+/* ---------- Core encrypted upload helper (also reusable by P2P fallback!) ---------- */
+async function uploadEncryptedFiles(files, onProgress) {
+  let done = null;
+  for (let attempt = 0; attempt < 5 && !done; attempt++) {
+    const code = genCode();
+    const strong = $("chkStrong").checked;
+    const secret = strong ? genSecret() : "";
+    window._sendKdf = strong ? 3 : 2;
+    const key = await deriveKeyArgon2(strong ? code + "." + secret : code);
+    try {
+      let res;
+      try {
+        res = await v4DirectUpload(files, code, key, onProgress);
+      } catch (e3) {
+        if (e3 && (e3.res || e3.userMsg)) throw e3;
+        onProgress(0);
+        res = await v4ServerUpload(files, code, key, onProgress);
+      }
+      done = { code, secret, expires_at: res.expires_at, max_downloads: res.max_downloads || 0 };
+    } catch (e) {
+      if (e && e.res && e.res.json && e.res.json.error === "code_taken") continue;
+      throw e;
+    }
+  }
+  if (!done) throw new Error(t("code_taken_final"));
+  return done;
+}
+
+/* ---------- Send handler ---------- */
 $("btnSend").onclick = async () => {
   const msg = $("sendMsg");
   msg.className = "msg"; msg.textContent = "";
@@ -1060,7 +1110,7 @@ $("btnSend").onclick = async () => {
       if (!text) { msg.className = "msg err"; msg.textContent = t("need_text"); return; }
       const effTextChars = Math.min(maxTextChars, Math.max(0, Math.floor((maxFileBytes - 8192) / 3)));
       if (text.length > effTextChars) { msg.className = "msg err"; msg.textContent = t("text_too_long", { n: effTextChars }); return; }
-      plain = new TextEncoder().encode(text);
+      plain = TEXT_ENC.encode(text);
       kind = "text";
     }
   } catch (e) { msg.className = "msg err"; msg.textContent = t("read_fail", { msg: e.message }); return; }
@@ -1068,47 +1118,16 @@ $("btnSend").onclick = async () => {
   $("btnSend").disabled = true;
   $("progWrap").style.display = "block";
   try {
+    const onProg = frac => {
+      $("progBar").style.width = Math.round(frac * 100) + "%";
+      msg.textContent = t("uploading", { pct: Math.round(frac * 100) });
+    };
     let done = null;
-    for (let attempt = 0; attempt < 5 && !done; attempt++) {
-      const code = genCode();
-      const strong = $("chkStrong").checked;
-      const secret = strong ? genSecret() : "";
-      window._sendKdf = strong ? 3 : 2;
-      msg.textContent = t("encrypting");
-      const key = await deriveKeyArgon2(strong ? code + "." + secret : code);
-      msg.textContent = t("uploading", { pct: 0 });
+    msg.textContent = t("encrypting");
+    if (kind === "file") {
       try {
-        const onProg = frac => {
-          $("progBar").style.width = Math.round(frac * 100) + "%";
-          msg.textContent = t("uploading", { pct: Math.round(frac * 100) });
-        };
-        let res;
-        if (kind === "file") {
-          try { res = await v3Upload(pickedFiles, code, key, onProg); }
-          catch (e3) {
-            if (e3 && (e3.res || e3.userMsg)) throw e3;
-            // direct R2 unavailable (CORS/network): fall back to legacy bundle path
-            if (pickedFiles.reduce((a, f) => a + f.size, 0) > 500 * 1024 * 1024) {
-              throw userError(t("err_large_no_direct"));
-            }
-            let plainFb;
-            try {
-              if (pickedFiles.length === 1) {
-                plainFb = packFile({ name: pickedFiles[0].name, type: pickedFiles[0].type || "application/octet-stream" }, new Uint8Array(await pickedFiles[0].arrayBuffer()));
-              } else {
-                plainFb = packFile({ name: "files.zip", type: "application/zip", bundle: true, count: pickedFiles.length }, await zipFiles(pickedFiles));
-              }
-            } catch (readErr) {
-              throw userError(t("read_fail", { msg: readErr.message || String(readErr) }));
-            }
-            res = await directOrChunkedUpload(await encryptWithKey(key, plainFb), kind, code, onProg);
-          }
-        } else {
-          res = await directOrChunkedUpload(await encryptWithKey(key, plain), kind, code, onProg);
-        }
-        done = { code, secret, expires_at: res.expires_at };
+        done = await uploadEncryptedFiles(pickedFiles, onProg);
       } catch (e) {
-        if (e && e.res && e.res.json && e.res.json.error === "code_taken") continue;
         if (e && e.userMsg) throw e;
         if (e && e.res) {
           const k = ERR_KEYS[(e.res.json && e.res.json.error) || ""];
@@ -1116,10 +1135,31 @@ $("btnSend").onclick = async () => {
         }
         throw new Error(t("network_error"));
       }
+    } else {
+      for (let attempt = 0; attempt < 5 && !done; attempt++) {
+        const code = genCode();
+        const strong = $("chkStrong").checked;
+        const secret = strong ? genSecret() : "";
+        window._sendKdf = strong ? 3 : 2;
+        const key = await deriveKeyArgon2(strong ? code + "." + secret : code);
+        msg.textContent = t("uploading", { pct: 0 });
+        try {
+          const res = await directOrChunkedUpload(await encryptWithKey(key, plain), "text", code, onProg);
+          done = { code, secret, expires_at: res.expires_at, max_downloads: res.max_downloads || 0 };
+        } catch (e) {
+          if (e && e.res && e.res.json && e.res.json.error === "code_taken") continue;
+          if (e && e.userMsg) throw e;
+          if (e && e.res) {
+            const k = ERR_KEYS[(e.res.json && e.res.json.error) || ""];
+            throw new Error(k ? t(k) : t("upload_failed_http", { status: e.res.status }));
+          }
+          throw new Error(t("network_error"));
+        }
+      }
     }
     if (!done) throw new Error(t("code_taken_final"));
     const link = location.origin + "/#" + done.code + (done.secret ? "." + done.secret : "");
-    lastResult = { expires_at: done.expires_at, burn: $("chkBurn").checked, strong: !!done.secret };
+    lastResult = { expires_at: done.expires_at, burn: $("chkBurn").checked, max_downloads: done.max_downloads, strong: !!done.secret };
     $("outCode").innerHTML = done.code.split("").map(c => "<span>" + c + "</span>").join("");
     $("outLink").value = link;
     renderOutNote();
@@ -1138,6 +1178,7 @@ $("btnSend").onclick = async () => {
   $("btnSend").disabled = false;
   $("progWrap").style.display = "none"; $("progBar").style.width = "0";
 };
+
 function resetSend() {
   clearPendingAutoCopy();
   lastResult = null; lastSendStatusKey = null;
@@ -1149,17 +1190,16 @@ function resetSend() {
 $("btnAgain").onclick = resetSend;
 $("btnReset").onclick = resetSend;
 
-/* multi-file bundle: stored-zip container, unpack in-browser for per-file download */
+/* ---------- Legacy stored-zip unpack ---------- */
 function parseStoredZip(bytes) {
   const dv = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-  const dec = new TextDecoder();
   const entries = []; let off = 0;
   while (off + 30 <= bytes.length && dv.getUint32(off, true) === 0x04034b50) {
     const method = dv.getUint16(off + 8, true);
     const size = dv.getUint32(off + 18, true);
     const nameLen = dv.getUint16(off + 26, true);
     const extraLen = dv.getUint16(off + 28, true);
-    const name = dec.decode(bytes.slice(off + 30, off + 30 + nameLen));
+    const name = TEXT_DEC.decode(bytes.slice(off + 30, off + 30 + nameLen));
     const start = off + 30 + nameLen + extraLen;
     if (method !== 0 || start + size > bytes.length) return null;
     entries.push({ name, data: bytes.slice(start, start + size) });
@@ -1168,11 +1208,7 @@ function parseStoredZip(bytes) {
   return entries.length ? entries : null;
 }
 function saveBytes(name, bytes, type) {
-  const url = URL.createObjectURL(new Blob([bytes], { type: type || "application/octet-stream" }));
-  const a = document.createElement("a");
-  a.href = url; a.download = name || "download";
-  document.body.appendChild(a); a.click(); a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 4000);
+  saveBlob(name, new Blob([bytes], { type: type || "application/octet-stream" }));
 }
 function safeFileName(name) {
   const s = String(name || "download").replace(/[\\/:*?"<>|\x00-\x1f]/g, "_").trim();
@@ -1189,15 +1225,6 @@ function savePickerOpts(name, mimeType) {
   }
   return opts;
 }
-function uniqueFileName(name, used) {
-  const base = safeFileName(name);
-  if (!used.has(base)) { used.add(base); return base; }
-  const i = base.lastIndexOf(".");
-  for (let k = 1; ; k++) {
-    const cand = i > 0 ? base.slice(0, i) + " (" + k + ")" + base.slice(i) : base + " (" + k + ")";
-    if (!used.has(cand)) { used.add(cand); return cand; }
-  }
-}
 function isMobileInAppBrowser() {
   return /MicroMessenger|QQ\//i.test(navigator.userAgent) && /Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
 }
@@ -1213,34 +1240,27 @@ function makeFileRow(name, size, onDownload, withBar) {
   info.appendChild(nameEl); info.appendChild(sizeEl);
   if (withBar) {
     const bar = document.createElement("div");
-    bar.style.cssText = "height:8px;background:#FFF3D6;border:1.5px solid #22252D;border-radius:999px;margin-top:6px;overflow:hidden";
+    bar.style.cssText = "height:8px;background:var(--surface-warm);border:1.5px solid var(--border);border-radius:999px;margin-top:6px;overflow:hidden";
     const fill = document.createElement("div");
-    fill.style.cssText = "height:100%;width:0%;background:#2EC4B6;transition:width .18s";
-    bar.appendChild(fill);
-    info.appendChild(bar);
-    row._bar = fill;
+    fill.style.cssText = "height:100%;width:0%;background:var(--teal);transition:width .18s";
+    bar.appendChild(fill); info.appendChild(bar); row._bar = fill;
   }
   const btn = document.createElement("button");
   btn.className = "btn download-btn"; btn.type = "button";
   btn.textContent = t("download_btn");
-  btn.setAttribute("aria-label", t("download_btn") + " " + (name || ""));
   btn.onclick = onDownload;
   row._btn = btn;
   row.appendChild(info); row.appendChild(btn);
   return row;
 }
 function showSingleFile(name, size, onDownload) {
-  const box = $("fileList");
-  box.innerHTML = "";
+  const box = $("fileList"); box.innerHTML = "";
   box.appendChild(makeFileRow(name, size, onDownload));
   box.style.display = "";
 }
 function showFileList(entries, zipBytes) {
-  const box = $("fileList");
-  box.innerHTML = "";
-  entries.forEach(e => {
-    box.appendChild(makeFileRow(e.name, e.data.length, () => saveBytes(e.name, e.data)));
-  });
+  const box = $("fileList"); box.innerHTML = "";
+  entries.forEach(e => box.appendChild(makeFileRow(e.name, e.data.length, () => saveBytes(e.name, e.data))));
   const all = document.createElement("button");
   all.className = "btn block"; all.style.marginTop = "8px";
   all.textContent = t("download_all_zip");
@@ -1250,7 +1270,7 @@ function showFileList(entries, zipBytes) {
   box.scrollIntoView({ behavior: "smooth", block: "center" });
 }
 
-/* ---------- pickup: 6-cell code input + paste full link + parallel range download ---------- */
+/* ---------- Pickup: OTP + hash routing + encrypted & plaintext + auto P2P/Collect routing ---------- */
 const otpCells = Array.from(document.querySelectorAll(".otp-cell"));
 function syncCode() {
   $("inCode").value = otpCells.map(c => c.value.toUpperCase()).join("");
@@ -1262,11 +1282,26 @@ function setCode(v) {
   syncCode();
 }
 function tryHandlePastedLink(text) {
+  const mColMgr = (text || "").match(/#collect-manage\/([A-Za-z0-9]{6})\.([A-Za-z0-9\-_]+)/);
+  if (mColMgr && window.FCB && window.FCB.openCollectManage) {
+    window.FCB.openCollectManage(mColMgr[1].toUpperCase(), mColMgr[2]);
+    return true;
+  }
+  const mCol = (text || "").match(/#collect\/([A-Za-z0-9]{6})/);
+  if (mCol && window.FCB && window.FCB.openCollectDrop) {
+    window.FCB.openCollectDrop(mCol[1].toUpperCase());
+    return true;
+  }
+  const mP2p = (text || "").match(/#p2p\/([A-Za-z0-9]{6})/);
+  if (mP2p && window.FCB && window.FCB.openP2pReceive) {
+    window.FCB.openP2pReceive(mP2p[1].toUpperCase());
+    return true;
+  }
   const m = (text || "").match(/#([A-Za-z0-9]{6})(?:\.([A-Za-z0-9\-_]+))?/);
   if (!m) return false;
   setCode(m[1]);
   legacyKey = m[2] || "";
-  showTab(true);
+  switchMainTab("pick");
   doLookup(true);
   return true;
 }
@@ -1275,13 +1310,9 @@ otpCells.forEach((cell, i) => {
     let v = cell.value.toUpperCase().replace(/[^A-Z0-9]/g, "");
     if (v.length > 1) {
       const rest = (otpCells.slice(0, i).map(c => c.value).join("") + v).slice(0, 6);
-      setCode(rest);
-      const next = Math.min(rest.length, 5);
-      otpCells[next].focus();
-      return;
+      setCode(rest); otpCells[Math.min(rest.length, 5)].focus(); return;
     }
-    cell.value = v;
-    syncCode();
+    cell.value = v; syncCode();
     if (v && i < 5) otpCells[i + 1].focus();
     if (otpCells.every(c => c.value)) $("btnLookup").focus();
   });
@@ -1292,12 +1323,10 @@ otpCells.forEach((cell, i) => {
     if (e.key === "Enter") doLookup(false);
   });
   cell.addEventListener("paste", e => {
-    e.preventDefault();
-    e.stopPropagation();
+    e.preventDefault(); e.stopPropagation();
     const text = (e.clipboardData || window.clipboardData).getData("text") || "";
     if (tryHandlePastedLink(text)) return;
-    legacyKey = "";
-    setCode(text);
+    legacyKey = ""; setCode(text);
     if (otpCells.every(c => c.value)) doLookup(false);
   });
   cell.addEventListener("focus", () => cell.select());
@@ -1313,19 +1342,37 @@ document.addEventListener("paste", e => {
 let pickMeta = null, legacyKey = "";
 function renderPickInfo() {
   if (!pickMeta) return;
+  let extra = "";
+  if (pickMeta.burn) extra += "<br><span class='burn-warn'>" + t("burn_warn") + "</span>";
+  else if (pickMeta.remaining_downloads != null) extra += "<br><span>" + t("remaining_dl", { n: pickMeta.remaining_downloads }) + "</span>";
+  if (pickMeta.encrypted === false) extra += "<br><span>" + t("plain_item_hint") + "</span>";
   $("pickInfo").innerHTML = t("info_line", {
     type: pickMeta.kind === "file" ? t("type_file") : t("type_text"),
     size: fmtSize(pickMeta.size), time: fmtTime(pickMeta.expires)
-  }) + (pickMeta.burn ? "<br><span class='burn-warn'>" + t("burn_warn") + "</span>" : "");
+  }) + extra;
 }
 function parseFragment() {
   const h = location.hash.replace(/^#/, "");
+  if (!h) return;
+  const mColMgr = h.match(/^collect-manage\/([A-Za-z0-9]{6})\.([A-Za-z0-9\-_]+)$/);
+  if (mColMgr && window.FCB && window.FCB.openCollectManage) {
+    window.FCB.openCollectManage(mColMgr[1].toUpperCase(), mColMgr[2]);
+    return;
+  }
+  const mCol = h.match(/^collect\/([A-Za-z0-9]{6})$/);
+  if (mCol && window.FCB && window.FCB.openCollectDrop) {
+    window.FCB.openCollectDrop(mCol[1].toUpperCase());
+    return;
+  }
+  const mP2p = h.match(/^p2p\/([A-Za-z0-9]{6})$/);
+  if (mP2p && window.FCB && window.FCB.openP2pReceive) {
+    window.FCB.openP2pReceive(mP2p[1].toUpperCase());
+    return;
+  }
   const m = h.match(/^([A-Za-z0-9]{6})(?:\.([A-Za-z0-9\-_]+))?$/);
   if (m) {
-    setCode(m[1]);
-    legacyKey = m[2] || "";
-    showTab(true);
-    doLookup(true);
+    setCode(m[1]); legacyKey = m[2] || "";
+    switchMainTab("pick"); doLookup(true);
   }
 }
 window.addEventListener("hashchange", parseFragment);
@@ -1346,13 +1393,22 @@ async function doLookup(auto) {
   if (!r.ok) { msg.className = "msg err"; msg.textContent = t("err_lookup_http", { status: r.status }); return; }
   try { pickMeta = await r.json(); }
   catch (e) { msg.className = "msg err"; msg.textContent = t("err_lookup_bad_json"); return; }
-  renderPickInfo();
-  if (auto) {
-    doFetch();
-  } else {
-    $("btnFetch").style.display = "";
-    $("btnFetch").scrollIntoView({ behavior: "smooth", block: "center" });
+
+  // Smart routing for Collect Box & P2P Room codes entered in Pick up tab!
+  if (pickMeta.kind === "collect_box" && window.FCB && window.FCB.openCollectDrop) {
+    pickMeta = null;
+    window.FCB.openCollectDrop(code);
+    return;
   }
+  if (pickMeta.kind === "p2p" && window.FCB && window.FCB.openP2pReceive) {
+    pickMeta = null;
+    window.FCB.openP2pReceive(code);
+    return;
+  }
+
+  renderPickInfo();
+  if (auto) doFetch();
+  else { $("btnFetch").style.display = ""; $("btnFetch").scrollIntoView({ behavior: "smooth", block: "center" }); }
 }
 $("btnLookup").onclick = () => doLookup(false);
 $("btnPickReset").onclick = () => {
@@ -1372,21 +1428,18 @@ async function fetchFromUrl(url, size, burn, onProgress) {
     if (!r.ok) throw new Error("HTTP " + r.status);
     if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
     const reader = r.body.getReader();
-    const parts = [];
-    let got = 0;
+    const parts = []; let got = 0;
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       parts.push(value); got += value.length;
       if (size) onProgress(got / size);
     }
-    const out = new Uint8Array(got);
-    let off = 0;
+    const out = new Uint8Array(got); let off = 0;
     parts.forEach(p => { out.set(p, off); off += p.length; });
     return out;
   }
-  const seg = Math.ceil(size / DL_PARALLEL);
-  let finished = 0;
+  const seg = Math.ceil(size / DL_PARALLEL); let finished = 0;
   const bufs = await Promise.all(Array.from({ length: DL_PARALLEL }, async (_, i) => {
     const s = i * seg, e = Math.min(size - 1, s + seg - 1);
     if (s > e) return new Uint8Array(0);
@@ -1396,58 +1449,87 @@ async function fetchFromUrl(url, size, burn, onProgress) {
         const r = await fetch(url, { headers: { Range: "bytes=" + s + "-" + e } });
         if (r.status !== 206) throw new Error("range HTTP " + r.status);
         const buf = new Uint8Array(await r.arrayBuffer());
-        finished++;
-        onProgress(finished / DL_PARALLEL);
-        return buf;
+        finished++; onProgress(finished / DL_PARALLEL); return buf;
       } catch (err) { lastErr = err; }
     }
     throw lastErr || new Error("range download failed");
   }));
-  const out = new Uint8Array(size);
-  let off = 0;
+  const out = new Uint8Array(size); let off = 0;
   bufs.forEach(b => { out.set(b, off); off += b.length; });
   return out;
 }
 
 async function fetchCipher(meta, onProgress) {
-  if (!meta.burn) {
+  if (!meta.burn && !meta.max_downloads) {
     try {
       const dr = await fetch("/api/fetch/" + meta.code + "/url");
       if (dr.ok) {
         const dj = await dr.json();
-        if (dj && dj.direct && dj.url) {
-          return await fetchFromUrl(dj.url, meta.size, false, onProgress);
-        }
+        if (dj && dj.direct && dj.url) return await fetchFromUrl(dj.url, meta.size, false, onProgress);
       }
-    } catch (e) {
-      onProgress(0);
-    }
+    } catch (e) { onProgress(0); }
   }
-  return fetchFromUrl("/api/fetch/" + meta.code, meta.size, meta.burn, onProgress);
+  return fetchFromUrl("/api/fetch/" + meta.code, meta.size, meta.burn || meta.max_downloads > 0, onProgress);
 }
 
 async function doFetch() {
   const msg = $("pickMsg");
   if (isMobileInAppBrowser() && pickMeta && pickMeta.kind === "file") {
-    msg.className = "msg err";
-    lastPickStatus = { key: "wechat_block", err: true };
-    msg.textContent = t("wechat_block");
+    msg.className = "msg err"; lastPickStatus = { key: "wechat_block", err: true }; msg.textContent = t("wechat_block"); return;
+  }
+  msg.className = "msg"; msg.textContent = ""; lastPickStatus = null;
+  if (!pickMeta) { await doLookup(false); if (!pickMeta) return; }
+
+  // Handle plaintext CLI/MCP items cleanly without decryption
+  if (pickMeta.encrypted === false) {
+    $("btnFetch").disabled = true;
+    msg.textContent = t("fetching_plain");
+    try {
+      if (pickMeta.v3) {
+        const ur = await fetch("/api/fetch/" + pickMeta.code + "/urls");
+        const uj = ur.ok ? await ur.json() : null;
+        if (!uj || !uj.direct) throw new Error("urls unavailable");
+        const box = $("fileList"); box.innerHTML = "";
+        uj.urls.forEach((u, i) => {
+          const fname = (uj.names && uj.names[i]) || ("file-" + (i + 1));
+          box.appendChild(makeFileRow(fname, uj.sizes[i], () => {
+            const a = document.createElement("a"); a.href = u; a.download = fname;
+            document.body.appendChild(a); a.click(); a.remove();
+          }));
+        });
+        const zipBtn = document.createElement("button");
+        zipBtn.className = "btn block"; zipBtn.style.marginTop = "8px";
+        zipBtn.textContent = t("download_all_zip");
+        zipBtn.onclick = () => { location.href = "/raw/" + pickMeta.code; };
+        box.appendChild(zipBtn);
+        box.style.display = "";
+        msg.className = "msg ok"; lastPickStatus = { key: "bundle_ready", vars: { n: uj.urls.length } }; msg.textContent = t("bundle_ready", { n: uj.urls.length });
+      } else if (pickMeta.kind === "text") {
+        const r = await fetch("/api/fetch/" + pickMeta.code);
+        if (!r.ok) throw new Error("HTTP " + r.status);
+        $("textOut").value = await r.text();
+        $("textOut").style.display = "block"; $("textOutBtns").style.display = "";
+        msg.className = "msg ok"; lastPickStatus = { key: "decrypted_text" }; msg.textContent = t("decrypted_text");
+      } else {
+        const fname = (pickMeta.meta && pickMeta.meta.name) || (pickMeta.code + ".bin");
+        const dlUrl = "/api/fetch/" + pickMeta.code;
+        showSingleFile(fname, pickMeta.size, () => { location.href = dlUrl; });
+        location.href = dlUrl;
+        msg.className = "msg ok"; lastPickStatus = { key: "downloaded", vars: { name: fname } }; msg.textContent = t("downloaded", { name: fname });
+      }
+      if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
+    } catch (e) {
+      msg.className = "msg err"; msg.textContent = t("fetch_failed", { msg: e.message || String(e) });
+    }
+    $("btnFetch").disabled = false;
     return;
   }
-  msg.className = "msg"; msg.textContent = "";
-  lastPickStatus = null;
-  if (!pickMeta) { await doLookup(false); if (!pickMeta) return; }
+
   if (pickMeta.kdf === 3 && !legacyKey) {
-    msg.className = "msg err";
-    lastPickStatus = { key: "err_strong_need_link", err: true };
-    msg.textContent = t("err_strong_need_link");
-    return;
+    msg.className = "msg err"; lastPickStatus = { key: "err_strong_need_link", err: true }; msg.textContent = t("err_strong_need_link"); return;
   }
   if (pickMeta.kdf === 0 && !legacyKey) {
-    msg.className = "msg err";
-    lastPickStatus = { key: "legacy_note", err: true };
-    msg.textContent = t("legacy_note");
-    return;
+    msg.className = "msg err"; lastPickStatus = { key: "legacy_note", err: true }; msg.textContent = t("legacy_note"); return;
   }
   $("btnFetch").disabled = true;
   msg.textContent = t("fetching_plain");
@@ -1458,36 +1540,28 @@ async function doFetch() {
       const uj = ur.ok ? await ur.json() : null;
       if (!uj || !uj.direct) throw new Error(ur.status === 404 ? t("err_not_found") : "direct urls unavailable");
       const fbUrls = uj.fallback_urls || [];
+      const cryptoVer = uj.crypto_ver || pickMeta.crypto_ver || 0;
       const totalCt = uj.sizes.reduce((a, b) => a + b, 0);
       const LARGE_THRESHOLD = 200 * 1024 * 1024;
       if (totalCt > LARGE_THRESHOLD) {
-        // Pre-warm Service Worker during chunk-0 peek so native browser streaming is ready.
         const swWarm = ensureSW();
         const peeks = [];
         for (let i = 0; i < uj.urls.length; i++) {
           msg.textContent = t("peeking_files", { pct: Math.round((i / uj.urls.length) * 100) });
-          peeks.push(await v3PeekFile(uj.urls[i], fbUrls[i] || "", uj.sizes[i], key));
+          peeks.push(await v3PeekFile(uj.urls[i], fbUrls[i] || "", uj.sizes[i], key, i, cryptoVer));
         }
         await swWarm;
         const box = $("fileList"); box.innerHTML = "";
-        const burnCode = pickMeta.burn ? pickMeta.code : null;
+        const burnCode = uj.burn ? pickMeta.code : null;
         const doneFlags = new Array(peeks.length).fill(false);
-        const rows = [];
-        let batchBusy = false;
+        const rows = []; let batchBusy = false;
 
         async function downloadOne(pk, idx, allowPicker) {
-          const row = rows[idx];
-          const btn = row._btn;
-          const fname = safeFileName(pk.header.name);
-          btn.disabled = true;
-          btn.textContent = "0%";
+          const row = rows[idx], btn = row._btn, fname = safeFileName(pk.header.name);
+          btn.disabled = true; btn.textContent = "0%";
           if (row._bar) row._bar.style.width = "0%";
-          msg.className = "msg";
-          msg.textContent = "";
-          lastPickStatus = null;
+          msg.className = "msg"; msg.textContent = ""; lastPickStatus = null;
           try {
-            // Primary path: Service Worker native browser download (straight to Downloads,
-            // real filename & extension, ~32MB RAM, zero folder-picker system-file errors!).
             const swSink = await swStartDownload(fname, pk.plainSize, pk.header.type);
             let res;
             const onFileProg = frac => {
@@ -1495,150 +1569,97 @@ async function doFetch() {
               btn.textContent = pct + "%";
               if (row._bar) row._bar.style.width = (Math.min(1, frac) * 100).toFixed(1) + "%";
             };
-            if (swSink) {
-              res = await v3StreamToSW(pk, key, swSink, onFileProg);
-            } else {
-              // Fallback when SW unavailable (e.g. private browsing): single-file picker or Blob
+            if (swSink) res = await v3StreamToSW(pk, key, swSink, onFileProg);
+            else {
               let handle = null;
               if (allowPicker && window.showSaveFilePicker) {
-                try {
-                  handle = await showSaveFilePicker(savePickerOpts(pk.header.name, pk.header.type));
-                } catch (e) {
-                  if (e && e.name === "AbortError") {
-                    btn.disabled = false; btn.textContent = t("download_btn");
-                    return "aborted";
-                  }
-                  handle = null;
-                }
+                try { handle = await showSaveFilePicker(savePickerOpts(pk.header.name, pk.header.type)); }
+                catch (e) { if (e && e.name === "AbortError") { btn.disabled = false; btn.textContent = t("download_btn"); return "aborted"; } handle = null; }
               }
               res = await v3StreamDownload(pk, key, handle, onFileProg);
               if (!res.streamed) saveBlob(fname, res.blob);
             }
             if (row._bar) row._bar.style.width = "100%";
-            btn.textContent = t("saved_btn");
-            btn.disabled = false;
-            doneFlags[idx] = true;
-            if (burnCode && doneFlags.every(Boolean)) {
-              postJSON("/api/fetch/" + burnCode + "/burned", {}).catch(() => {});
-            }
+            btn.textContent = t("saved_btn"); btn.disabled = false; doneFlags[idx] = true;
+            if (burnCode && doneFlags.every(Boolean)) postJSON("/api/fetch/" + burnCode + "/burned", {}).catch(() => {});
             return "ok";
           } catch (err) {
-            btn.disabled = false;
-            btn.textContent = t("download_btn");
+            btn.disabled = false; btn.textContent = t("download_btn");
             if (err && err.name === "AbortError") return "aborted";
             msg.className = "msg err";
             msg.textContent = err && err.userMsg ? err.message : t("fetch_failed", { msg: (err && (err.message || err.name)) || String(err) });
             return "error";
           }
         }
-
         peeks.forEach((pk, idx) => {
-          const row = makeFileRow(pk.header.name, pk.plainSize, async () => {
-            if (batchBusy) return;
-            await downloadOne(pk, idx, true);
-          }, true);
-          rows.push(row);
-          box.appendChild(row);
+          const row = makeFileRow(pk.header.name, pk.plainSize, async () => { if (!batchBusy) await downloadOne(pk, idx, true); }, true);
+          rows.push(row); box.appendChild(row);
         });
-
         if (peeks.length > 1) {
           const all = document.createElement("button");
-          all.className = "btn block"; all.style.marginTop = "10px";
-          all.textContent = t("download_all");
+          all.className = "btn block"; all.style.marginTop = "10px"; all.textContent = t("download_all");
           all.onclick = async () => {
             if (batchBusy) return;
-            batchBusy = true;
-            all.disabled = true;
+            batchBusy = true; all.disabled = true;
             const swReady = !!(await ensureSW());
             const queue = peeks.map((_, i) => i).filter(i => !doneFlags[i]);
             let anyError = false;
             try {
               if (swReady) {
-                // Stream up to 2 files concurrently directly to native Downloads manager
-                const concurrency = Math.min(2, queue.length);
                 let qPos = 0;
-                async function batchWorker() {
-                  while (qPos < queue.length) {
-                    const idx = queue[qPos++];
-                    const st = await downloadOne(peeks[idx], idx, false);
-                    if (st === "error") anyError = true;
-                  }
-                }
-                await Promise.all(Array.from({ length: concurrency }, batchWorker));
+                async function bw() { while (qPos < queue.length) { const idx = queue[qPos++]; if (await downloadOne(peeks[idx], idx, false) === "error") anyError = true; } }
+                await Promise.all(Array.from({ length: Math.min(2, queue.length) }, bw));
               } else {
                 for (const idx of queue) {
-                  const st = await downloadOne(peeks[idx], idx, false);
-                  if (st === "error") { anyError = true; break; }
+                  if (await downloadOne(peeks[idx], idx, false) === "error") { anyError = true; break; }
                   await new Promise(r => setTimeout(r, 700));
                 }
               }
               if (!anyError && doneFlags.every(Boolean)) {
-                msg.className = "msg ok";
-                lastPickStatus = { key: "saved_all", vars: { n: peeks.length } };
-                msg.textContent = t("saved_all", { n: peeks.length });
+                msg.className = "msg ok"; lastPickStatus = { key: "saved_all", vars: { n: peeks.length } }; msg.textContent = t("saved_all", { n: peeks.length });
               }
-            } finally {
-              batchBusy = false;
-              all.disabled = doneFlags.every(Boolean);
-            }
+            } finally { batchBusy = false; all.disabled = doneFlags.every(Boolean); }
           };
           box.appendChild(all);
         }
-
-        box.style.display = "";
-        box.scrollIntoView({ behavior: "smooth", block: "center" });
+        box.style.display = ""; box.scrollIntoView({ behavior: "smooth", block: "center" });
         msg.className = "msg ok";
         const readyKey = peeks.length > 1 ? "large_click_fetch" : "large_click_fetch_single";
-        lastPickStatus = { key: readyKey };
-        msg.textContent = t(readyKey);
-        if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
-        $("btnFetch").disabled = false;
-        return;
+        lastPickStatus = { key: readyKey }; msg.textContent = t(readyKey);
+        if (uj.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
+        $("btnFetch").disabled = false; return;
       }
+
       const entries = [];
       for (let i = 0; i < uj.urls.length; i++) {
         msg.textContent = t("fetching", { pct: Math.round(i / uj.urls.length * 100) });
         const got = await v3DownloadFile(uj.urls[i], fbUrls[i] || "", uj.sizes[i], key, frac => {
           msg.textContent = t("fetching", { pct: Math.round((i + frac) / uj.urls.length * 100) });
-        });
+        }, i, cryptoVer);
         entries.push(got);
       }
       if (entries.length === 1) {
         const en = entries[0];
         showSingleFile(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob));
         saveBlob(en.header.name, en.blob);
-        msg.className = "msg ok";
-        lastPickStatus = { key: "downloaded", vars: { name: en.header.name || "" } };
-        msg.textContent = t("downloaded", { name: en.header.name || "" });
+        msg.className = "msg ok"; lastPickStatus = { key: "downloaded", vars: { name: en.header.name || "" } }; msg.textContent = t("downloaded", { name: en.header.name || "" });
       } else {
         const box = $("fileList"); box.innerHTML = "";
-        entries.forEach(en => {
-          box.appendChild(makeFileRow(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob)));
-        });
+        entries.forEach(en => box.appendChild(makeFileRow(en.header.name, en.blob.size, () => saveBlob(en.header.name, en.blob))));
         const all = document.createElement("button");
-        all.className = "btn block"; all.style.marginTop = "8px";
-        all.textContent = t("download_all");
+        all.className = "btn block"; all.style.marginTop = "8px"; all.textContent = t("download_all");
         all.onclick = async () => {
           all.disabled = true;
-          for (const en of entries) {
-            saveBlob(en.header.name, en.blob);
-            await new Promise(r => setTimeout(r, 700));
-          }
+          for (const en of entries) { saveBlob(en.header.name, en.blob); await new Promise(r => setTimeout(r, 700)); }
           all.disabled = false;
         };
-        box.appendChild(all);
-        box.style.display = ""; box.scrollIntoView({ behavior: "smooth", block: "center" });
-        msg.className = "msg ok";
-        lastPickStatus = { key: "bundle_ready", vars: { n: entries.length } };
-        msg.textContent = t("bundle_ready", { n: entries.length });
+        box.appendChild(all); box.style.display = ""; box.scrollIntoView({ behavior: "smooth", block: "center" });
+        msg.className = "msg ok"; lastPickStatus = { key: "bundle_ready", vars: { n: entries.length } }; msg.textContent = t("bundle_ready", { n: entries.length });
       }
-      if (pickMeta.burn) {
-        postJSON("/api/fetch/" + pickMeta.code + "/burned", {}).catch(() => {});
-        $("btnFetch").style.display = "none"; pickMeta = null;
-      }
-      $("btnFetch").disabled = false;
-      return;
+      if (uj.burn) { postJSON("/api/fetch/" + pickMeta.code + "/burned", {}).catch(() => {}); $("btnFetch").style.display = "none"; pickMeta = null; }
+      $("btnFetch").disabled = false; return;
     }
+
     const blob = await fetchCipher(pickMeta, frac => { msg.textContent = t("fetching", { pct: Math.round(frac * 100) }); });
     msg.textContent = t("decrypting");
     let plain;
@@ -1647,23 +1668,16 @@ async function doFetch() {
         const key = await deriveKeyArgon2(pickMeta.kdf === 3 ? pickMeta.code + "." + legacyKey : pickMeta.code);
         plain = await decryptWithKey(key, blob);
       } else if (pickMeta.kdf === 1) {
-        const key = await deriveKeyFromCode(pickMeta.code);
-        plain = await decryptWithKey(key, blob);
+        plain = await decryptWithKey(await deriveKeyFromCode(pickMeta.code), blob);
       } else if (legacyKey) {
         plain = await decryptBytes(blob, legacyKey);
       } else {
-        msg.className = "msg err";
-        lastPickStatus = { key: "legacy_note", err: true };
-        msg.textContent = t("legacy_note");
-        $("btnFetch").disabled = false;
-        return;
+        msg.className = "msg err"; lastPickStatus = { key: "legacy_note", err: true }; msg.textContent = t("legacy_note");
+        $("btnFetch").disabled = false; return;
       }
     } catch (e) {
-      msg.className = "msg err";
-      lastPickStatus = { key: "decrypt_failed", err: true };
-      msg.textContent = t("decrypt_failed");
-      $("btnFetch").disabled = false;
-      return;
+      msg.className = "msg err"; lastPickStatus = { key: "decrypt_failed", err: true }; msg.textContent = t("decrypt_failed");
+      $("btnFetch").disabled = false; return;
     }
     if (pickMeta.kind === "file") {
       const { header, bytes } = unpackFile(plain);
@@ -1684,9 +1698,8 @@ async function doFetch() {
         }
       }
     } else {
-      $("textOut").value = new TextDecoder().decode(plain);
-      $("textOut").style.display = "block";
-      $("textOutBtns").style.display = "";
+      $("textOut").value = TEXT_DEC.decode(plain);
+      $("textOut").style.display = "block"; $("textOutBtns").style.display = "";
       msg.className = "msg ok"; lastPickStatus = { key: "decrypted_text" }; msg.textContent = t("decrypted_text");
     }
     if (pickMeta.burn) { $("btnFetch").style.display = "none"; pickMeta = null; }
@@ -1698,7 +1711,36 @@ async function doFetch() {
 }
 $("btnFetch").onclick = doFetch;
 
-/* donate modal & image zoom (CSP-safe: no inline onclick) */
+/* ---------- PWA Web Share Target intake ---------- */
+async function consumeSharedTarget() {
+  const params = new URLSearchParams(location.search);
+  if (params.get("shared") !== "1" || !("caches" in window)) return;
+  try {
+    const cache = await caches.open("fcb-share-target-v1");
+    const metaResp = await cache.match("/__shared__/meta");
+    if (metaResp) {
+      const meta = await metaResp.json();
+      if (meta.files && meta.files.length) {
+        const fs = [];
+        for (const f of meta.files) {
+          const fr = await cache.match(f.key);
+          if (fr) {
+            const blob = await fr.blob();
+            fs.push(new File([blob], f.name, { type: f.type }));
+          }
+        }
+        if (fs.length) { switchMainTab("send"); setSendMode("file"); setFiles(fs); }
+      } else {
+        const joined = [meta.title, meta.text, meta.url].filter(Boolean).join("\n");
+        if (joined) { switchMainTab("send"); setSendMode("text"); $("textInput").value = joined; }
+      }
+    }
+    await caches.delete("fcb-share-target-v1");
+  } catch (_) {}
+  history.replaceState(null, "", location.pathname + location.hash);
+}
+
+/* ---------- Donate modal ---------- */
 document.body.appendChild($("donateModal")); document.body.appendChild($("donateBtn"));
 $("donateBtn").onclick = () => { $("donateModal").style.display = "flex"; };
 $("donateClose").onclick = () => { $("donateModal").style.display = "none"; };
@@ -1707,7 +1749,19 @@ $("donateModal").onclick = e => { if (e.target === $("donateModal")) $("donateMo
   if (img) img.addEventListener("click", () => { if (img.src) window.open(img.src, "_blank", "noopener"); });
 });
 
-/* boot: load language pack, config, WeChat banner, URL hash */
+/* Expose shared helpers to features.js (P2P + Collect Box) */
+window.FCB = {
+  $, t, fmtSize, fmtTime, postJSON, authFields, copyTextSafe, saveBlob, safeFileName,
+  makeFileRow, swStartDownload, ensureSW, switchMainTab, setCode, doLookup,
+  uploadEncryptedFiles,
+  getSiteConfig: () => siteConfig,
+  onLangApplied: null,
+  openCollectDrop: null,
+  openCollectManage: null,
+  openP2pReceive: null
+};
+
+/* ---------- Boot ---------- */
 async function init() {
   const reveal = setTimeout(() => document.body.classList.remove("i18n-pending"), 400);
   try {
@@ -1728,12 +1782,15 @@ async function init() {
   }
 
   fetch("/api/config").then(r => r.json()).then(cfg => {
+    siteConfig = cfg || siteConfig;
     if (cfg.max_file_bytes) maxFileBytes = cfg.max_file_bytes;
     if (cfg.max_single_bytes) maxSingleBytes = cfg.max_single_bytes;
     if (cfg.max_files) maxFiles = cfg.max_files;
     renderSizeHint();
     if (cfg.max_text_chars != null) maxTextChars = cfg.max_text_chars;
     if (cfg.turnstile_site_key) setupTurnstile(cfg.turnstile_site_key, cfg.turnstile_appearance);
+    if (cfg.p2p_enabled === false) $("tabP2p").style.display = "none";
+    if (cfg.collect_enabled === false) $("tabCollect").style.display = "none";
     if (cfg.donate_wechat_qr || cfg.donate_alipay_qr) {
       $("donateBtn").style.display = "";
       if (cfg.donate_wechat_qr) { $("donateWechat").style.display = ""; $("donateWechatImg").src = cfg.donate_wechat_qr; }
@@ -1747,6 +1804,7 @@ async function init() {
   }).catch(() => {});
 
   ensureSW();
+  await consumeSharedTarget();
   parseFragment();
 }
 init();

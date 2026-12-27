@@ -1,278 +1,377 @@
 <!DOCTYPE html>
-<html lang="zh-CN">
+<html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>后台管理 · 文件快递柜</title>
+<title>Admin · FileCodeBox</title>
 <link rel="icon" href="/favicon.svg?v=3" type="image/svg+xml">
 <link rel="icon" href="/favicon.ico?v=3" sizes="16x16 32x32 48x48">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png?v=3">
 <style>
+  :root {
+    --bg:#f4f4f2; --card:#fff; --stat:#fafafa; --text:#222; --muted:#666; --subtle:#888;
+    --border:#ddd; --line:#eee; --input-bg:#fff; --input-bd:#ccc; --hdr:#23272e; --btn:#23272e;
+    --btn-hover:#171b21; --grey-bg:#e8e8e6; --grey-text:#333; --err:#b91c1c; --ok:#15803d;
+  }
+  [data-theme="dark"] {
+    --bg:#12151c; --card:#1b202b; --stat:#151922; --text:#e8edf6; --muted:#adb6c7; --subtle:#8590a6;
+    --border:#2c3344; --line:#272d3d; --input-bg:#141821; --input-bd:#374054; --hdr:#0d1016; --btn:#2EC4B6;
+    --btn-hover:#3ad6c7; --grey-bg:#272e3d; --grey-text:#e2e8f0; --err:#fb7185; --ok:#34d399;
+  }
   * { margin:0; padding:0; box-sizing:border-box; }
-  body { font-family:-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; background:#f4f4f2; color:#222; font-size:14px; }
-  header { background:#23272e; color:#eee; }
-  .header-in { max-width:900px; margin:0 auto; padding:0 16px; height:52px; display:flex; align-items:center; justify-content:space-between; }
-  .logo { font-size:16px; font-weight:700; letter-spacing:2px; }
+  body { font-family:-apple-system,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif; background:var(--bg); color:var(--text); font-size:14px; }
+  body.i18n-pending header, body.i18n-pending main { opacity:0; }
+  header, main { transition:opacity .08s; }
+  header { background:var(--hdr); color:#eee; }
+  .header-in { max-width:980px; margin:0 auto; padding:0 16px; min-height:54px; display:flex; align-items:center; justify-content:space-between; gap:10px; flex-wrap:wrap; }
+  .logo { font-size:16px; font-weight:700; letter-spacing:1.5px; display:flex; align-items:center; gap:8px; }
   .logo span { color:#f0b429; }
-  .header-in a { color:#9aa0a6; font-size:13px; text-decoration:none; }
-  main { max-width:900px; margin:22px auto 40px; padding:0 16px; }
-  .card { background:#fff; border:1px solid #ddd; border-radius:12px; box-shadow:0 1px 3px rgba(20,24,30,.05); padding:18px 20px; margin-bottom:18px; }
-  .card h2 { font-size:15px; margin-bottom:14px; padding-bottom:8px; border-bottom:1px solid #eee; }
-  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(180px,1fr)); gap:12px; }
-  .stat { background:#fafafa; border:1px solid #eee; border-radius:6px; padding:12px; }
+  .hdr-right { display:flex; align-items:center; gap:10px; flex-wrap:wrap; }
+  .hdr-right a { color:#b3bac6; font-size:13px; text-decoration:none; }
+  .hdr-right a:hover { color:#fff; }
+  .hdr-ctl { background:#2e3440; color:#eef; border:1px solid #444d5e; border-radius:6px; padding:4px 8px; font-size:12.5px; cursor:pointer; }
+  main { max-width:980px; margin:22px auto 44px; padding:0 16px; }
+  .card { background:var(--card); border:1px solid var(--border); border-radius:12px; box-shadow:0 1px 3px rgba(0,0,0,.06); padding:18px 20px; margin-bottom:18px; }
+  .card h2 { font-size:15px; margin-bottom:14px; padding-bottom:8px; border-bottom:1px solid var(--line); }
+  .grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:12px; }
+  .stat { background:var(--stat); border:1px solid var(--line); border-radius:8px; padding:12px; }
   .stat .v { font-size:20px; font-weight:700; font-family:ui-monospace,Menlo,Consolas,monospace; }
-  .stat .k { font-size:12px; color:#888; margin-top:2px; }
-  label.f { display:block; font-size:13px; color:#444; margin-bottom:12px; }
+  .stat .k { font-size:12px; color:var(--subtle); margin-top:2px; }
+  label.f { display:block; font-size:13px; color:var(--muted); margin-bottom:12px; }
   label.f input[type=text], label.f input[type=password], label.f input[type=number], label.f select {
-    display:block; width:100%; margin-top:5px; padding:8px 10px; border:1px solid #ccc; border-radius:5px; font-size:13.5px; background:#fff; }
-  .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(220px,1fr)); gap:0 18px; }
-  .check { display:flex; align-items:center; gap:7px; font-size:13.5px; color:#444; margin-bottom:12px; cursor:pointer; }
-  .btn { background:#23272e; color:#fff; border:none; border-radius:8px; padding:9px 20px; font-size:14px; cursor:pointer; }
-  .btn:hover { background:#171b21; }
-  .btn.grey { background:#e8e8e6; color:#333; border:1px solid #ccc; }
-  .btn.grey:hover { background:#ddd; }
-  .btn.small { padding:5px 12px; font-size:12.5px; }
-  .btn.danger { background:#b91c1c; }
+    display:block; width:100%; margin-top:5px; padding:8px 10px; border:1px solid var(--input-bd); border-radius:6px; font-size:13.5px; background:var(--input-bg); color:var(--text); }
+  .cols { display:grid; grid-template-columns:repeat(auto-fit,minmax(230px,1fr)); gap:0 18px; }
+  .check { display:flex; align-items:center; gap:7px; font-size:13.5px; color:var(--muted); margin-bottom:11px; cursor:pointer; }
+  .btn { background:var(--btn); color:#fff; border:none; border-radius:8px; padding:9px 18px; font-size:13.5px; font-weight:600; cursor:pointer; }
+  [data-theme="dark"] .btn { color:#12151c; }
+  .btn:hover { background:var(--btn-hover); }
+  .btn.grey { background:var(--grey-bg); color:var(--grey-text); border:1px solid var(--input-bd); }
+  .btn.small { padding:5px 11px; font-size:12.5px; }
+  .btn.danger { background:#b91c1c; color:#fff; }
   .btn.danger:hover { background:#991b1b; }
   .msg { font-size:13px; margin-top:10px; min-height:18px; }
-  .msg.err { color:#b91c1c; } .msg.ok { color:#15803d; }
-  .note { font-size:12.5px; color:#888; line-height:1.7; }
+  .msg.err { color:var(--err); } .msg.ok { color:var(--ok); }
+  .note { font-size:12.5px; color:var(--subtle); line-height:1.7; }
   table { width:100%; border-collapse:collapse; font-size:13px; }
-  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid #eee; }
-  th { color:#888; font-weight:600; font-size:12.5px; }
+  th, td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--subtle); font-weight:600; font-size:12px; }
   td.mono, .mono { font-family:ui-monospace,Menlo,Consolas,monospace; }
-  .login-box { max-width:380px; margin:60px auto; }
-  .login-box input { width:100%; padding:11px; border:1px solid #ccc; border-radius:6px; font-size:15px; margin-bottom:12px; }
+  .login-box { max-width:410px; margin:56px auto; }
+  .login-box input { width:100%; padding:11px; border:1px solid var(--input-bd); border-radius:6px; font-size:15px; margin-bottom:12px; background:var(--input-bg); color:var(--text); }
   .row { display:flex; gap:10px; align-items:center; flex-wrap:wrap; }
-  .spacer { flex:1; }
+  .token-box { background:var(--stat); border:1px dashed var(--input-bd); border-radius:8px; padding:10px 12px; margin-top:10px; font-family:ui-monospace,Menlo,Consolas,monospace; word-break:break-all; font-size:13px; display:none; }
+  .pill { display:inline-block; padding:1px 7px; border-radius:999px; font-size:11.5px; font-weight:700; border:1px solid var(--border); }
 </style>
 </head>
-<body>
+<body class="i18n-pending">
 <header>
   <div class="header-in">
-    <div class="logo"><img src="/favicon.svg" alt="" width="25" height="25" style="vertical-align:-6px;margin-right:8px">文件<span>快递柜</span> · 后台</div>
-    <div><a href="/">返回前台</a> &nbsp; <a href="#" id="logoutLink" style="display:none">退出登录</a></div>
+    <div class="logo"><img src="/favicon.svg" alt="" width="24" height="24"><span data-i18n-html="adm_brand">File<span>CodeBox</span> · Admin</span></div>
+    <div class="hdr-right">
+      <button type="button" class="hdr-ctl" id="admThemeBtn"></button>
+      <select class="hdr-ctl" id="admLangSel" aria-label="Language">
+        <option value="zh-CN">简体中文</option>
+        <option value="zh-TW">繁體中文</option>
+        <option value="en">English</option>
+        <option value="ja">日本語</option>
+        <option value="ko">한국어</option>
+      </select>
+      <a href="/" data-i18n="adm_back_front">Back to site</a>
+      <a href="#" id="logoutLink" style="display:none" data-i18n="adm_logout">Log out</a>
+    </div>
   </div>
 </header>
 <main>
-  <!-- login -->
-  <div class="card login-box" id="loginBox">
-    <h2>管理员登录</h2>
-    <input type="password" id="loginPw" placeholder="管理员密码" autocomplete="current-password">
-    <button class="btn" id="btnLogin" style="width:100%">登 录</button>
+  <!-- First-run Setup Wizard -->
+  <div class="card login-box" id="setupBox" style="display:none">
+    <h2 data-i18n="adm_setup_title">Initial Admin Setup</h2>
+    <p class="note" style="margin-bottom:14px" data-i18n="adm_setup_desc">Welcome! Set a strong administrator password (at least 8 characters) to initialize this instance.</p>
+    <input type="password" id="setupPw1" data-i18n-ph="adm_pw_new_ph" autocomplete="new-password">
+    <input type="password" id="setupPw2" data-i18n-ph="adm_pw_confirm_ph" autocomplete="new-password">
+    <button class="btn" id="btnSetup" style="width:100%" data-i18n="adm_setup_btn">Initialize &amp; Enter Admin</button>
+    <div class="msg" id="setupMsg"></div>
+  </div>
+
+  <!-- Login -->
+  <div class="card login-box" id="loginBox" style="display:none">
+    <h2 data-i18n="adm_login_title">Admin Login</h2>
+    <input type="password" id="loginPw" data-i18n-ph="adm_login_ph" autocomplete="current-password">
+    <button class="btn" id="btnLogin" style="width:100%" data-i18n="adm_login_btn">Sign in</button>
     <div class="msg" id="loginMsg"></div>
   </div>
 
-  <!-- forced password change on first login -->
+  <!-- Legacy forced password change -->
   <div class="card login-box" id="forcePwBox" style="display:none">
-    <h2>请先修改管理员密码</h2>
-    <p class="note">你正在使用默认密码，修改后才能进入后台。新密码至少 8 位，不能与默认密码相同。</p>
-    <input type="password" id="forcePwCur" placeholder="当前密码" autocomplete="current-password" style="display:none">
-    <input type="password" id="forcePwNew" placeholder="新密码（至少 8 位）" autocomplete="new-password">
-    <input type="password" id="forcePwNew2" placeholder="再输入一次新密码" autocomplete="new-password">
-    <button class="btn" id="btnForcePw" style="width:100%">修改密码并进入后台</button>
+    <h2 data-i18n="adm_force_title">Change Default Password</h2>
+    <p class="note" style="margin-bottom:12px" data-i18n="adm_force_desc">Please set a new password (min 8 chars) before entering the console.</p>
+    <input type="password" id="forcePwCur" data-i18n-ph="adm_pw_cur_ph" autocomplete="current-password" style="display:none">
+    <input type="password" id="forcePwNew" data-i18n-ph="adm_pw_new_ph" autocomplete="new-password">
+    <input type="password" id="forcePwNew2" data-i18n-ph="adm_pw_confirm_ph" autocomplete="new-password">
+    <button class="btn" id="btnForcePw" style="width:100%" data-i18n="adm_force_btn">Save &amp; Continue</button>
     <div class="msg" id="forcePwMsg"></div>
   </div>
 
   <div id="dash" style="display:none">
-    <!-- stats -->
+    <!-- Overview -->
     <div class="card">
-      <h2>概览</h2>
+      <h2 data-i18n="adm_sec_overview">Overview</h2>
       <div class="grid">
-        <div class="stat"><div class="v" id="stItems">-</div><div class="k">在存件数</div></div>
-        <div class="stat"><div class="v" id="stBytes">-</div><div class="k">密文总大小</div></div>
-        <div class="stat"><div class="v" id="stToday">-</div><div class="k">今日上传</div></div>
-        <div class="stat"><div class="v" id="stDisk">-</div><div class="k">数据盘剩余</div></div>
-        <div class="stat"><div class="v" id="stBackend" style="font-size:15px;padding-top:4px">-</div><div class="k">新上传默认存到</div></div>
-        <div class="stat"><div class="v" id="stByBackend" style="font-size:13px;font-weight:400;line-height:1.7">-</div><div class="k">各存储占用</div></div>
+        <div class="stat"><div class="v" id="stItems">-</div><div class="k" data-i18n="adm_st_items">Stored items</div></div>
+        <div class="stat"><div class="v" id="stBytes">-</div><div class="k" data-i18n="adm_st_bytes">Total stored size</div></div>
+        <div class="stat"><div class="v" id="stToday">-</div><div class="k" data-i18n="adm_st_today">Today uploads</div></div>
+        <div class="stat"><div class="v" id="stDisk">-</div><div class="k" data-i18n="adm_st_disk">Free disk space</div></div>
+        <div class="stat"><div class="v" id="stBoxes">-</div><div class="k" data-i18n="adm_st_boxes">Active collect boxes</div></div>
+        <div class="stat"><div class="v" id="stP2p">-</div><div class="k" data-i18n="adm_st_p2p">Active P2P rooms</div></div>
+        <div class="stat"><div class="v" id="stBackend" style="font-size:15px;padding-top:4px">-</div><div class="k" data-i18n="adm_st_backend">Default storage</div></div>
+        <div class="stat"><div class="v" id="stByBackend" style="font-size:13px;font-weight:400;line-height:1.7">-</div><div class="k" data-i18n="adm_st_by_backend">By backend</div></div>
       </div>
     </div>
 
-    <!-- transfer settings -->
+    <!-- Transfer & Anti-abuse -->
     <div class="card">
-      <h2>传输设置</h2>
-      <label class="check"><input type="checkbox" id="setUploadsEnabled"> 允许上传（关掉后前台不能再寄件，取件不受影响）</label>
+      <h2 data-i18n="adm_sec_transfer">Transfer &amp; Quotas</h2>
+      <label class="check"><input type="checkbox" id="setUploadsEnabled"> <span data-i18n="adm_uploads_enabled">Allow public uploads</span></label>
       <div class="cols">
-        <label class="f">总量上限（MB，1–30720）
-          <input type="number" id="setMaxSize" min="1" max="30720"></label>
-        <label class="f">单个文件上限（MB，1–30720）
-          <input type="number" id="setMaxSingle" min="1" max="30720"></label>
-        <label class="f">单次文件数量上限（个，1–100）
-          <input type="number" id="setMaxFiles" min="1" max="100"></label>
-        <label class="f">文字长度上限（字）
-          <input type="number" id="setMaxText" min="100" max="10000000"></label>
-        <label class="f">在存总件数上限（0 = 不限）
-          <input type="number" id="setMaxItems" min="0"></label>
-        <label class="f">每个 IP 每天上传上限（0 = 不限）
-          <input type="number" id="setMaxPerIp" min="0"></label>
-        <label class="f">每个 IP 每天流量上限（MB，0 = 不限）
-          <input type="number" id="setMaxBytesPerIp" min="0"></label>
-        <label class="f">人机验证 Turnstile Site Key（留空 = 关闭，去 Cloudflare 免费申请）
-          <input type="text" id="setTurnstileSite" autocomplete="off"></label>
-        <label class="f">人机验证 Turnstile Secret Key
-          <input type="password" id="setTurnstileSecret" autocomplete="new-password"></label>
-        <label class="f">人机验证显示方式
+        <label class="f"><span data-i18n="adm_max_size">Total item cap (MB, 1–30720)</span><input type="number" id="setMaxSize" min="1" max="30720"></label>
+        <label class="f"><span data-i18n="adm_max_single">Single file cap (MB, 1–30720)</span><input type="number" id="setMaxSingle" min="1" max="30720"></label>
+        <label class="f"><span data-i18n="adm_max_files">Max files per item (1–100)</span><input type="number" id="setMaxFiles" min="1" max="100"></label>
+        <label class="f"><span data-i18n="adm_max_text">Max text chars</span><input type="number" id="setMaxText" min="100" max="10000000"></label>
+        <label class="f"><span data-i18n="adm_max_items">Max total stored items (0 = unlimited)</span><input type="number" id="setMaxItems" min="0"></label>
+        <label class="f"><span data-i18n="adm_max_per_ip">Uploads per IP / day (0 = unlimited)</span><input type="number" id="setMaxPerIp" min="0"></label>
+        <label class="f"><span data-i18n="adm_max_bytes_ip">Upload MB per IP / day (0 = unlimited)</span><input type="number" id="setMaxBytesPerIp" min="0"></label>
+        <label class="f"><span data-i18n="adm_min_disk">Local free disk reserve (GB, 0 = off)</span><input type="number" id="setMinFreeDisk" min="0"></label>
+        <label class="f"><span data-i18n="adm_ts_site">Cloudflare Turnstile Site Key</span><input type="text" id="setTurnstileSite" autocomplete="off"></label>
+        <label class="f"><span data-i18n="adm_ts_secret">Cloudflare Turnstile Secret Key</span><input type="password" id="setTurnstileSecret" autocomplete="new-password"></label>
+        <label class="f"><span data-i18n="adm_ts_app">Turnstile Appearance</span>
           <select id="setTurnstileAppearance">
-            <option value="interaction-only">隐形（仅可疑时显示，推荐）</option>
-            <option value="always">始终显示验证框</option>
+            <option value="interaction-only" data-i18n="adm_ts_interaction">Interaction only (recommended)</option>
+            <option value="always" data-i18n="adm_ts_always">Always visible</option>
           </select></label>
-        <label class="f"><input type="checkbox" id="clearTurnstileSecret"> 清除已保存的 Secret Key（关闭人机验证）</label>
-        <label class="f">打赏码·微信收款码图片链接（留空 = 不显示）
-          <input type="text" id="setDonateWechat" autocomplete="off"></label>
-        <label class="f">打赏码·支付宝收款码图片链接（留空 = 不显示）
-          <input type="text" id="setDonateAlipay" autocomplete="off"></label>
-        <label class="f">本机磁盘保留空闲（GB，仅本机存储时生效，低于此值拒绝上传，0 = 关闭）
-          <input type="number" id="setMinFreeDisk" min="0"></label>
+        <label class="f"><span data-i18n="adm_donate_wx">WeChat Donate QR URL</span><input type="text" id="setDonateWechat" autocomplete="off"></label>
+        <label class="f"><span data-i18n="adm_donate_ali">Alipay Donate QR URL</span><input type="text" id="setDonateAlipay" autocomplete="off"></label>
       </div>
-      <button class="btn" data-save="transfer">保存传输设置</button>
+      <label class="check"><input type="checkbox" id="clearTurnstileSecret"> <span data-i18n="adm_ts_clear">Clear saved Turnstile Secret Key</span></label>
+      <button class="btn" data-save="transfer" data-i18n="adm_save_transfer">Save transfer settings</button>
       <div class="msg" id="msgTransfer"></div>
     </div>
 
-    <!-- storage settings -->
+    <!-- Security & Network -->
     <div class="card">
-      <h2>存储设置</h2>
-      <label class="f">新上传默认存储
-        <select id="setBackend">
-          <option value="local">本机磁盘（服务器本地）</option>
-          <option value="s3">S3 兼容对象存储（AWS / R2 / MinIO / OSS / COS）</option>
-          <option value="webdav">WebDAV（Nextcloud / 群晖 / Alist）</option>
-          <option value="ftp">FTP / FTPS</option>
-          <option value="sftp">SFTP（SSH 文件传输）</option>
-        </select></label>
-      <p class="note" style="margin-bottom:14px">切换默认存储只影响之后的新上传；已经存好的件还留在原来的存储里，取件不受影响。每件都记着自己存在哪。</p>
+      <h2 data-i18n="adm_sec_security">Security &amp; Network</h2>
+      <div class="cols">
+        <label class="f"><span data-i18n="adm_trusted_proxies">Trusted reverse proxies (CIDR/IP, comma-separated; empty = direct IP)</span>
+          <input type="text" id="setTrustedProxies" placeholder="127.0.0.1,10.0.0.0/8,172.16.0.0/12"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="setAllowPrivate"> <span data-i18n="adm_allow_private">Allow private/LAN IPs for S3 / WebDAV / FTP / SFTP (for local MinIO or NAS)</span></label>
+      <button class="btn" data-save="security" data-i18n="adm_save_security">Save security settings</button>
+      <div class="msg" id="msgSecurity"></div>
 
-      <h2 style="margin-top:6px">S3 兼容对象存储</h2>
-      <label class="f">服务商预设（选完自动填 Endpoint / Region / 寻址方式，再改成你的值）
+      <h2 style="margin-top:18px" data-i18n="adm_sec_token">API Bearer Token (MCP &amp; CLI Admin)</h2>
+      <p class="note" id="tokenStatusNote" style="margin-bottom:10px"></p>
+      <div class="row">
+        <button class="btn" id="btnGenToken" data-i18n="adm_btn_gen_token">Generate / Rotate Token</button>
+        <button class="btn grey" id="btnRevokeToken" data-i18n="adm_btn_revoke_token">Revoke Token</button>
+      </div>
+      <div class="token-box" id="tokenReveal"></div>
+      <div class="msg" id="msgToken"></div>
+    </div>
+
+    <!-- Features & Integrations (P2P / Collect / CLI / MCP / Webhook) -->
+    <div class="card">
+      <h2 data-i18n="adm_sec_integrations">Features, MCP 2.0 &amp; Webhooks</h2>
+      <div class="cols">
+        <div>
+          <label class="check"><input type="checkbox" id="setP2pEnabled"> <span data-i18n="adm_p2p_enabled">Enable WebRTC P2P direct transfer</span></label>
+          <label class="check"><input type="checkbox" id="setCollectEnabled"> <span data-i18n="adm_collect_enabled">Enable Reverse Collect Boxes</span></label>
+          <label class="check"><input type="checkbox" id="setCliEnabled"> <span data-i18n="adm_cli_enabled">Enable CLI / curl upload &amp; /raw pickup</span></label>
+        </div>
+        <div>
+          <label class="check"><input type="checkbox" id="setMcpEnabled"> <span data-i18n="adm_mcp_enabled">Enable MCP 2.0 endpoint (/mcp)</span></label>
+          <label class="check"><input type="checkbox" id="setMcpRequireToken"> <span data-i18n="adm_mcp_req_token">Require Bearer Token for MCP</span></label>
+          <label class="check"><input type="checkbox" id="setMcpAllowPickup"> <span data-i18n="adm_mcp_allow_pickup">Allow MCP pickup_code tool</span></label>
+        </div>
+      </div>
+      <label class="f"><span data-i18n="adm_p2p_ice">P2P STUN/TURN ICE servers (comma-separated)</span>
+        <input type="text" id="setP2pIce"></label>
+
+      <h2 style="margin-top:16px" data-i18n="adm_sec_webhook">Webhook Notifications</h2>
+      <label class="check"><input type="checkbox" id="setWhEnabled"> <span data-i18n="adm_wh_enabled">Enable Webhook events</span></label>
+      <div class="cols">
+        <label class="f"><span data-i18n="adm_wh_url">Webhook URL</span><input type="text" id="setWhUrl" placeholder="https://..."></label>
+        <label class="f"><span data-i18n="adm_wh_format">Payload format</span>
+          <select id="setWhFormat">
+            <option value="auto" data-i18n="adm_wh_fmt_auto">Auto detect</option>
+            <option value="json">JSON</option>
+            <option value="feishu" data-i18n="adm_wh_fmt_feishu">Feishu / Lark</option>
+            <option value="dingtalk" data-i18n="adm_wh_fmt_dingtalk">DingTalk</option>
+            <option value="bark">Bark</option>
+          </select></label>
+        <label class="f"><span data-i18n="adm_wh_events">Events (comma-separated)</span>
+          <input type="text" id="setWhEvents" placeholder="share.created,share.picked,collect.submitted"></label>
+        <label class="f"><span data-i18n="adm_wh_secret">HMAC-SHA256 Secret (leave blank to keep)</span>
+          <input type="password" id="setWhSecret" autocomplete="new-password"></label>
+      </div>
+      <label class="check"><input type="checkbox" id="setWhAllowPrivate"> <span data-i18n="adm_wh_allow_priv">Allow private/LAN Webhook targets</span></label>
+      <label class="check"><input type="checkbox" id="clearWhSecret"> <span data-i18n="adm_wh_clear_secret">Clear saved Webhook Secret</span></label>
+      <div class="row">
+        <button class="btn" data-save="integrations" data-i18n="adm_save_integrations">Save integration settings</button>
+        <button class="btn grey" id="btnTestWh" data-i18n="adm_test_wh">Send test webhook</button>
+        <span class="msg" id="msgIntegrations"></span>
+      </div>
+    </div>
+
+    <!-- Storage Backends -->
+    <div class="card">
+      <h2 data-i18n="adm_sec_storage">Storage Backends</h2>
+      <label class="f"><span data-i18n="adm_default_backend">Default storage for new uploads</span>
+        <select id="setBackend">
+          <option value="local" data-i18n="adm_bk_local">Local disk</option>
+          <option value="s3" data-i18n="adm_bk_s3">S3 compatible (AWS / R2 / MinIO / OSS / COS)</option>
+          <option value="webdav" data-i18n="adm_bk_webdav">WebDAV (Nextcloud / Synology / Alist)</option>
+          <option value="ftp">FTP / FTPS</option>
+          <option value="sftp">SFTP (SSH)</option>
+        </select></label>
+      <p class="note" style="margin-bottom:14px" data-i18n="adm_backend_note">Each stored item remembers its own backend, so switching default storage never breaks existing pickups.</p>
+
+      <h2 style="margin-top:6px">S3</h2>
+      <label class="f"><span data-i18n="adm_s3_preset">Provider preset</span>
         <select id="s3Preset">
-          <option value="">自定义（不改动现有填写）</option>
+          <option value="" data-i18n="adm_s3_custom">Custom (keep current)</option>
           <option value="aws">AWS S3</option>
           <option value="r2">Cloudflare R2</option>
-          <option value="minio">MinIO（自建）</option>
-          <option value="oss">阿里云 OSS</option>
-          <option value="cos">腾讯云 COS</option>
+          <option value="minio">MinIO</option>
+          <option value="oss">Alibaba OSS</option>
+          <option value="cos">Tencent COS</option>
         </select></label>
-      <p class="note" id="s3PresetHint" style="margin-bottom:12px"></p>
+      <p class="note" id="s3PresetHint" style="margin-bottom:10px"></p>
       <div class="cols">
-        <label class="f">Endpoint（AWS 留空；R2 填 https://账户ID.r2.cloudflarestorage.com）
-          <input type="text" id="setS3Endpoint" placeholder="https://..."></label>
-        <label class="f">Bucket
-          <input type="text" id="setS3Bucket"></label>
-        <label class="f">Region（R2 填 auto）
-          <input type="text" id="setS3Region"></label>
-        <label class="f">对象前缀目录
-          <input type="text" id="setS3Prefix"></label>
-        <label class="f">Access Key
-          <input type="text" id="setS3Access"></label>
-        <label class="f">Secret Key（留空 = 不修改）
-          <input type="password" id="setS3Secret" placeholder=""></label>
+        <label class="f">Endpoint<input type="text" id="setS3Endpoint" placeholder="https://..."></label>
+        <label class="f">Bucket<input type="text" id="setS3Bucket"></label>
+        <label class="f">Region<input type="text" id="setS3Region"></label>
+        <label class="f"><span data-i18n="adm_prefix">Prefix</span><input type="text" id="setS3Prefix"></label>
+        <label class="f">Access Key<input type="text" id="setS3Access"></label>
+        <label class="f"><span data-i18n="adm_secret_keep">Secret Key (blank = keep)</span><input type="password" id="setS3Secret"></label>
       </div>
-      <label class="f">下载加速域名（可选，R2 自定义域名，如 r2.example.com；留空走签名直链）
-        <input type="text" id="setS3PublicDomain" autocomplete="off"></label>
-      <label class="check"><input type="checkbox" id="setS3PathStyle"> Path-style 寻址（MinIO / R2 建议勾选；AWS / OSS / COS 不勾）</label>
-      <label class="check"><input type="checkbox" id="clearS3Secret"> 清除已保存的 Secret Key（保存时生效）</label>
+      <label class="f"><span data-i18n="adm_s3_pub_dom">Download acceleration custom domain (optional)</span><input type="text" id="setS3PublicDomain" autocomplete="off"></label>
+      <label class="check"><input type="checkbox" id="setS3PathStyle"> <span data-i18n="adm_s3_path_style">Path-style addressing</span></label>
+      <label class="check"><input type="checkbox" id="clearS3Secret"> <span data-i18n="adm_clear_secret">Clear saved Secret Key</span></label>
       <div class="row">
-        <button class="btn" data-save="s3">保存 S3 设置</button>
-        <button class="btn grey" id="btnTestS3">测试 S3 连接</button>
+        <button class="btn" data-save="s3" data-i18n="adm_save_s3">Save S3</button>
+        <button class="btn grey" id="btnTestS3" data-i18n="adm_test_s3">Test S3</button>
         <span class="msg" id="msgS3"></span>
       </div>
 
-      <h2 style="margin-top:20px">WebDAV</h2>
+      <h2 style="margin-top:18px">WebDAV</h2>
       <div class="cols">
-        <label class="f">地址（目录的完整 URL）
-          <input type="text" id="setDavUrl" placeholder="https://dav.example.com/wjkdg"></label>
-        <label class="f">存放子目录
-          <input type="text" id="setDavPrefix"></label>
-        <label class="f">用户名
-          <input type="text" id="setDavUser"></label>
-        <label class="f">密码（留空 = 不修改）
-          <input type="password" id="setDavPass" placeholder=""></label>
+        <label class="f">URL<input type="text" id="setDavUrl" placeholder="https://dav.example.com/wjkdg"></label>
+        <label class="f"><span data-i18n="adm_prefix">Prefix</span><input type="text" id="setDavPrefix"></label>
+        <label class="f"><span data-i18n="adm_username">Username</span><input type="text" id="setDavUser"></label>
+        <label class="f"><span data-i18n="adm_pass_keep">Password (blank = keep)</span><input type="password" id="setDavPass"></label>
       </div>
+      <label class="check"><input type="checkbox" id="clearDavPass"> <span data-i18n="adm_clear_pass">Clear saved password</span></label>
       <div class="row">
-        <button class="btn" data-save="webdav">保存 WebDAV 设置</button>
-        <button class="btn grey" id="btnTestDav">测试 WebDAV 连接</button>
-        <button class="btn grey" id="btnTestLocal">测试本机磁盘</button>
+        <button class="btn" data-save="webdav" data-i18n="adm_save_dav">Save WebDAV</button>
+        <button class="btn grey" id="btnTestDav" data-i18n="adm_test_dav">Test WebDAV</button>
+        <button class="btn grey" id="btnTestLocal" data-i18n="adm_test_local">Test Local</button>
         <span class="msg" id="msgDav"></span>
       </div>
-      <label class="check" style="margin-top:10px"><input type="checkbox" id="clearDavPass"> 清除已保存的 WebDAV 密码（保存时生效）</label>
 
-      <h2 style="margin-top:20px">FTP / FTPS</h2>
+      <h2 style="margin-top:18px">FTP / FTPS</h2>
       <div class="cols">
-        <label class="f">主机
-          <input type="text" id="setFtpHost" placeholder="ftp.example.com"></label>
-        <label class="f">端口
-          <input type="number" id="setFtpPort" min="1" max="65535"></label>
-        <label class="f">存放子目录（相对登录目录）
-          <input type="text" id="setFtpPrefix"></label>
-        <label class="f">用户名（留空 = 匿名）
-          <input type="text" id="setFtpUser"></label>
-        <label class="f">密码（留空 = 不修改）
-          <input type="password" id="setFtpPass" placeholder=""></label>
+        <label class="f"><span data-i18n="adm_host">Host</span><input type="text" id="setFtpHost" placeholder="ftp.example.com"></label>
+        <label class="f"><span data-i18n="adm_port">Port</span><input type="number" id="setFtpPort" min="1" max="65535"></label>
+        <label class="f"><span data-i18n="adm_prefix">Prefix</span><input type="text" id="setFtpPrefix"></label>
+        <label class="f"><span data-i18n="adm_username">Username</span><input type="text" id="setFtpUser"></label>
+        <label class="f"><span data-i18n="adm_pass_keep">Password (blank = keep)</span><input type="password" id="setFtpPass"></label>
       </div>
-      <label class="check"><input type="checkbox" id="setFtpTls"> FTPS 显式 TLS（AUTH TLS，推荐）</label>
-      <label class="check"><input type="checkbox" id="clearFtpPass"> 清除已保存的 FTP 密码（保存时生效）</label>
+      <label class="check"><input type="checkbox" id="setFtpTls"> <span data-i18n="adm_ftp_tls">FTPS explicit TLS (AUTH TLS)</span></label>
+      <label class="check"><input type="checkbox" id="clearFtpPass"> <span data-i18n="adm_clear_pass">Clear saved password</span></label>
       <div class="row">
-        <button class="btn" data-save="ftp">保存 FTP 设置</button>
-        <button class="btn grey" id="btnTestFtp">测试 FTP 连接</button>
+        <button class="btn" data-save="ftp" data-i18n="adm_save_ftp">Save FTP</button>
+        <button class="btn grey" id="btnTestFtp" data-i18n="adm_test_ftp">Test FTP</button>
         <span class="msg" id="msgFtp"></span>
       </div>
 
-      <h2 style="margin-top:20px">SFTP</h2>
+      <h2 style="margin-top:18px">SFTP</h2>
       <div class="cols">
-        <label class="f">主机
-          <input type="text" id="setSftpHost" placeholder="server.example.com"></label>
-        <label class="f">端口
-          <input type="number" id="setSftpPort" min="1" max="65535"></label>
-        <label class="f">存放子目录（相对登录目录）
-          <input type="text" id="setSftpPrefix"></label>
-        <label class="f">用户名
-          <input type="text" id="setSftpUser"></label>
-        <label class="f">密码（留空 = 不修改）
-          <input type="password" id="setSftpPass" placeholder=""></label>
+        <label class="f"><span data-i18n="adm_host">Host</span><input type="text" id="setSftpHost" placeholder="server.example.com"></label>
+        <label class="f"><span data-i18n="adm_port">Port</span><input type="number" id="setSftpPort" min="1" max="65535"></label>
+        <label class="f"><span data-i18n="adm_prefix">Prefix</span><input type="text" id="setSftpPrefix"></label>
+        <label class="f"><span data-i18n="adm_username">Username</span><input type="text" id="setSftpUser"></label>
+        <label class="f"><span data-i18n="adm_pass_keep">Password (blank = keep)</span><input type="password" id="setSftpPass"></label>
       </div>
-      <label class="check"><input type="checkbox" id="clearSftpPass"> 清除已保存的 SFTP 密码（保存时生效）</label>
+      <label class="check"><input type="checkbox" id="clearSftpPass"> <span data-i18n="adm_clear_pass">Clear saved password</span></label>
       <div class="row">
-        <button class="btn" data-save="sftp">保存 SFTP 设置</button>
-        <button class="btn grey" id="btnTestSftp">测试 SFTP 连接</button>
+        <button class="btn" data-save="sftp" data-i18n="adm_save_sftp">Save SFTP</button>
+        <button class="btn grey" id="btnTestSftp" data-i18n="adm_test_sftp">Test SFTP</button>
         <span class="msg" id="msgSftp"></span>
       </div>
-      <p class="note" style="margin-top:10px">说明：无论存到哪个后端，上传都会先在本机临时目录拼装、取件时经本机转发（流式，不占内存）；大文件请确保本机临时空间够用。SFTP 首次连接自动接受服务器主机密钥。</p>
     </div>
 
-    <!-- items -->
+    <!-- Items -->
     <div class="card">
-      <h2>文件列表</h2>
+      <h2 data-i18n="adm_sec_items">Stored Items</h2>
       <div class="row" style="margin-bottom:10px">
-        <input type="text" id="q" placeholder="按取件码搜索" style="padding:8px 10px;border:1px solid #ccc;border-radius:5px" class="mono">
-        <button class="btn grey small" id="btnSearch">搜索</button>
-        <button class="btn grey small" id="btnRefresh">刷新</button>
+        <input type="text" id="q" data-i18n-ph="adm_search_ph" style="padding:8px 10px;border:1px solid var(--input-bd);border-radius:6px;background:var(--input-bg);color:var(--text)" class="mono">
+        <button class="btn grey small" id="btnSearch" data-i18n="adm_search">Search</button>
+        <button class="btn grey small" id="btnRefresh" data-i18n="adm_refresh">Refresh</button>
         <span class="note" id="itemsTotal"></span>
       </div>
       <div style="overflow-x:auto">
       <table>
-        <thead><tr><th>取件码</th><th>类型</th><th>大小</th><th>存储</th><th>上传时间</th><th>到期</th><th>下载</th><th>阅后即焚</th><th></th></tr></thead>
+        <thead><tr>
+          <th data-i18n="adm_col_code">Code</th>
+          <th data-i18n="adm_col_type">Type</th>
+          <th data-i18n="adm_col_enc">Security</th>
+          <th data-i18n="adm_col_size">Size</th>
+          <th data-i18n="adm_col_backend">Storage</th>
+          <th data-i18n="adm_col_created">Created</th>
+          <th data-i18n="adm_col_expires">Expires</th>
+          <th data-i18n="adm_col_dl">Pickups</th>
+          <th></th>
+        </tr></thead>
         <tbody id="itemsBody"></tbody>
       </table>
       </div>
       <div class="row" style="margin-top:10px">
-        <button class="btn grey small" id="btnPrev">上一页</button>
-        <button class="btn grey small" id="btnNext">下一页</button>
+        <button class="btn grey small" id="btnPrev" data-i18n="adm_prev">Prev</button>
+        <button class="btn grey small" id="btnNext" data-i18n="adm_next">Next</button>
         <span class="note" id="pageInfo"></span>
       </div>
     </div>
 
-    <!-- password -->
+    <!-- Collect Boxes -->
     <div class="card">
-      <h2>修改管理员密码</h2>
-      <div class="cols">
-        <label class="f">当前密码<input type="password" id="pwCur"></label>
-        <label class="f">新密码（至少 8 位）<input type="password" id="pwNew"></label>
+      <h2 data-i18n="adm_sec_collect">Collect Boxes</h2>
+      <div style="overflow-x:auto">
+      <table>
+        <thead><tr>
+          <th data-i18n="adm_col_code">Code</th>
+          <th data-i18n="col_title_label">Title</th>
+          <th data-i18n="adm_col_subs">Submissions</th>
+          <th data-i18n="adm_col_size">Size</th>
+          <th data-i18n="adm_col_expires">Expires</th>
+          <th data-i18n="adm_col_status">Status</th>
+          <th></th>
+        </tr></thead>
+        <tbody id="collectBody"></tbody>
+      </table>
       </div>
-      <button class="btn" id="btnPw">修改密码</button>
+    </div>
+
+    <!-- Password -->
+    <div class="card">
+      <h2 data-i18n="adm_sec_pw">Change Admin Password</h2>
+      <div class="cols">
+        <label class="f"><span data-i18n="adm_pw_cur">Current password</span><input type="password" id="pwCur"></label>
+        <label class="f"><span data-i18n="adm_pw_new">New password (min 8 chars)</span><input type="password" id="pwNew"></label>
+      </div>
+      <button class="btn" id="btnPw" data-i18n="adm_pw_btn">Update password</button>
       <div class="msg" id="msgPw"></div>
     </div>
   </div>
 </main>
 
-<script src="/static/admin.js?v=4"></script>
+<script src="/static/admin.js?v=20"></script>
 </body>
 </html>

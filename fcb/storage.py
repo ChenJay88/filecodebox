@@ -1,0 +1,761 @@
+# -*- coding: utf-8 -*-
+"""Pluggable streaming storage backends (local, S3 SigV4, WebDAV, FTP/FTPS, SFTP)."""
+import base64
+import ftplib
+import hashlib
+import hmac
+import http.client
+import io
+import os
+import re
+import secrets
+import time
+import urllib.parse
+
+from fcb.config import paths
+from fcb.db import get_settings, setting_int
+from fcb.security import (
+    allow_private_storage_endpoints,
+    validate_outbound_host,
+    validate_outbound_url,
+)
+
+
+class StorageError(Exception):
+    pass
+
+
+STREAM_CHUNK = 256 * 1024
+S3_MULTIPART_THRESHOLD = 64 * 1024 * 1024   # above this, use multipart upload
+S3_PART_SIZE = 16 * 1024 * 1024             # 10 GB max item -> <= 640 parts
+
+
+def _local_path(key):
+    return os.path.join(paths.blob_dir, os.path.basename(key))
+
+
+def _hash_file(path, start=0, length=None):
+    h = hashlib.sha256()
+    remaining = length
+    with open(path, "rb") as fh:
+        fh.seek(start)
+        while remaining is None or remaining > 0:
+            want = STREAM_CHUNK if remaining is None else min(STREAM_CHUNK, remaining)
+            data = fh.read(want)
+            if not data:
+                break
+            h.update(data)
+            if remaining is not None:
+                remaining -= len(data)
+    return h.hexdigest()
+
+
+def _http_open(url, method, headers, body_file=None, body_len=None, timeout=300):
+    """Open an HTTP(S) request, streaming body_file if given."""
+    try:
+        validate_outbound_url(url, allow_private=allow_private_storage_endpoints())
+    except ValueError as exc:
+        raise StorageError(f"Outbound endpoint blocked ({exc})")
+    parts = urllib.parse.urlsplit(url)
+    if parts.scheme == "https":
+        conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+    elif parts.scheme == "http":
+        conn = http.client.HTTPConnection(parts.netloc, timeout=timeout)
+    else:
+        raise StorageError("Unsupported URL scheme: " + (parts.scheme or "(empty)"))
+    path = parts.path or "/"
+    if parts.query:
+        path += "?" + parts.query
+    conn.putrequest(method, path, skip_accept_encoding=True)
+    for k, v in headers.items():
+        conn.putheader(k, v)
+    if body_len is not None:
+        conn.putheader("Content-Length", str(body_len))
+    conn.endheaders()
+    if body_file is not None:
+        while True:
+            data = body_file.read(STREAM_CHUNK)
+            if not data:
+                break
+            conn.send(data)
+    resp = conn.getresponse()
+    resp_headers = {k.lower(): v for k, v in resp.getheaders()}
+    return resp.status, resp_headers, resp
+
+
+def _read_error_body(resp):
+    try:
+        return resp.read(4096).decode("utf-8", "replace")[:300]
+    except Exception:
+        return ""
+    finally:
+        resp.close()
+
+
+def make_object_name(code, suffix=""):
+    """Generate a non-enumerable object filename (CODE-<16hex>[suffix].bin)."""
+    rand = secrets.token_hex(8)
+    tag = f"-{suffix}" if suffix else ""
+    return f"{code}-{rand}{tag}.bin"
+
+
+def _prefixed_key(prefix, filename):
+    return (prefix + "/" if prefix else "") + filename
+
+
+# ---- S3-compatible -------------------------------------------------------- #
+def s3_cfg():
+    s = get_settings()
+    return {
+        "endpoint": s["s3_endpoint"].strip().rstrip("/"),
+        "bucket": s["s3_bucket"].strip(),
+        "region": s["s3_region"].strip() or "us-east-1",
+        "access": s["s3_access_key"].strip(),
+        "secret": s["s3_secret_key"],
+        "prefix": s["s3_prefix"].strip().strip("/"),
+        "path_style": s["s3_path_style"] == "1",
+        "public_domain": (s.get("s3_public_domain") or "").strip().rstrip("/"),
+    }
+
+
+def s3_object_key(cfg, code, suffix=""):
+    return _prefixed_key(cfg["prefix"], make_object_name(code, suffix=suffix))
+
+
+def s3_url(cfg, object_key, query=None):
+    endpoint = cfg["endpoint"] or ("https://s3." + cfg["region"] + ".amazonaws.com")
+    quoted = urllib.parse.quote(object_key, safe="/")
+    if cfg["path_style"]:
+        url = endpoint + "/" + cfg["bucket"] + "/" + quoted
+    else:
+        parts = urllib.parse.urlsplit(endpoint)
+        host = cfg["bucket"] + "." + parts.netloc
+        url = urllib.parse.urlunsplit((parts.scheme, host, "/" + quoted, "", ""))
+    if query:
+        url += "?" + urllib.parse.urlencode(query)
+    return url
+
+
+def s3_signed_headers(cfg, method, url, payload_hash, extra=None):
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        raise StorageError("S3 configuration incomplete (bucket / access key / secret key)")
+    now = time.gmtime()
+    amz_date = time.strftime("%Y%m%dT%H%M%SZ", now)
+    date_stamp = time.strftime("%Y%m%d", now)
+    parts = urllib.parse.urlsplit(url)
+    headers = {
+        "host": parts.netloc,
+        "x-amz-content-sha256": payload_hash,
+        "x-amz-date": amz_date,
+    }
+    if extra:
+        for k, v in extra.items():
+            headers[k.lower()] = v
+    signed_headers = ";".join(sorted(headers))
+    canonical_headers = "".join(f"{k}:{headers[k].strip()}\n" for k in sorted(headers))
+    query_pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+    canonical_query = "&".join(
+        f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
+        for k, v in sorted(query_pairs)
+    )
+    canonical_request = "\n".join(
+        [method, parts.path, canonical_query, canonical_headers, signed_headers, payload_hash]
+    )
+    scope = f"{date_stamp}/{cfg['region']}/s3/aws4_request"
+    string_to_sign = "\n".join(
+        ["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical_request.encode()).hexdigest()]
+    )
+
+    def _sign(key, msg):
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k_signing = _sign(
+        _sign(_sign(_sign(("AWS4" + cfg["secret"]).encode(), date_stamp), cfg["region"]), "s3"),
+        "aws4_request",
+    )
+    signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    out = {
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": payload_hash,
+        "Authorization": (
+            f"AWS4-HMAC-SHA256 Credential={cfg['access']}/{scope}, "
+            f"SignedHeaders={signed_headers}, Signature={signature}"
+        ),
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def s3_presign_url(cfg, method, object_key, expires=900, query=None):
+    if not cfg["bucket"] or not cfg["access"] or not cfg["secret"]:
+        raise StorageError("S3 configuration incomplete")
+    if method == "GET" and cfg.get("public_domain"):
+        dom = cfg["public_domain"]
+        if not dom.startswith("http"):
+            dom = "https://" + dom
+        return dom + "/" + urllib.parse.quote(object_key, safe="/-_.~")
+    base_url = s3_url(cfg, object_key, None)
+    parts = urllib.parse.urlsplit(base_url)
+    now = time.gmtime()
+    amz_date = time.strftime("%Y%m%dT%H%M%SZ", now)
+    date_stamp = time.strftime("%Y%m%d", now)
+    scope = f"{date_stamp}/{cfg['region']}/s3/aws4_request"
+    q = dict(query or {})
+    q["X-Amz-Algorithm"] = "AWS4-HMAC-SHA256"
+    q["X-Amz-Credential"] = cfg["access"] + "/" + scope
+    q["X-Amz-Date"] = amz_date
+    q["X-Amz-Expires"] = str(int(expires))
+    q["X-Amz-SignedHeaders"] = "host"
+    canonical_query = "&".join(
+        f"{urllib.parse.quote(str(k), safe='-_.~')}={urllib.parse.quote(str(v), safe='-_.~')}"
+        for k, v in sorted(q.items())
+    )
+    canonical_headers = "host:" + parts.netloc + "\n"
+    canonical_request = "\n".join(
+        [method, parts.path, canonical_query, canonical_headers, "host", "UNSIGNED-PAYLOAD"]
+    )
+    string_to_sign = "\n".join(
+        ["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canonical_request.encode()).hexdigest()]
+    )
+
+    def _sign(key, msg):
+        return hmac.new(key, msg.encode(), hashlib.sha256).digest()
+
+    k_signing = _sign(
+        _sign(_sign(_sign(("AWS4" + cfg["secret"]).encode(), date_stamp), cfg["region"]), "s3"),
+        "aws4_request",
+    )
+    signature = hmac.new(k_signing, string_to_sign.encode(), hashlib.sha256).hexdigest()
+    return base_url + "?" + canonical_query + "&X-Amz-Signature=" + signature
+
+
+def s3_open(cfg, method, object_key, query=None, payload_hash=None, body_file=None, body_len=None, extra=None):
+    url = s3_url(cfg, object_key, query)
+    if payload_hash is None:
+        payload_hash = hashlib.sha256(b"").hexdigest()
+    headers = s3_signed_headers(cfg, method, url, payload_hash, extra)
+    if body_len is not None:
+        headers["Content-Type"] = "application/octet-stream"
+    try:
+        return _http_open(url, method, headers, body_file, body_len)
+    except StorageError:
+        raise
+    except (OSError, http.client.HTTPException) as e:
+        raise StorageError(f"S3 connection failed: {e}")
+
+
+def s3_check(status, resp, method):
+    if status == 404:
+        resp.close()
+        raise FileNotFoundError("s3 object not found")
+    if status >= 400:
+        raise StorageError(f"S3 {method} failed HTTP {status}: {_read_error_body(resp)}")
+
+
+def s3_head_size(cfg, object_key):
+    status, headers, resp = s3_open(cfg, "HEAD", object_key)
+    resp.close()
+    if status == 404:
+        raise FileNotFoundError("s3 object not found")
+    if status >= 400:
+        raise StorageError(f"S3 HEAD failed HTTP {status}")
+    return int(headers.get("content-length", "0"))
+
+
+def s3_small(cfg, method, object_key, query=None, data=None):
+    payload_hash = hashlib.sha256(data or b"").hexdigest()
+    status, headers, resp = s3_open(
+        cfg,
+        method,
+        object_key,
+        query=query,
+        payload_hash=payload_hash,
+        body_file=io.BytesIO(data) if data is not None else None,
+        body_len=len(data) if data is not None else None,
+    )
+    s3_check(status, resp, method)
+    body = resp.read()
+    resp.close()
+    return headers, body
+
+
+def _s3_put_file(cfg, key, path, size):
+    if size <= S3_MULTIPART_THRESHOLD:
+        with open(path, "rb") as fh:
+            status, _h, resp = s3_open(
+                cfg,
+                "PUT",
+                key,
+                payload_hash=_hash_file(path),
+                body_file=fh,
+                body_len=size,
+            )
+        s3_check(status, resp, "PUT")
+        resp.read()
+        resp.close()
+        return
+    _h, body = s3_small(cfg, "POST", key, query={"uploads": ""})
+    m = re.search(rb"<UploadId>([^<]+)</UploadId>", body)
+    if not m:
+        raise StorageError("S3 multipart init failed: " + body[:300].decode("utf-8", "replace"))
+    upload_id = m.group(1).decode()
+    etags = []
+    try:
+        offset = 0
+        part_no = 1
+        while offset < size:
+            part_len = min(S3_PART_SIZE, size - offset)
+            with open(path, "rb") as fh:
+                fh.seek(offset)
+                part = fh.read(part_len)
+            status, headers, resp = s3_open(
+                cfg,
+                "PUT",
+                key,
+                query={"partNumber": str(part_no), "uploadId": upload_id},
+                payload_hash=hashlib.sha256(part).hexdigest(),
+                body_file=io.BytesIO(part),
+                body_len=part_len,
+            )
+            s3_check(status, resp, "PUT part")
+            resp.read()
+            resp.close()
+            etag = headers.get("etag", "").strip('"')
+            if not etag:
+                raise StorageError(f"S3 part {part_no} missing ETag")
+            etags.append((part_no, etag))
+            offset += part_len
+            part_no += 1
+        xml = ["<CompleteMultipartUpload>"]
+        for n, etag in etags:
+            xml.append(f'<Part><PartNumber>{n}</PartNumber><ETag>"{etag}"</ETag></Part>')
+        xml.append("</CompleteMultipartUpload>")
+        _h, body = s3_small(
+            cfg, "POST", key, query={"uploadId": upload_id}, data="".join(xml).encode()
+        )
+        if b"<Error>" in body:
+            raise StorageError("S3 multipart complete failed: " + body[:300].decode("utf-8", "replace"))
+    except Exception:
+        try:
+            s3_small(cfg, "DELETE", key, query={"uploadId": upload_id})
+        except Exception:
+            pass
+        raise
+
+
+# ---- WebDAV --------------------------------------------------------------- #
+def _dav_cfg():
+    s = get_settings()
+    return {
+        "url": s["webdav_url"].strip().rstrip("/"),
+        "username": s["webdav_username"].strip(),
+        "password": s["webdav_password"],
+        "prefix": s["webdav_prefix"].strip().strip("/"),
+    }
+
+
+def _dav_digest_header(cfg, method, uri, challenge):
+    params = dict(re.findall(r'(\w+)="([^"]*)"', challenge))
+    realm = params.get("realm", "")
+    nonce = params.get("nonce", "")
+    qop = params.get("qop", "")
+    algorithm = params.get("algorithm", "MD5")
+    if algorithm.upper() not in ("MD5", ""):
+        raise StorageError("Unsupported WebDAV Digest algorithm: " + algorithm)
+    ha1 = hashlib.md5(f"{cfg['username']}:{realm}:{cfg['password']}".encode()).hexdigest()
+    ha2 = hashlib.md5(f"{method}:{uri}".encode()).hexdigest()
+    parts = [
+        f'username="{cfg["username"]}"',
+        f'realm="{realm}"',
+        f'nonce="{nonce}"',
+        f'uri="{uri}"',
+    ]
+    if "auth" in qop.split(","):
+        cnonce = secrets.token_hex(8)
+        response = hashlib.md5(f"{ha1}:{nonce}:00000001:{cnonce}:auth:{ha2}".encode()).hexdigest()
+        parts += ["qop=auth", "nc=00000001", f'cnonce="{cnonce}"']
+    else:
+        response = hashlib.md5(f"{ha1}:{nonce}:{ha2}".encode()).hexdigest()
+    parts.append(f'response="{response}"')
+    if params.get("opaque"):
+        parts.append(f'opaque="{params["opaque"]}"')
+    return "Digest " + ", ".join(parts)
+
+
+def _dav_open(cfg, method, path, body_file=None, body_len=None, extra=None):
+    if not cfg["url"]:
+        raise StorageError("WebDAV URL not configured")
+    url = cfg["url"] + "/" + urllib.parse.quote(path, safe="/")
+    auth = None
+    if cfg["username"]:
+        token = base64.b64encode(f"{cfg['username']}:{cfg['password']}".encode()).decode()
+        auth = "Basic " + token
+    for _attempt in range(8):
+        headers = dict(extra or {})
+        if auth:
+            headers["Authorization"] = auth
+        if body_len is not None:
+            headers["Content-Type"] = "application/octet-stream"
+        if body_file is not None:
+            body_file.seek(0)
+        try:
+            status, resp_headers, resp = _http_open(url, method, headers, body_file, body_len)
+        except StorageError:
+            raise
+        except (OSError, http.client.HTTPException) as e:
+            raise StorageError(f"WebDAV connection failed: {e}")
+        if status == 401 and cfg["username"]:
+            challenge = resp_headers.get("www-authenticate", "")
+            resp.read()
+            resp.close()
+            if challenge.lower().startswith("digest") and not (auth or "").startswith("Digest"):
+                uri = urllib.parse.urlsplit(url).path
+                auth = _dav_digest_header(cfg, method, uri, challenge)
+                continue
+            raise StorageError("WebDAV authentication failed")
+        if status in (301, 302, 307, 308) and resp_headers.get("location"):
+            location = urllib.parse.urljoin(url, resp_headers["location"])
+            resp.read()
+            resp.close()
+            if urllib.parse.urlsplit(location).netloc != urllib.parse.urlsplit(url).netloc:
+                auth = None
+            url = location
+            continue
+        return status, resp_headers, resp
+    raise StorageError("Too many WebDAV redirects/auth challenges")
+
+
+def _dav_check(status, resp, method):
+    if status == 404:
+        resp.close()
+        raise FileNotFoundError("webdav object not found")
+    if status >= 400:
+        raise StorageError(f"WebDAV {method} failed HTTP {status}: {_read_error_body(resp)}")
+
+
+def _dav_mkdirs(cfg, object_key):
+    parts = object_key.split("/")[:-1]
+    cur = ""
+    for part in parts:
+        cur = f"{cur}/{part}" if cur else part
+        try:
+            status, _h, resp = _dav_open(cfg, "MKCOL", cur)
+            resp.read()
+            resp.close()
+        except (StorageError, FileNotFoundError):
+            pass
+
+
+# ---- FTP / FTPS ----------------------------------------------------------- #
+def _ftp_cfg():
+    s = get_settings()
+    return {
+        "host": s["ftp_host"].strip(),
+        "port": setting_int("ftp_port", 21) or 21,
+        "username": s["ftp_username"].strip(),
+        "password": s["ftp_password"],
+        "prefix": s["ftp_prefix"].strip().strip("/"),
+        "tls": s["ftp_tls"] == "1",
+    }
+
+
+def _ftp_connect(cfg):
+    if not cfg["host"]:
+        raise StorageError("FTP host not configured")
+    try:
+        validate_outbound_host(cfg["host"], allow_private=allow_private_storage_endpoints())
+    except ValueError as exc:
+        raise StorageError(f"FTP host blocked ({exc})")
+    try:
+        ftp = ftplib.FTP_TLS(timeout=60) if cfg["tls"] else ftplib.FTP(timeout=60)
+        ftp.connect(cfg["host"], cfg["port"], timeout=60)
+        ftp.login(cfg["username"] or "anonymous", cfg["password"] or "anonymous@")
+        if cfg["tls"]:
+            ftp.prot_p()
+    except (OSError, ftplib.Error) as e:
+        raise StorageError(f"FTP connect/login failed: {e}")
+    return ftp
+
+
+def _ftp_mkdirs(ftp, prefix):
+    if not prefix:
+        return
+    cur = ""
+    for part in prefix.split("/"):
+        cur = f"{cur}/{part}" if cur else part
+        try:
+            ftp.mkd(cur)
+        except ftplib.Error:
+            pass
+
+
+# ---- SFTP ----------------------------------------------------------------- #
+def _sftp_cfg():
+    s = get_settings()
+    return {
+        "host": s["sftp_host"].strip(),
+        "port": setting_int("sftp_port", 22) or 22,
+        "username": s["sftp_username"].strip(),
+        "password": s["sftp_password"],
+        "prefix": s["sftp_prefix"].strip().strip("/"),
+    }
+
+
+def _sftp_connect(cfg):
+    if not cfg["host"] or not cfg["username"]:
+        raise StorageError("SFTP configuration incomplete (host / username)")
+    try:
+        validate_outbound_host(cfg["host"], allow_private=allow_private_storage_endpoints())
+    except ValueError as exc:
+        raise StorageError(f"SFTP host blocked ({exc})")
+    try:
+        import paramiko
+    except ImportError:
+        raise StorageError("paramiko is not installed on server")
+    transport = None
+    try:
+        transport = paramiko.Transport((cfg["host"], cfg["port"]))
+        transport.connect(username=cfg["username"], password=cfg["password"])
+        return transport, paramiko.SFTPClient.from_transport(transport)
+    except Exception as e:
+        if transport is not None:
+            transport.close()
+        raise StorageError(f"SFTP connect/login failed: {e}")
+
+
+def _sftp_mkdirs(sftp, prefix):
+    if not prefix:
+        return
+    cur = ""
+    for part in prefix.split("/"):
+        cur = f"{cur}/{part}" if cur else part
+        try:
+            sftp.stat(cur)
+        except OSError:
+            sftp.mkdir(cur)
+
+
+# ---- Dispatch ------------------------------------------------------------- #
+def storage_save(backend, code, tmp_path, suffix=""):
+    """Move/stream spooled tmp_path into the storage backend. Returns storage_key."""
+    size = os.path.getsize(tmp_path)
+    obj_name = make_object_name(code, suffix=suffix)
+    if backend == "local":
+        os.replace(tmp_path, _local_path(obj_name))
+        return obj_name
+    if backend == "s3":
+        cfg = s3_cfg()
+        key = _prefixed_key(cfg["prefix"], obj_name)
+        _s3_put_file(cfg, key, tmp_path, size)
+        return key
+    if backend == "webdav":
+        cfg = _dav_cfg()
+        key = _prefixed_key(cfg["prefix"], obj_name)
+        _dav_mkdirs(cfg, key)
+        with open(tmp_path, "rb") as fh:
+            status, _h, resp = _dav_open(cfg, "PUT", key, body_file=fh, body_len=size)
+        _dav_check(status, resp, "PUT")
+        resp.read()
+        resp.close()
+        return key
+    if backend == "ftp":
+        cfg = _ftp_cfg()
+        key = _prefixed_key(cfg["prefix"], obj_name)
+        ftp = _ftp_connect(cfg)
+        try:
+            _ftp_mkdirs(ftp, cfg["prefix"])
+            with open(tmp_path, "rb") as fh:
+                ftp.storbinary("STOR " + key, fh, blocksize=STREAM_CHUNK)
+        except (OSError, ftplib.Error) as e:
+            raise StorageError(f"FTP upload failed: {e}")
+        finally:
+            try:
+                ftp.quit()
+            except Exception:
+                ftp.close()
+        return key
+    if backend == "sftp":
+        cfg = _sftp_cfg()
+        key = _prefixed_key(cfg["prefix"], obj_name)
+        transport, sftp = _sftp_connect(cfg)
+        try:
+            _sftp_mkdirs(sftp, cfg["prefix"])
+            with open(tmp_path, "rb") as fh:
+                sftp.putfo(fh, key, file_size=size)
+        except OSError as e:
+            raise StorageError(f"SFTP upload failed: {e}")
+        finally:
+            sftp.close()
+            transport.close()
+        return key
+    raise StorageError("Unknown storage backend: " + backend)
+
+
+def _stream_from(resp, limit):
+    remaining = limit
+    try:
+        while remaining is None or remaining > 0:
+            want = STREAM_CHUNK if remaining is None else min(STREAM_CHUNK, remaining)
+            data = resp.read(want)
+            if not data:
+                break
+            if remaining is not None:
+                remaining -= len(data)
+            yield data
+    finally:
+        resp.close()
+
+
+def storage_stream(backend, key, start=0, end=None):
+    """Stream bytes [start, end] (inclusive; end=None -> EOF) from backend."""
+    limit = None if end is None else end - start + 1
+    if backend == "local":
+        path = _local_path(key)
+        if not os.path.exists(path):
+            raise FileNotFoundError("local blob missing")
+        fh = open(path, "rb")
+        fh.seek(start)
+        return _stream_from(fh, limit)
+    if backend == "s3":
+        cfg = s3_cfg()
+        extra = {}
+        if start or end is not None:
+            extra["Range"] = f"bytes={start}-{'' if end is None else end}"
+        status, _h, resp = s3_open(cfg, "GET", key, extra=extra or None)
+        s3_check(status, resp, "GET")
+        return _stream_from(resp, limit)
+    if backend == "webdav":
+        cfg = _dav_cfg()
+        extra = {}
+        if start or end is not None:
+            extra["Range"] = f"bytes={start}-{'' if end is None else end}"
+        status, _h, resp = _dav_open(cfg, "GET", key, extra=extra or None)
+        _dav_check(status, resp, "GET")
+        if start and status == 200:
+            to_skip = start
+            while to_skip > 0:
+                skipped = resp.read(min(STREAM_CHUNK, to_skip))
+                if not skipped:
+                    break
+                to_skip -= len(skipped)
+        return _stream_from(resp, limit)
+    if backend == "ftp":
+        cfg = _ftp_cfg()
+        ftp = _ftp_connect(cfg)
+        try:
+            ftp.voidcmd("TYPE I")
+            sock = ftp.transfercmd("RETR " + key, rest=start or None)
+        except ftplib.error_perm as e:
+            ftp.close()
+            if str(e).startswith("550"):
+                raise FileNotFoundError("ftp object not found")
+            raise StorageError(f"FTP read failed: {e}")
+        except (OSError, ftplib.Error) as e:
+            ftp.close()
+            raise StorageError(f"FTP read failed: {e}")
+
+        def gen():
+            remaining = limit
+            try:
+                while remaining is None or remaining > 0:
+                    want = STREAM_CHUNK if remaining is None else min(STREAM_CHUNK, remaining)
+                    data = sock.recv(want)
+                    if not data:
+                        break
+                    if remaining is not None:
+                        remaining -= len(data)
+                    yield data
+            finally:
+                sock.close()
+                try:
+                    ftp.voidresp()
+                    ftp.quit()
+                except Exception:
+                    ftp.close()
+
+        return gen()
+    if backend == "sftp":
+        cfg = _sftp_cfg()
+        transport, sftp = _sftp_connect(cfg)
+        try:
+            fh = sftp.open(key, "rb")
+        except OSError:
+            sftp.close()
+            transport.close()
+            raise FileNotFoundError("sftp object not found")
+        fh.seek(start)
+        fh.set_pipelined(True)
+
+        def gen():
+            try:
+                yield from _stream_from(fh, limit)
+            finally:
+                transport.close()
+
+        return gen()
+    raise StorageError("Unknown storage backend: " + backend)
+
+
+def storage_read(backend, key):
+    return b"".join(storage_stream(backend, key))
+
+
+def storage_delete(backend, key):
+    try:
+        if backend == "local":
+            os.remove(_local_path(key))
+        elif backend == "s3":
+            s3_small(s3_cfg(), "DELETE", key)
+        elif backend == "webdav":
+            status, _h, resp = _dav_open(_dav_cfg(), "DELETE", key)
+            resp.read()
+            resp.close()
+            if status >= 400 and status != 404:
+                raise StorageError(f"WebDAV DELETE HTTP {status}")
+        elif backend == "ftp":
+            ftp = _ftp_connect(_ftp_cfg())
+            try:
+                ftp.delete(key)
+            finally:
+                try:
+                    ftp.quit()
+                except Exception:
+                    ftp.close()
+        elif backend == "sftp":
+            transport, sftp = _sftp_connect(_sftp_cfg())
+            try:
+                sftp.remove(key)
+            finally:
+                sftp.close()
+                transport.close()
+    except (OSError, FileNotFoundError, StorageError, ftplib.Error):
+        pass
+
+
+def storage_test(backend):
+    """Write + read back + delete a tiny probe object. Returns (ok, code_or_detail)."""
+    probe_code = "probe" + secrets.token_hex(3)
+    tmp = os.path.join(paths.tmp_dir, probe_code + ".part")
+    payload = ("fcb-storage-test-" + probe_code).encode()
+    try:
+        with open(tmp, "wb") as fh:
+            fh.write(payload)
+        key = storage_save(backend, probe_code, tmp)
+        back = storage_read(backend, key)
+        storage_delete(backend, key)
+        if back != payload:
+            return False, "mismatch"
+        return True, "ok"
+    except FileNotFoundError:
+        return False, "not_found_after_write"
+    except StorageError as e:
+        return False, str(e)
+    except Exception as e:
+        return False, str(e)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass

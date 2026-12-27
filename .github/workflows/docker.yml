@@ -5,8 +5,10 @@ on:
     branches: [main]
     paths:
       - app.py
+      - fcb/**
       - static/**
       - Dockerfile
+      - VERSION
       - requirements.txt
       - .github/workflows/docker.yml
   workflow_dispatch:
@@ -40,4 +42,4 @@ jobs:
             ghcr.io/chenjay88/filecodebox:latest
             ghcr.io/chenjay88/wjkdg:latest
             52799chen/filecodebox:latest
-            ghcr.io/chenjay88/filecodebox:${{ github.sha }}
+            52799chen/filecodebox:${{ github.sha }}

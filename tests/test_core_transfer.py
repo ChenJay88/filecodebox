@@ -1,0 +1,254 @@
+# -*- coding: utf-8 -*-
+"""Core transfer tests: legacy v0-v2, non-S3 v3/v4 streaming E2EE, Range, max_downloads, burn, migration."""
+import io
+import os
+import sqlite3
+import time
+
+from werkzeug.security import generate_password_hash
+
+from fcb import create_app
+from fcb.cleanup import run_cleanup_once
+from fcb.config import paths
+from fcb.db import db
+
+
+def test_health_and_public_config(client):
+    r = client.get("/api/health")
+    assert r.status_code == 200 and r.get_json()["ok"] is True
+
+    cfg = client.get("/api/config").get_json()
+    assert cfg["uploads_enabled"] is True
+    assert cfg["p2p_enabled"] is True
+    assert cfg["collect_enabled"] is True
+    assert cfg["cli_enabled"] is True
+    assert cfg["mcp_enabled"] is True
+    assert 600 in cfg["expiry_options"]
+    assert 86400 in cfg["expiry_options"]
+
+    # PWA manifest and Service Worker served cleanly
+    assert client.get("/manifest.json").status_code == 200
+    sw = client.get("/sw.js")
+    assert sw.status_code == 200
+    assert sw.headers.get("Service-Worker-Allowed") == "/"
+
+
+def test_single_shot_upload_and_range_fetch(client):
+    payload = b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ" * 100
+    r = client.post(
+        "/api/upload",
+        data={
+            "blob": (io.BytesIO(payload), "cipher.bin"),
+            "kind": "file",
+            "expires_in": "3600",
+            "kdf": "2",
+        },
+        content_type="multipart/form-data",
+    )
+    assert r.status_code == 200
+    code = r.get_json()["code"]
+
+    info = client.get(f"/api/item/{code}").get_json()
+    assert info["size"] == len(payload)
+    assert info["encrypted"] is True
+    assert info["kdf"] == 2
+
+    # Partial HTTP 206 Range request
+    r2 = client.get(f"/api/fetch/{code}", headers={"Range": "bytes=10-29"})
+    assert r2.status_code == 206
+    assert r2.data == payload[10:30]
+    assert r2.headers["Content-Range"] == f"bytes 10-29/{len(payload)}"
+
+    # Full fetch
+    r3 = client.get(f"/api/fetch/{code}")
+    assert r3.status_code == 200
+    assert r3.data == payload
+
+
+def test_non_s3_v4_multifile_streaming_upload_and_range_download(client):
+    """Non-S3 backends (local/WebDAV/FTP/SFTP) use /api/upload/v3/* and /api/fetch/<code>/file/<idx>."""
+    file0_p0 = b"A" * 4096
+    file0_p1 = b"B" * 2048
+    file1_p0 = b"C" * 3000
+
+    init = client.post(
+        "/api/upload/v3/init",
+        json={
+            "expires_in": 3600,
+            "kdf": 2,
+            "crypto_ver": 4,
+            "sizes": [len(file0_p0) + len(file0_p1), len(file1_p0)],
+            "parts": [2, 1],
+        },
+    )
+    assert init.status_code == 200, init.get_json()
+    upload_id = init.get_json()["upload_id"]
+
+    for fi, pi, data in [(0, 0, file0_p0), (0, 1, file0_p1), (1, 0, file1_p0)]:
+        pr = client.post(
+            "/api/upload/v3/part",
+            data={
+                "upload_id": upload_id,
+                "file_index": str(fi),
+                "part_index": str(pi),
+                "chunk": (io.BytesIO(data), "part.bin"),
+            },
+            content_type="multipart/form-data",
+        )
+        assert pr.status_code == 200
+
+    done = client.post("/api/upload/v3/complete", json={"upload_id": upload_id})
+    assert done.status_code == 200, done.get_json()
+    code = done.get_json()["code"]
+
+    info = client.get(f"/api/item/{code}").get_json()
+    assert info["v3"] is True
+    assert info["crypto_ver"] == 4
+    assert info["file_count"] == 2
+    assert info["encrypted"] is True
+
+    # Non-S3 /urls returns tokenized per-file Range URLs!
+    urls_resp = client.get(f"/api/fetch/{code}/urls")
+    assert urls_resp.status_code == 200
+    uj = urls_resp.get_json()
+    assert uj["direct"] is True
+    assert uj["crypto_ver"] == 4
+    assert len(uj["urls"]) == 2
+    assert uj["urls"][0].startswith(f"/api/fetch/{code}/file/0?dl_token=")
+
+    # Invalid token rejected
+    assert client.get(f"/api/fetch/{code}/file/0?dl_token=forged").status_code == 403
+
+    # Valid Range fetch on file 0
+    r_part = client.get(uj["urls"][0], headers={"Range": "bytes=4090-4105"})
+    assert r_part.status_code == 206
+    assert r_part.data == (file0_p0 + file0_p1)[4090:4106]
+
+    # Full fetch on file 1
+    r_full = client.get(uj["urls"][1])
+    assert r_full.status_code == 200
+    assert r_full.data == file1_p0
+
+
+def test_max_downloads_and_burn_after_read(client):
+    payload = b"secret-ciphertext-bytes"
+    r = client.post(
+        "/api/upload",
+        data={
+            "blob": (io.BytesIO(payload), "c.bin"),
+            "kind": "text",
+            "expires_in": "3600",
+            "max_downloads": "2",
+            "kdf": "2",
+        },
+        content_type="multipart/form-data",
+    )
+    code = r.get_json()["code"]
+    assert client.get(f"/api/item/{code}").get_json()["remaining_downloads"] == 2
+
+    # 1st pickup
+    r1 = client.get(f"/api/fetch/{code}")
+    assert r1.status_code == 200 and r1.data == payload
+    assert client.get(f"/api/item/{code}").get_json()["remaining_downloads"] == 1
+
+    # 2nd pickup consumes final slot and destroys item after streaming completes
+    r2 = client.get(f"/api/fetch/{code}")
+    assert r2.status_code == 200 and r2.data == payload
+
+    # 3rd pickup must be gone
+    assert client.get(f"/api/item/{code}").status_code == 404
+    assert client.get(f"/api/fetch/{code}").status_code == 404
+
+
+def test_v4_burn_after_read_atomic_and_destroyed(client):
+    data = b"Z" * 1024
+    init = client.post(
+        "/api/upload/v3/init",
+        json={"expires_in": 3600, "burn": True, "sizes": [len(data)], "parts": [1]},
+    ).get_json()
+    client.post(
+        "/api/upload/v3/part",
+        data={
+            "upload_id": init["upload_id"],
+            "file_index": "0",
+            "part_index": "0",
+            "chunk": (io.BytesIO(data), "p.bin"),
+        },
+        content_type="multipart/form-data",
+    )
+    code = client.post("/api/upload/v3/complete", json={"upload_id": init["upload_id"]}).get_json()["code"]
+
+    # First /urls succeeds and marks burn=True
+    u1 = client.get(f"/api/fetch/{code}/urls")
+    assert u1.status_code == 200 and u1.get_json()["burn"] is True
+
+    # Second concurrent /urls fails with 404
+    assert client.get(f"/api/fetch/{code}/urls").status_code == 404
+
+    # First issued download URL still works before /burned
+    assert client.get(u1.get_json()["urls"][0]).data == data
+
+    # Client confirms completion -> physical blob & DB row deleted
+    assert client.post(f"/api/fetch/{code}/burned").status_code == 200
+    assert client.get(u1.get_json()["urls"][0]).status_code == 404
+
+
+def test_expired_item_and_cleanup_loop(client):
+    r = client.post(
+        "/api/upload",
+        data={"blob": (io.BytesIO(b"old"), "old.bin"), "kind": "text", "expires_in": "3600", "kdf": "2"},
+        content_type="multipart/form-data",
+    )
+    code = r.get_json()["code"]
+    with db() as conn:
+        row = conn.execute("SELECT storage_key FROM items WHERE code = ?", (code,)).fetchone()
+        blob_path = os.path.join(paths.blob_dir, os.path.basename(row["storage_key"]))
+        assert os.path.exists(blob_path)
+        conn.execute("UPDATE items SET expires = ? WHERE code = ?", (int(time.time()) - 10, code))
+
+    assert run_cleanup_once() is True
+    assert not os.path.exists(blob_path)
+    assert client.get(f"/api/item/{code}").status_code == 404
+
+
+def test_legacy_v1_database_upgrade_preserves_password_and_items(tmp_path):
+    """Upgrading from a v1.2.0 SQLite DB keeps existing admin password and old blobs intact."""
+    db_path = tmp_path / "items.db"
+    blob_dir = tmp_path / "blobs"
+    blob_dir.mkdir(parents=True, exist_ok=True)
+    (blob_dir / "ABC234.bin").write_bytes(b"legacy-v1-ciphertext")
+
+    conn = sqlite3.connect(str(db_path))
+    conn.execute(
+        """CREATE TABLE items (
+            code TEXT PRIMARY KEY, kind TEXT NOT NULL, size INTEGER NOT NULL,
+            created INTEGER NOT NULL, expires INTEGER NOT NULL, burn INTEGER NOT NULL DEFAULT 0,
+            downloads INTEGER NOT NULL DEFAULT 0, backend TEXT NOT NULL DEFAULT 'local',
+            storage_key TEXT, ip_hash TEXT, kdf INTEGER NOT NULL DEFAULT 2, files TEXT
+        )"""
+    )
+    conn.execute("CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    now = int(time.time())
+    conn.execute(
+        "INSERT INTO items VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("ABC234", "text", 20, now, now + 3600, 0, 0, "local", "ABC234.bin", "h", 2, None),
+    )
+    conn.execute(
+        "INSERT INTO settings VALUES ('admin_password_hash', ?)",
+        (generate_password_hash("LegacyAdmin999"),),
+    )
+    conn.commit()
+    conn.close()
+
+    upgraded = create_app(data_dir=str(tmp_path), start_cleanup=False)
+    c = upgraded.test_client()
+
+    # Existing password -> NOT needs_setup, login works seamlessly
+    me = c.get("/api/admin/me").get_json()
+    assert me["needs_setup"] is False
+    assert c.post("/api/admin/login", json={"password": "LegacyAdmin999"}).status_code == 200
+
+    # Old item still accessible with encrypted=True, crypto_ver=0
+    info = c.get("/api/item/ABC234").get_json()
+    assert info["encrypted"] is True and info["crypto_ver"] == 0 and info["kdf"] == 2
+    assert c.get("/api/fetch/ABC234").data == b"legacy-v1-ciphertext"

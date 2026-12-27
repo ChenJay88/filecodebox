@@ -1,29 +1,29 @@
 # 文件快递柜 · FileCodeBox
 
-浏览器端加密的文件与文字传输工具：寄件人上传文件或文字，得到一个 6 位取件码；
-取件人凭码取件，或打开取件链接直接下载。服务器只存密文。
+端到端加密的文件与文字快传工具（v2.0.0）：默认浏览器端加密、全后端流式大文件传输、WebRTC P2P 直传、反向收件箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
 
 线上实例：[wjkdg.com](https://wjkdg.com) / [filecodebox.com](https://filecodebox.com)
 
 <img src="static/favicon.svg" width="96" alt="文件快递柜图标">
 
-## 特性
+## 核心特性
 
-- **端到端加密**：内容在浏览器里用 AES-256-GCM（WebCrypto）加密后才上传，服务器拿到的只有密文
-- **取件码即钥匙**：加密密钥由取件码在浏览器里派生（新件使用内存型慢哈希 Argon2id，旧件的 PBKDF2 派生继续兼容），服务器不知道取件码就解不开；取件链接 `/#取件码` 打开即自动取件解密
-- **文件与文字**：单文件默认最大 1 GB（后台可调，最高 10 GB；多文件打包时按总和计同一上限）、一次最多 30 个文件（自动打包），文字粘贴即传
-- **有效期与阅后即焚**：1 小时 / 1 天 / 7 天 / 30 天到期自动清理，可选取走一次即销毁
-- **多存储后端**：本机磁盘 / S3 兼容对象存储（AWS S3、Cloudflare R2、MinIO、阿里云 OSS、腾讯云 COS，后台带服务商预设）/ WebDAV（Nextcloud、群晖、Alist，支持 Basic/Digest 认证）/ FTP·FTPS / SFTP；全部流式存取（S3 大文件走 multipart 分片上传，突破单次 PUT 5 GB 上限；下载支持 Range 并行），每件记录自己的后端，切换默认存储不影响旧件取件
-- **后台管理**：件数/容量/磁盘概览，单文件大小、总件数、单 IP 日上传数、文字字数等限制可调，存储配置与连接测试，文件列表与删除
-- **为长距离传输优化**：分片并行上传接口（4 MB 分片、多连接并发、单片重试）与 Range 并行下载
-- **零数据库服务依赖**：Python + Flask + SQLite，Docker 一条命令部署
-- **多语言界面**：简体中文 / 繁體中文 / English / 日本語 / 한국어，按浏览器语言自动匹配，右上角可手动切换并记住选择；移动端优先设计
+- **默认全量端到端加密（v4 AAD 流式）**：浏览器使用 WebCrypto `AES-256-GCM` 按 8 MiB 分片加密并绑定 `fcb-v4:{file}:{chunk}:{part|final}` AAD 防重排与截断；默认由 6 位去混淆取件码经 **Argon2id (WASM, 64 MiB)** 派生密钥，开启「高强度加密」后额外生成 12 位链接专属密钥（`#CODE.secret`），服务器仅存密文且不知文件名与 MIME；完整向后兼容旧版 v0/v1/v2/v3 存量件。
+- **全后端 GB 级流式直传与零内存解密落盘**：S3/R2 走浏览器直传；本机磁盘 / WebDAV / FTP·FTPS / SFTP 同样走 8 MiB 服务端分片流式加密（突破 500 MB 内存限制，单文件最高 10 GB、总计最高 30 GB）；下载通过自定义 Service Worker（`sw.js` 背压流式落盘，~32 MB 内存不 OOM）支持全部 5 种存储后端。
+- **灵活有效期与取件次数限制**：支持 10 分钟 / 1 小时 / 6 小时 / 1 天 / 7 天 / 30 天到期自动清理，支持自定义最大取件次数（1/3/5/10/50 次或无限次）及阅后即焚（1 次即毁）。
+- **WebRTC P2P 端到端直传**：双方同时在线时通过多 Worker 安全的 SSE 信令建立点对点连接，文件不经过服务器存储；NAT 受限时可一键切换加密存柜，接收方自动跳转取件。
+- **反向收件箱（Collect Box）**：适合老师收作业、团队收材料——投递者写隔离（不可见他人文件，支持限制后缀/份数/附言），箱主凭私有管理链接查看、封箱或一键服务端流式打包 ZIP 下载。
+- **CLI 终端快传 + MCP 2.0 + Webhook**：
+  - `curl -T file https://host/upload/file.zip?format=code` 一行命令快传，`curl https://host/raw/CODE` 直接拉取（自动拦截 E2EE 密文且不消耗次数）。
+  - Streamable HTTP `/mcp`（JSON-RPC `2025-03-26`）：提供 `share_text`、`share_file`、`share_parcel`、`pickup_code`（拒绝解密 E2EE）、`create_drop_slot`、`check_drop_slot`（支持长轮询等待人类投递）、`create_upload_ticket`（一次性流式 PUT 大文件票据）。
+  - Webhook 支持飞书 / 钉钉 / Bark / 通用 JSON + `X-FCB-Signature` HMAC-SHA256 签名，内置严格 SSRF/DNS 防护与禁重定向，仅推送元数据。
+- **深色模式 & PWA**：支持跟随系统 / 浅色 / 深色三态切换；安装 PWA 后可从手机系统相册/文件分享菜单直接寄件。
+- **公网防刷与生产级安全基线**：首次访问 `/admin` 向导初始化管理员密码（取消固定默认密码，保留 `data/reset-password.txt` 救援）、`TRUSTED_PROXIES` 反代头防伪造、出站 SSRF 防护、Cloudflare Turnstile 人机验证、单 IP 日次数与日流量限制、本机磁盘保底空间保护、多 Worker 清理文件锁、自适应 HTTPS Cookie。
+- **5 语种独立语言包**：简体中文 / 繁體中文 / English / 日本語 / 한국어，前后台全部由 `/static/i18n/*.json` 驱动。
 
 ## 快速开始
 
-完整图文步骤见 [安装与使用文档](docs/INSTALL.md)（部署、反代配置、后台设置、五种存储后端的填法、备份升级、常见问题）。
-
-方式一，Docker Compose（推荐，直接拉预构建镜像，amd64/arm64 都有）：
+方式一，Docker Compose（推荐，amd64/arm64 预构建镜像）：
 
 ```yaml
 services:
@@ -37,110 +37,64 @@ services:
       - ./data:/data
     environment:
       - TZ=Asia/Shanghai
+      # 若前面有 Nginx / Caddy 反代，请填入反代网段以正确识别真实 IP
+      # - TRUSTED_PROXIES=127.0.0.1,172.16.0.0/12
 ```
 
-保存为 `docker-compose.yml` 后执行 `docker compose up -d` 即可，不用下载源码。NAS 上把这段粘进 Docker 的 Compose 创建项目也能用。
+启动后访问：
+- 前台：`http://localhost:3003`
+- 后台：`http://localhost:3003/admin` — **首次访问直接通过初始化向导设置管理员密码**（老版本升级会自动保留原有密码与全部存量密文）。
 
-- 前台：http://localhost:3003
-- 后台：http://localhost:3003/admin — 默认密码 `admin123`，首次登录后必须修改才能进入后台
-
-方式二，纯 Python（不用 Docker，Python 3.10+）：
+方式二，纯 Python（Python 3.10+）：
 
 ```bash
 git clone https://github.com/ChenJay88/filecodebox.git
 cd filecodebox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:app
+DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 4 --threads 8 --timeout 300 app:app
 ```
 
-- 前台：http://localhost:8000（注意纯 Python 是 **8000** 端口，Docker Compose 对外才是 3003）
-- 后台：http://localhost:8000/admin — 默认密码同样是 `admin123`，首次登录强制修改
-- 临时试跑也可以 `DATA_DIR=./data python3 app.py`（同样监听 8000）；长期运行请用上面的 gunicorn，并用 systemd 等方式守护进程，详见安装文档
-
-生产环境建议在前面加一层 nginx/Caddy 反向代理并启用 HTTPS
-（WebCrypto 只在 HTTPS 或 localhost 下可用）。`client_max_body_size` 需不小于后台设置的文件上限。
-
-## 安全模型
-
-- 密钥派生（带版本号，存于每件的 `kdf` 字段）：v2 `Argon2id(code, salt="wjkdg.com:"+code, t=3, m=64MiB, p=1)`（argon2-browser，WASM）→ AES-256-GCM；v1 `PBKDF2-SHA256(..., 600000)` 仅用于打开旧件；IV 随机，密文格式为 `IV || ciphertext`
-- 取件码空间为 31 个字符的 6 位组合；慢速 KDF 让离线爆破成本很高，但取件码本质上就是密码，请勿公开传播
-- 旧版本（随机密钥放链接 `#CODE.key` 格式）的件仍可通过原链接取件，条目以 `kdf` 标志区分
-- 后台密码以哈希存储（Werkzeug），登录失败按真实 IP 限速；各存储后端的密钥只存服务器数据库，后台页面只显示是否已设置
-
-## 存储后端
-
-在后台「存储设置」里配置并测试连接，然后切换「新上传默认存储」即可。
-已存件的密文留在原后端，取件时按记录回源，不受切换影响。
-
-| 后端 | 适用 | 说明 |
-|---|---|---|
-| 本机磁盘 | 默认，零配置 | 存在数据目录 `blobs/`，有磁盘空闲保护 |
-| S3 兼容 | AWS S3 / Cloudflare R2 / MinIO / 阿里云 OSS / 腾讯云 COS | 后台有服务商预设；>64 MB 自动 multipart 分片上传 |
-| WebDAV | Nextcloud / 群晖 / Alist 等 | Basic 与 Digest 认证、重定向都支持 |
-| FTP / FTPS | 传统虚拟主机、NAS | 支持显式 TLS（AUTH TLS） |
-| SFTP | 任意 SSH 服务器 | 密码认证；首次连接自动接受主机密钥 |
-
-无论存到哪个后端，上传都先在本机临时目录拼装、取件时经本机流式转发
-（不占内存），所以本机临时空间要够放下最大的单件。存储密钥只存服务器
-数据库，后台只显示是否已设置，可单独清除。后续新增后端：在
-`storage_save / storage_stream / storage_delete` 分发里加分支即可。
-
-### Cloudflare R2 配置
-
-免费额度：10GB 存储 + 每月 100 万次写入 / 1000 万次读取，下载免费（开通需绑支付方式，免费额度内不扣费）。快递柜存的是密文，桶无需公开访问。
-
-1. Cloudflare 后台 → R2 → 创建桶（如 `wjkdg-storage`），保持私有。
-2. R2 → 管理 API 令牌 → 创建令牌，权限「对象读和写」，范围限定该桶。
-3. 快递柜后台 → 存储设置 → S3 兼容，选 Cloudflare R2 预设：Endpoint `https://<account_id>.r2.cloudflarestorage.com`，Region `auto`，Path-style 勾选，填桶名与密钥，测试连接后切换为默认存储。
-
-## 图标
-
-站点图标为手工绘制的 SVG（`static/favicon.svg`，快递柜柜格 + 锁孔），
-PNG/ICO 为生成产物，不入库。在本地生成：
+## 终端快传（CLI）示例
 
 ```bash
-pip install Pillow
-python tools/generate_icons.py
+# 上传文件并直接返回取件码（2 小时过期，最多取 3 次）
+code=$(curl -fsS -T ./archive.zip \
+  -H 'X-FCB-Expire-Style: hour' -H 'X-FCB-Expire-Value: 2' \
+  -H 'X-FCB-Max-Downloads: 3' \
+  'https://your-host/upload/archive.zip?format=code')
+
+# 直接下载原文
+curl -fsSLO "https://your-host/raw/$code"
 ```
+
+## MCP 2.0（AI Agent 接入）
+
+在支持 Streamable HTTP MCP 的客户端添加地址 `https://your-host/mcp`。如开启了 `mcp_require_token` 或关闭了公开上传，请在后台「安全与反代网络」生成 API Bearer 令牌并配置 `Authorization: Bearer <token>`。
 
 ## 目录结构
 
+```text
+app.py                  # Gunicorn / Flask 启动入口（兼容 app:app）
+fcb/
+  __init__.py           # 应用工厂、自适应 Secure Cookie、CSP 安全头
+  config.py             # 默认配置、路径与常量
+  db.py                 # SQLite WAL 连接与只增不删兼容迁移
+  security.py           # 可信代理 IP、SSRF/DNS 校验、限流、Turnstile、令牌鉴权
+  storage.py            # 本地 / S3(SigV4) / WebDAV / FTP·FTPS / SFTP 流式存储
+  webhooks.py           # 异步 Webhook 分发（飞书/钉钉/Bark/JSON + HMAC）
+  zip_stream.py         # 零依赖流式 ZIP 生成器
+  cleanup.py            # 跨平台多 Worker 文件锁定时清理
+  routes/               # public / admin / p2p / collect / cli / mcp 路由蓝图
+static/                 # 零构建前端（index/admin/app/features/sw/manifest + 5 语言包）
+tests/                  # pytest 全量自动化测试套件
 ```
-app.py                  # 全部后端（API、存储层、后台接口）
-static/index.html       # 前台（寄件/取件，含浏览器端加密）
-static/admin.html       # 后台管理页
-static/favicon.svg      # 图标源文件
-tools/generate_icons.py # 由 SVG 几何生成 PNG/ICO 图标
-Dockerfile / docker-compose.yml
-data/                   # 运行时数据（SQLite、密文、初始密码），不入库
-```
 
-## 更新日志
+## 更新与回滚
 
-### v1.2.0（2026-12-20）
-- 项目更名 FileCodeBox，发布 GHCR / Docker Hub 预构建镜像（amd64/arm64），Compose 粘贴即部署
-- 默认管理员密码 `admin123`，首次登录强制修改；忘记密码可用 `data/reset-password.txt` 重置
-- 防刷：Cloudflare Turnstile 人机验证（后台可选）、每 IP 每日流量上限、取件码防扫限流
-- S3 下载加速域名（R2 自定义域名走 CF 边缘，后台可选）
-- 上传/取件优化：并发调整、进度不回退、一键下载全部、微信内提前提示用浏览器
-- 后台补齐单个文件上限、文件数量等传输设置，前台同步生效
-
-## 打赏支持
-
-为爱发电，服务器和存储都是自费。如果这个工具帮到你，欢迎扫码打赏 ❤
-
-| 微信 | 支付宝 |
-|---|---|
-| ![微信打赏](https://ceoimg.com/i/2026/12/20/a1oajr.png) | ![支付宝打赏](https://ceoimg.com/i/2026/12/20/a1idvr.jpg) |
+- 使用 `./update.sh` 更新会自动打包备份 `data/` 并拉取最新代码。
+- 如需回滚至 v1.2.0 稳定基线，仓库已保留永久快照分支 `backup/v1.2.0` 与标签 `v1.2.0-backup`。
 
 ## License
 
 MIT
-
-## 更新
-
-```bash
-chmod +x update.sh  # 首次需给执行权限
-./update.sh         # 自动备份数据、拉新代码、重建容器
-```

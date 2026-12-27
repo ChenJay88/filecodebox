@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Pluggable streaming storage backends (local, S3 SigV4, WebDAV, FTP/FTPS, SFTP)."""
 import base64
+from contextvars import ContextVar
 import ftplib
 import hashlib
 import hmac
@@ -33,9 +34,10 @@ class StorageError(Exception):
     pass
 
 
-STREAM_CHUNK = 256 * 1024
+STREAM_CHUNK = 512 * 1024
 S3_MULTIPART_THRESHOLD = 64 * 1024 * 1024   # above this, use multipart upload
 S3_PART_SIZE = 16 * 1024 * 1024             # 10 GB max item -> <= 640 parts
+_storage_io_timeout = ContextVar("storage_io_timeout", default=None)
 
 
 def _local_path(key):
@@ -93,16 +95,17 @@ def _http_open(url, method, headers, body_file=None, body_len=None, timeout=300)
         raise StorageError(f"Outbound endpoint blocked ({exc})")
     parts = urllib.parse.urlsplit(url)
     port = parts.port or (443 if parts.scheme == "https" else 80)
+    eff_timeout = _storage_io_timeout.get() or timeout
     if parts.scheme == "https":
         if pinned_ip:
-            conn = _PinnedHTTPSConnection(pinned_ip, port, parts.hostname, timeout=timeout)
+            conn = _PinnedHTTPSConnection(pinned_ip, port, parts.hostname, timeout=eff_timeout)
         else:
-            conn = http.client.HTTPSConnection(parts.netloc, timeout=timeout)
+            conn = http.client.HTTPSConnection(parts.netloc, timeout=eff_timeout)
     elif parts.scheme == "http":
         if pinned_ip:
-            conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=timeout)
+            conn = http.client.HTTPConnection(pinned_ip, port=port, timeout=eff_timeout)
         else:
-            conn = http.client.HTTPConnection(parts.netloc, timeout=timeout)
+            conn = http.client.HTTPConnection(parts.netloc, timeout=eff_timeout)
     else:
         raise StorageError("Unsupported URL scheme: " + (parts.scheme or "(empty)"))
     path = parts.path or "/"
@@ -1413,6 +1416,7 @@ def storage_test(backend, overrides=None):
     probe_code = "probe" + secrets.token_hex(3)
     tmp = os.path.join(paths.tmp_dir, probe_code + ".part")
     payload = ("fcb-storage-test-" + probe_code).encode()
+    io_tok = _storage_io_timeout.set(5)
     try:
         with open(tmp, "wb") as fh:
             fh.write(payload)
@@ -1432,6 +1436,7 @@ def storage_test(backend, overrides=None):
     except Exception as e:
         return False, str(e)
     finally:
+        _storage_io_timeout.reset(io_tok)
         if os.path.exists(tmp):
             try:
                 os.remove(tmp)

@@ -14,7 +14,7 @@ def _load_app_version():
                 return ver
     except OSError:
         pass
-    return "2.2.1"
+    return "2.2.2"
 
 
 APP_VERSION = _load_app_version()
@@ -91,7 +91,7 @@ DEFAULT_SETTINGS = {
     "sftp_host_key": "",
     # Features & integrations
     "p2p_enabled": "1",
-    "p2p_ice_servers": "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478",
+    "p2p_ice_servers": "stun:stun.miwifi.com:3478,stun:stun.qq.com:3478,stun:stun.cloudflare.com:3478",
     "collect_enabled": "1",
     "cli_enabled": "0",  # plaintext, no Turnstile: opt-in only
     "mcp_enabled": "1",

@@ -20,4 +20,4 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
 # default 12 streams/process, each ended after FCB_SSE_MAX_STREAM_SECONDS,
 # default 240s < --timeout 300) can never starve uploads/pickup/healthcheck.
 # If you lower --threads, lower FCB_SSE_MAX_GLOBAL to stay below it.
-CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "2", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "5", "--max-requests", "2000", "--max-requests-jitter", "200", "--worker-tmp-dir", "/dev/shm", "--access-logfile", "-", "--error-logfile", "-", "app:app"]
+CMD ["gunicorn", "-b", "0.0.0.0:8000", "-w", "2", "--threads", "16", "--timeout", "300", "--graceful-timeout", "60", "--keep-alive", "30", "--max-requests", "2000", "--max-requests-jitter", "200", "--worker-tmp-dir", "/dev/shm", "--access-logfile", "-", "--error-logfile", "-", "app:app"]

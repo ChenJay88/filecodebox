@@ -63,7 +63,7 @@ def load_or_create_secret_key():
             fcntl = None
         try:
             os.fchmod(fd, 0o600)
-        except OSError:
+        except (AttributeError, OSError):
             pass
         os.lseek(fd, 0, os.SEEK_SET)
         existing = os.read(fd, 4096).decode("utf-8", "replace").strip()

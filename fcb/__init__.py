@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Flask application factory for FileCodeBox."""
+import gzip
 import json
 import logging
 import os
@@ -175,6 +176,8 @@ def create_app(data_dir=None, start_cleanup=True):
             return jsonify({"error": "internal_error"}), 500
         return err
 
+    _gzip_cache = {}
+
     @app.after_request
     def security_headers(resp):
         resp.headers["X-Content-Type-Options"] = "nosniff"
@@ -220,6 +223,50 @@ def create_app(data_dir=None, start_cleanup=True):
                 if nxt:
                     body["upload_ticket"] = nxt
                     resp.set_data(json.dumps(body))
+
+        # Gzip compress compressible text/JS/CSS/JSON/HTML/SVG responses (512B..2MiB)
+        # including Flask static files (direct_passthrough=True) so direct-origin
+        # China visitors get ~70-75% smaller first-load payloads.
+        if (
+            resp.status_code == 200
+            and "Range" not in request.headers
+            and "Content-Encoding" not in resp.headers
+            and "gzip" in (request.headers.get("Accept-Encoding") or "").lower()
+            and (resp.mimetype or "").startswith(
+                ("text/", "application/javascript", "application/json", "application/manifest+json", "image/svg+xml")
+            )
+            and resp.mimetype != "text/event-stream"
+        ):
+            cl = resp.content_length
+            can_read = (not resp.direct_passthrough) or (cl is not None and 512 <= cl <= 2 * 1024 * 1024)
+            if can_read:
+                raw_etag = resp.headers.get("ETag")
+                cache_key = (request.path, raw_etag) if (raw_etag and resp.direct_passthrough) else None
+                compressed = _gzip_cache.get(cache_key) if cache_key else None
+                if compressed is None:
+                    if resp.direct_passthrough:
+                        resp.direct_passthrough = False
+                    data = resp.get_data()
+                    if 512 <= len(data) <= 2 * 1024 * 1024:
+                        gz = gzip.compress(data, compresslevel=6)
+                        if len(gz) < len(data):
+                            compressed = gz
+                            if cache_key:
+                                if len(_gzip_cache) >= 64:
+                                    _gzip_cache.clear()
+                                _gzip_cache[cache_key] = compressed
+                if compressed is not None:
+                    if resp.direct_passthrough:
+                        resp.direct_passthrough = False
+                    resp.set_data(compressed)
+                    resp.headers["Content-Encoding"] = "gzip"
+                    resp.headers["Content-Length"] = str(len(compressed))
+                    resp.headers.pop("Accept-Ranges", None)
+                    if raw_etag:
+                        resp.headers["ETag"] = (
+                            raw_etag[:-1] + '-gzip"' if raw_etag.endswith('"') else raw_etag + "-gzip"
+                        )
+                    resp.vary.add("Accept-Encoding")
         return resp
 
     if start_cleanup:

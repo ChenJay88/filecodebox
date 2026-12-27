@@ -282,7 +282,7 @@
       pc = new RTCPeerConnection({ iceServers: normalizeIceServers(iceServers) });
       dc = pc.createDataChannel("fcb-files", { ordered: true });
       dc.binaryType = "arraybuffer";
-      dc.bufferedAmountLowThreshold = 256 * 1024;
+      dc.bufferedAmountLowThreshold = 1024 * 1024;
       // Register state before the ticket exchange so a failure can close
       // the room server-side and the user can simply create a new one.
       p2pState = { role: "sender", code, token, pc, dc, es: null };
@@ -337,14 +337,15 @@
       msg.className = "msg ok"; msg.textContent = t("p2p_sending", { pct: 0 });
       $("p2pSendProgWrap").style.display = "block";
       const totalBytes = Math.max(1, p2pFiles.reduce((a, f) => a + f.size, 0));
-      let sentTotal = 0;
+      let sentTotal = 0, lastPaint = 0;
+      const speed = F.makeSpeedMeter ? F.makeSpeedMeter() : () => 0;
       try {
         for (let fi = 0; fi < p2pFiles.length; fi++) {
           const f = p2pFiles[fi];
           dc.send(JSON.stringify({ t: "file-start", i: fi, name: f.name, size: f.size, type: f.type || "application/octet-stream" }));
           for (let off = 0; off < f.size; off += P2P_CHUNK) {
             if (dc.readyState !== "open") throw new Error("channel closed");
-            while (dc.bufferedAmount > 1024 * 1024) {
+            while (dc.bufferedAmount > 4 * 1024 * 1024) {
               if (dc.readyState !== "open") throw new Error("channel closed");
               await waitForBufferDrain();
             }
@@ -352,9 +353,15 @@
             if (dc.readyState !== "open") throw new Error("channel closed");
             dc.send(buf);
             sentTotal += buf.byteLength;
-            const pct = Math.min(100, Math.round(sentTotal / totalBytes * 100));
-            $("p2pSendProgBar").style.width = pct + "%";
-            msg.textContent = t("p2p_sending", { pct });
+            const now = Date.now();
+            if (now - lastPaint >= 120 || sentTotal >= totalBytes) {
+              lastPaint = now;
+              const pct = Math.min(100, Math.round(sentTotal / totalBytes * 100));
+              const bps = speed(sentTotal);
+              const spd = bps > 0 && F.fmtSpeed ? " · " + F.fmtSpeed(bps) : "";
+              $("p2pSendProgBar").style.width = pct + "%";
+              msg.textContent = t("p2p_sending", { pct }) + spd;
+            }
           }
           dc.send(JSON.stringify({ t: "file-end", i: fi }));
         }
@@ -584,6 +591,8 @@
       $("p2pRecvProgWrap").style.display = "block";
       msg.className = "msg ok"; msg.textContent = t("p2p_receiving", { pct: 0 });
       let recvChain = Promise.resolve();
+      let lastRecvPaint = 0;
+      const recvSpeed = F.makeSpeedMeter ? F.makeSpeedMeter() : () => 0;
 
       function sizeError() {
         const e = new Error("p2p size mismatch"); e.p2pSize = true; return e;
@@ -635,9 +644,15 @@
           }
           if (curSwSink) await curSwSink.write(u8);
           else curParts.push(u8);
-          const pct = grandTotal ? Math.min(100, Math.round(recvTotal / grandTotal * 100)) : 100;
-          $("p2pRecvProgBar").style.width = pct + "%";
-          msg.textContent = t("p2p_receiving", { pct });
+          const now = Date.now();
+          if (now - lastRecvPaint >= 120 || recvTotal >= grandTotal) {
+            lastRecvPaint = now;
+            const pct = grandTotal ? Math.min(100, Math.round(recvTotal / grandTotal * 100)) : 100;
+            const bps = recvSpeed(recvTotal);
+            const spd = bps > 0 && F.fmtSpeed ? " · " + F.fmtSpeed(bps) : "";
+            $("p2pRecvProgBar").style.width = pct + "%";
+            msg.textContent = t("p2p_receiving", { pct }) + spd;
+          }
         }
       }
 

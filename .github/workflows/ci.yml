@@ -26,5 +26,6 @@ jobs:
           node --check static/qr.js
           node --check static/app.js
           node --check static/features.js
+          node --check static/inbox.js
           node --check static/admin.js
           node --check static/sw.js

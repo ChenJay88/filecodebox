@@ -114,27 +114,35 @@ async function ibUploadDirect(code, file, header, fileKey, init, onProgress) {
   const ctSize = ibCtSize(file, header);
   const loaded = new Array(n).fill(0);
   const etags = new Array(n).fill("");
+  const speed = makeSpeedMeter();
+  const report = () => {
+    const sum = loaded.reduce((a, b) => a + b, 0);
+    onProgress(Math.min(1, sum / ctSize), speed(sum));
+  };
   let next = 0, aborted = false;
   async function worker() {
     while (!aborted) {
       const i = next++; if (i >= n) return;
+      let body;
+      try {
+        const plain = await v3PlainChunk(file, header, i);
+        const ct = new Uint8Array(await crypto.subtle.encrypt(
+          { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, plain));
+        if (i === 0) { body = new Uint8Array(12 + ct.length); body.set(baseIv); body.set(ct, 12); }
+        else body = ct;
+      } catch (err) { aborted = true; throw err; }
+      const blob = new Blob([body]);
       let ok = false, lastErr = null;
-      for (let tt = 0; tt < 4 && !ok && !aborted; tt++) {
+      for (let tt = 0; tt < 5 && !ok && !aborted; tt++) {
         try {
-          const plain = await v3PlainChunk(file, header, i);
-          const ct = new Uint8Array(await crypto.subtle.encrypt(
-            { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, plain));
-          let body;
-          if (i === 0) { body = new Uint8Array(12 + ct.length); body.set(baseIv); body.set(ct, 12); }
-          else body = ct;
           const url = init.multipart ? init.urls[i] : init.url;
-          etags[i] = await putDirect(url, new Blob([body]),
-            sent => { loaded[i] = Math.min(sent, body.length); onProgress(loaded.reduce((a, b) => a + b, 0) / ctSize); },
+          etags[i] = await putDirect(url, blob,
+            sent => { loaded[i] = Math.min(sent, body.length); report(); },
             init.multipart ? undefined : init.cache_control);
-          loaded[i] = body.length; ok = true;
+          loaded[i] = body.length; report(); ok = true;
         } catch (err) {
-          lastErr = err; loaded[i] = 0;
-          if (!aborted) await new Promise(r => setTimeout(r, 800 * (tt + 1)));
+          lastErr = err; loaded[i] = 0; report();
+          if (!aborted) await new Promise(r => setTimeout(r, jitterBackoff(tt)));
         }
       }
       if (!ok) { aborted = true; throw lastErr || new Error("part failed"); }
@@ -174,17 +182,31 @@ async function ibUploadSpool(code, file, header, fileKey, cryptoFields, onProgre
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/inbox/" + code + "/submit");
+    xhr.timeout = 180000;
     // H3: headers mirror the form fields for pre-parse validation.
     const ah = authHeaders(auth);
     Object.keys(ah).forEach(k => xhr.setRequestHeader(k, ah[k]));
-    xhr.upload.onprogress = e => { if (e.lengthComputable) onProgress(0.5 + 0.5 * e.loaded / e.total); };
+    const speed = makeSpeedMeter();
+    let stallTimer = null;
+    const armStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => { try { xhr.abort(); } catch (_) {} reject(new Error("upload stalled")); }, STALL_MS);
+    };
+    const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
+    armStall();
+    xhr.upload.onprogress = e => {
+      armStall();
+      if (e.lengthComputable) onProgress(0.5 + 0.5 * e.loaded / e.total, speed(e.loaded));
+    };
     xhr.onload = () => {
+      clearStall();
       let j = null; try { j = JSON.parse(xhr.responseText); } catch (_) {}
       if (j && j.upload_ticket) window._uploadTicket = j.upload_ticket;
       if (xhr.status === 200) resolve(j);
       else { const e = new Error("spool HTTP " + xhr.status); e.res = { status: xhr.status, json: j }; reject(e); }
     };
-    xhr.onerror = () => reject(new Error("network"));
+    xhr.onerror = () => { clearStall(); reject(new Error("network")); };
+    xhr.ontimeout = () => { clearStall(); reject(new Error("timeout")); };
     xhr.send(fd);
   });
 }
@@ -201,7 +223,11 @@ async function ibSubmit(code, info) {
   const btn = $("ibBtnSubmit"); btn.disabled = true;
   const prog = $("ibProgWrap"), bar = $("ibProgBar");
   prog.style.display = "block"; bar.style.width = "0%";
-  const onProgress = f => { bar.style.width = Math.round(Math.min(1, f) * 100) + "%"; };
+  const onProgress = (f, bps) => {
+    const pct = Math.round(Math.min(1, f) * 100);
+    bar.style.width = pct + "%";
+    if (bps > 0) { msg.className = "msg"; msg.textContent = t("uploading", { pct }) + " · " + fmtSpeed(bps); }
+  };
   try {
     const header = ibHeaderBytes(ibSubmitFile, from);
     const { fileKey, cryptoFields } = await ibEncryptBundle(ibSubmitFile, from, info.pubkey);
@@ -270,7 +296,11 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
       { headers: { "X-Inbox-Token": token } });
     const j = await r.json().catch(() => null);
     if (r.status !== 200) throw new Error(ibErrText(j, r.status));
-    const onProgress = frac => { btn.textContent = Math.round(frac * 100) + "%"; };
+    const onProgress = (frac, bps) => {
+      const pct = Math.round(frac * 100);
+      btn.textContent = pct + "%";
+      if (bps > 0) { const mEl = $("ibManageMsg"); mEl.className = "msg"; mEl.textContent = t("fetching", { pct }) + " · " + fmtSpeed(bps); }
+    };
     if (j.direct) {
       const peek = await v3PeekFile(j.url, j.fallback_url || null, f.size, fileKey);
       // Authenticated meta.size must match the decrypted size: inbox

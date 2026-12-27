@@ -226,3 +226,27 @@ def test_i18n_packs_complete_and_zero_hardcoded_chinese_in_ui():
             if any(ok in line for ok in ("简体中文", "繁體中文", "日本語", "한국어", 'join("、")')):
                 continue
             assert not re.search(r"[\u4e00-\u9fff]", line), f"Hardcoded Chinese in {rel}:{idx}: {line.strip()}"
+
+
+def test_gzip_compression_and_china_stun_defaults(client):
+    import gzip as _gzip
+    from fcb.config import DEFAULT_SETTINGS
+
+    # Default STUN list must prioritize China-accessible servers ahead of/instead of blocked Google STUN
+    ice = DEFAULT_SETTINGS["p2p_ice_servers"]
+    assert "stun.miwifi.com" in ice and "stun.qq.com" in ice and "stun.cloudflare.com" in ice
+    assert "stun.l.google.com" not in ice
+
+    # Static JS must be gzip-compressed with Vary + distinct ETag and >55% size reduction
+    raw = client.get("/static/app.js?v=27")
+    gz = client.get("/static/app.js?v=27", headers={"Accept-Encoding": "gzip"})
+    assert raw.status_code == 200 and gz.status_code == 200
+    assert gz.headers.get("Content-Encoding") == "gzip"
+    assert "Accept-Encoding" in (gz.headers.get("Vary") or "")
+    assert gz.headers.get("ETag", "").endswith('-gzip"')
+    assert len(gz.data) < len(raw.data) * 0.45
+    assert _gzip.decompress(gz.data) == raw.data
+
+    # Range requests must NOT be gzip-compressed
+    rng = client.get("/static/app.js?v=27", headers={"Accept-Encoding": "gzip", "Range": "bytes=0-99"})
+    assert "Content-Encoding" not in rng.headers

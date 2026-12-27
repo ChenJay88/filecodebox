@@ -1,6 +1,6 @@
 "use strict";
 const $ = id => document.getElementById(id);
-const I18N_VER = "26";
+const I18N_VER = "27";
 const SUPPORTED_LANGS = ["zh-CN", "zh-TW", "en", "ja", "ko"];
 const MAX_FILE = 30 * 1024 * 1024 * 1024;
 let maxFileBytes = MAX_FILE, maxTextChars = 200000, maxSingleBytes = 10 * 1024 * 1024 * 1024, maxFiles = 30;
@@ -436,7 +436,29 @@ function setupTurnstile(siteKey, appearance) {
 }
 
 /* ---------- JSON / XHR upload primitives ---------- */
-const CHUNK_SIZE = 4 * 1024 * 1024, UP_PARALLEL = 4;
+const CHUNK_SIZE = 4 * 1024 * 1024, UP_PARALLEL = 6, STALL_MS = 20000;
+function jitterBackoff(attempt) {
+  const base = Math.min(4000, 300 * Math.pow(2, attempt));
+  return Math.round(base * (0.7 + Math.random() * 0.6));
+}
+function fmtSpeed(bps) {
+  if (!bps || !isFinite(bps) || bps <= 0) return "";
+  if (bps < 1024 * 1024) return Math.round(bps / 1024) + " KB/s";
+  return (bps / 1048576).toFixed(bps >= 104857600 ? 0 : 1) + " MB/s";
+}
+function makeSpeedMeter() {
+  let lastT = performance.now(), lastB = 0, ema = 0;
+  return function sample(bytes) {
+    const now = performance.now();
+    const dt = (now - lastT) / 1000;
+    if (dt >= 0.25 && bytes >= lastB) {
+      const inst = (bytes - lastB) / dt;
+      ema = ema > 0 ? ema * 0.65 + inst * 0.35 : inst;
+      lastT = now; lastB = bytes;
+    }
+    return ema;
+  };
+}
 
 function postJSON(url, obj) {
   return fetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(obj) })
@@ -461,9 +483,18 @@ function sendPart(uploadId, index, slice, onPartProgress) {
     fd.append("chunk", slice, "part.bin");
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload/part");
-    xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
-    xhr.onload = () => xhr.status === 200 ? resolve() : reject(new Error("part HTTP " + xhr.status));
-    xhr.onerror = () => reject(new Error("part network error"));
+    xhr.timeout = 180000;
+    let stallTimer = null;
+    const armStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => { try { xhr.abort(); } catch (_) {} reject(new Error("part stalled")); }, STALL_MS);
+    };
+    const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
+    armStall();
+    xhr.upload.onprogress = e => { armStall(); if (e.lengthComputable) onPartProgress(e.loaded); };
+    xhr.onload = () => { clearStall(); xhr.status === 200 ? resolve() : reject(new Error("part HTTP " + xhr.status)); };
+    xhr.onerror = () => { clearStall(); reject(new Error("part network error")); };
+    xhr.ontimeout = () => { clearStall(); reject(new Error("part timeout")); };
     xhr.send(fd);
   });
 }
@@ -477,10 +508,17 @@ function sendV3Part(uploadId, fileIndex, partIndex, slice, onPartProgress) {
     const xhr = new XMLHttpRequest();
     xhr.open("POST", "/api/upload/v3/part");
     xhr.timeout = 180000;
-    xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
-    xhr.onload = () => xhr.status === 200 ? resolve() : reject(new Error("v3 part HTTP " + xhr.status));
-    xhr.onerror = () => reject(new Error("v3 part network error"));
-    xhr.ontimeout = () => reject(new Error("v3 part timeout"));
+    let stallTimer = null;
+    const armStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => { try { xhr.abort(); } catch (_) {} reject(new Error("v3 part stalled")); }, STALL_MS);
+    };
+    const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
+    armStall();
+    xhr.upload.onprogress = e => { armStall(); if (e.lengthComputable) onPartProgress(e.loaded); };
+    xhr.onload = () => { clearStall(); xhr.status === 200 ? resolve() : reject(new Error("v3 part HTTP " + xhr.status)); };
+    xhr.onerror = () => { clearStall(); reject(new Error("v3 part network error")); };
+    xhr.ontimeout = () => { clearStall(); reject(new Error("v3 part timeout")); };
     xhr.send(fd);
   });
 }
@@ -491,14 +529,22 @@ function putDirect(url, slice, onPartProgress, cacheControl) {
     // Signed into the presigned URL for burn/text/inbox objects; the
     // header must match exactly or storage rejects the PUT.
     if (cacheControl) xhr.setRequestHeader("Cache-Control", cacheControl);
-    xhr.upload.onprogress = e => { if (e.lengthComputable) onPartProgress(e.loaded); };
+    let stallTimer = null;
+    const armStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => { try { xhr.abort(); } catch (_) {} reject(new Error("direct PUT stalled")); }, STALL_MS);
+    };
+    const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
+    armStall();
+    xhr.upload.onprogress = e => { armStall(); if (e.lengthComputable) onPartProgress(e.loaded); };
     xhr.onload = () => {
+      clearStall();
       if (xhr.status >= 200 && xhr.status < 300) {
         resolve(xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "");
       } else reject(new Error("direct PUT HTTP " + xhr.status));
     };
-    xhr.onerror = () => reject(new Error("direct PUT network/CORS error"));
-    xhr.ontimeout = () => reject(new Error("direct PUT timeout"));
+    xhr.onerror = () => { clearStall(); reject(new Error("direct PUT network/CORS error")); };
+    xhr.ontimeout = () => { clearStall(); reject(new Error("direct PUT timeout")); };
     xhr.send(slice);
   });
 }
@@ -540,7 +586,11 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
       }
       const urls = init.json.urls, partSize = init.json.part_size, n = urls.length;
       const loaded = new Array(n).fill(0), etags = new Array(n).fill("");
-      const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / total));
+      const speed = makeSpeedMeter();
+      const report = () => {
+        const sum = loaded.reduce((a, b) => a + b, 0);
+        onProgress(Math.min(1, sum / total), speed(sum));
+      };
       let next = 0, aborted = false;
       async function worker() {
         while (!aborted) {
@@ -548,11 +598,14 @@ async function directOrChunkedUpload(blobBytes, kind, code, onProgress) {
           const start = i * partSize;
           const slice = new Blob([blobBytes.subarray(start, Math.min(total, start + partSize))], { type: "application/octet-stream" });
           let ok = false, lastErr = null;
-          for (let tt = 0; tt < 3 && !ok && !aborted; tt++) {
+          for (let tt = 0; tt < 5 && !ok && !aborted; tt++) {
             try {
               etags[i] = await putDirect(urls[i], slice, bytes => { loaded[i] = Math.min(bytes, slice.size); report(); });
               loaded[i] = slice.size; report(); ok = true;
-            } catch (err) { lastErr = err; loaded[i] = 0; report(); }
+            } catch (err) {
+              lastErr = err; loaded[i] = 0; report();
+              if (!aborted) await new Promise(r => setTimeout(r, jitterBackoff(tt)));
+            }
           }
           if (!ok) { aborted = true; throw lastErr || new Error("direct part failed"); }
         }
@@ -585,7 +638,11 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
   if (init.status !== 200) { const e = new Error("init failed"); e.res = init; throw e; }
   const uploadId = init.json.upload_id;
   const loaded = new Array(chunks).fill(0);
-  const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / total));
+  const speed = makeSpeedMeter();
+  const report = () => {
+    const sum = loaded.reduce((a, b) => a + b, 0);
+    onProgress(Math.min(1, sum / total), speed(sum));
+  };
   let next = 0, aborted = false;
   async function worker() {
     while (!aborted) {
@@ -593,11 +650,14 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
       const start = i * CHUNK_SIZE;
       const slice = new Blob([blobBytes.subarray(start, Math.min(total, start + CHUNK_SIZE))], { type: "application/octet-stream" });
       let ok = false, lastErr = null;
-      for (let tt = 0; tt < 3 && !ok && !aborted; tt++) {
+      for (let tt = 0; tt < 5 && !ok && !aborted; tt++) {
         try {
           await sendPart(uploadId, i, slice, n => { loaded[i] = Math.min(n, slice.size); report(); });
           loaded[i] = slice.size; report(); ok = true;
-        } catch (err) { lastErr = err; loaded[i] = 0; report(); }
+        } catch (err) {
+          lastErr = err; loaded[i] = 0; report();
+          if (!aborted) await new Promise(r => setTimeout(r, jitterBackoff(tt)));
+        }
       }
       if (!ok) {
         aborted = true;
@@ -614,7 +674,7 @@ async function chunkedUpload(blobBytes, kind, code, onProgress) {
 }
 
 /* ---------- v4 chunk-encrypted streaming (AAD-authenticated, S3 direct + universal server v3!) ---------- */
-const V3_CHUNK = 8 * 1024 * 1024, V3_PARALLEL = 4;
+const V3_CHUNK = 8 * 1024 * 1024, V3_PARALLEL = 6;
 function v3PlainSize(f) {
   const header = TEXT_ENC.encode(JSON.stringify({ name: f.name, type: f.type || "application/octet-stream" }));
   return { header, total: 4 + header.length + f.size };
@@ -684,33 +744,40 @@ async function v4DirectUpload(files, code, key, onProgress) {
   });
   const loaded = new Array(tasks.length).fill(0);
   const etags = init.json.files.map(() => []);
-  const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / totalCt));
+  const speed = makeSpeedMeter();
+  const report = () => {
+    const sum = loaded.reduce((a, b) => a + b, 0);
+    onProgress(Math.min(1, sum / totalCt), speed(sum));
+  };
   let next = 0, aborted = false;
   async function worker() {
     while (!aborted) {
       const ti = next++; if (ti >= tasks.length) return;
       const tk = tasks[ti];
       const info = init.json.files[tk.fi];
+      let body;
+      try {
+        const plain = await v3PlainChunk(tk.f, tk.header, tk.i);
+        const ct = new Uint8Array(await crypto.subtle.encrypt(
+          gcmParams(tk.baseIv, tk.fi, tk.i, tk.i === tk.n - 1, 4), key, plain
+        ));
+        if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
+        else body = ct;
+      } catch (err) { aborted = true; throw err; }
+      const blob = new Blob([body]);
       let ok = false, lastErr = null;
-      for (let tt = 0; tt < 4 && !ok && !aborted; tt++) {
+      for (let tt = 0; tt < 5 && !ok && !aborted; tt++) {
         try {
-          const plain = await v3PlainChunk(tk.f, tk.header, tk.i);
-          const ct = new Uint8Array(await crypto.subtle.encrypt(
-            gcmParams(tk.baseIv, tk.fi, tk.i, tk.i === tk.n - 1, 4), key, plain
-          ));
-          let body;
-          if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
-          else body = ct;
           if (!info.multipart) {
-            await putDirect(info.url, new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); }, info.cache_control);
+            await putDirect(info.url, blob, n => { loaded[ti] = Math.min(n, body.length); report(); }, info.cache_control);
           } else {
-            etags[tk.fi][tk.i] = await putDirect(info.urls[tk.i], new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
+            etags[tk.fi][tk.i] = await putDirect(info.urls[tk.i], blob, n => { loaded[ti] = Math.min(n, body.length); report(); });
           }
           loaded[ti] = body.length; report(); ok = true;
         } catch (err) {
           if (err && err.userMsg) { aborted = true; throw err; }
           lastErr = err; loaded[ti] = 0; report();
-          if (!aborted) await new Promise(r => setTimeout(r, 800 * (tt + 1)));
+          if (!aborted) await new Promise(r => setTimeout(r, jitterBackoff(tt)));
         }
       }
       if (!ok) { aborted = true; throw lastErr || new Error("v4 direct part failed"); }
@@ -753,28 +820,35 @@ async function v4ServerUpload(files, code, key, onProgress) {
     for (let i = 0; i < n; i++) tasks.push({ f, fi, header, i, n, baseIv });
   });
   const loaded = new Array(tasks.length).fill(0);
-  const report = () => onProgress(Math.min(1, loaded.reduce((a, b) => a + b, 0) / totalCt));
+  const speed = makeSpeedMeter();
+  const report = () => {
+    const sum = loaded.reduce((a, b) => a + b, 0);
+    onProgress(Math.min(1, sum / totalCt), speed(sum));
+  };
   let next = 0, aborted = false;
   async function worker() {
     while (!aborted) {
       const ti = next++; if (ti >= tasks.length) return;
       const tk = tasks[ti];
+      let body;
+      try {
+        const plain = await v3PlainChunk(tk.f, tk.header, tk.i);
+        const ct = new Uint8Array(await crypto.subtle.encrypt(
+          gcmParams(tk.baseIv, tk.fi, tk.i, tk.i === tk.n - 1, 4), key, plain
+        ));
+        if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
+        else body = ct;
+      } catch (err) { aborted = true; throw err; }
+      const blob = new Blob([body]);
       let ok = false, lastErr = null;
-      for (let tt = 0; tt < 4 && !ok && !aborted; tt++) {
+      for (let tt = 0; tt < 5 && !ok && !aborted; tt++) {
         try {
-          const plain = await v3PlainChunk(tk.f, tk.header, tk.i);
-          const ct = new Uint8Array(await crypto.subtle.encrypt(
-            gcmParams(tk.baseIv, tk.fi, tk.i, tk.i === tk.n - 1, 4), key, plain
-          ));
-          let body;
-          if (tk.i === 0) { body = new Uint8Array(12 + ct.length); body.set(tk.baseIv); body.set(ct, 12); }
-          else body = ct;
-          await sendV3Part(uploadId, tk.fi, tk.i, new Blob([body]), n => { loaded[ti] = Math.min(n, body.length); report(); });
+          await sendV3Part(uploadId, tk.fi, tk.i, blob, n => { loaded[ti] = Math.min(n, body.length); report(); });
           loaded[ti] = body.length; report(); ok = true;
         } catch (err) {
           if (err && err.userMsg) { aborted = true; throw err; }
           lastErr = err; loaded[ti] = 0; report();
-          if (!aborted) await new Promise(r => setTimeout(r, 800 * (tt + 1)));
+          if (!aborted) await new Promise(r => setTimeout(r, jitterBackoff(tt)));
         }
       }
       if (!ok) { aborted = true; throw lastErr || new Error("v4 server part failed"); }
@@ -796,13 +870,21 @@ async function v4ServerUpload(files, code, key, onProgress) {
 async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, state) {
   const need = end - start + 1;
   let lastErr = null;
-  for (let tt = 0; tt < 4; tt++) {
-    const useFb = !!(fallbackUrl && ((state && state.useFallback) || tt >= 2));
+  for (let tt = 0; tt < 5; tt++) {
+    const useFb = !!(fallbackUrl && ((state && state.useFallback) || tt >= 1));
     const target = useFb ? fallbackUrl : url;
     const ac = typeof AbortController !== "undefined" ? new AbortController() : null;
+    let stallTimer = null;
+    const armStall = () => {
+      if (stallTimer) clearTimeout(stallTimer);
+      stallTimer = setTimeout(() => { if (ac) try { ac.abort(); } catch (_) {} }, 15000);
+    };
+    const clearStall = () => { if (stallTimer) { clearTimeout(stallTimer); stallTimer = null; } };
     try {
       if (onChunkBytes) onChunkBytes(0);
+      armStall();
       const r = await fetch(target, { headers: { Range: "bytes=" + start + "-" + end }, signal: ac ? ac.signal : undefined });
+      armStall();
       if (r.status === 206 || (r.status === 200 && ctSize === need)) {
         if (r.body && r.body.getReader && onChunkBytes) {
           const reader = r.body.getReader();
@@ -812,18 +894,22 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
             while (off < need) {
               const { done, value } = await reader.read();
               if (done) break;
+              armStall();
               const take = Math.min(value.length, need - off);
               out.set(value.subarray(0, take), off);
               off += take; onChunkBytes(off);
             }
           } catch (readErr) {
+            clearStall();
             if (ac) try { ac.abort(); } catch (_) {}
             throw readErr;
           }
+          clearStall();
           if (off !== need) throw new Error("short range " + off + "/" + need);
           return out;
         }
         const buf = new Uint8Array(await r.arrayBuffer());
+        clearStall();
         if (buf.length !== need) throw new Error("short range " + buf.length + "/" + need);
         if (onChunkBytes) onChunkBytes(need);
         return buf;
@@ -837,40 +923,65 @@ async function v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, 
             while (off < need) {
               const { done, value } = await reader.read();
               if (done) break;
+              armStall();
               const take = Math.min(value.length, need - off);
               out.set(value.subarray(0, take), off);
               off += take; if (onChunkBytes) onChunkBytes(off);
             }
           } finally {
+            clearStall();
             try { await reader.cancel(); } catch (_) {}
             if (ac) try { ac.abort(); } catch (_) {}
           }
           if (off === need) return out;
           throw new Error("short stream " + off + "/" + need);
         }
+        clearStall();
         if (ac) try { ac.abort(); } catch (_) {}
         if (r.body && r.body.cancel) { try { await r.body.cancel(); } catch (_) {} }
         if (!useFb && fallbackUrl && state) state.useFallback = true;
         throw new Error("range ignored (HTTP 200)");
       }
+      clearStall();
       if (ac) try { ac.abort(); } catch (_) {}
       throw new Error("range HTTP " + r.status);
     } catch (err) {
+      clearStall();
       if (ac) try { ac.abort(); } catch (_) {}
       if (onChunkBytes) onChunkBytes(0);
       lastErr = err;
-      if (!useFb && fallbackUrl && state && tt >= 1) state.useFallback = true;
-      await new Promise(r => setTimeout(r, 300 * (tt + 1)));
+      if (!useFb && fallbackUrl && state) state.useFallback = true;
+      await new Promise(r => setTimeout(r, jitterBackoff(tt)));
     }
   }
   throw lastErr || new Error("v3 range failed");
 }
 
-async function v3PeekFile(url, fallbackUrl, ctSize, key, fileIndex, cryptoVer) {
+async function v3FetchParallelRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, state, splits) {
+  const need = end - start + 1;
+  const k = Math.min(splits || 4, Math.floor(need / (1024 * 1024)));
+  if (k <= 1) return v3FetchRange(url, fallbackUrl, start, end, ctSize, onChunkBytes, state);
+  const seg = Math.ceil(need / k);
+  const prog = new Array(k).fill(0);
+  const report = onChunkBytes ? () => onChunkBytes(prog.reduce((a, b) => a + b, 0)) : null;
+  const parts = await Promise.all(Array.from({ length: k }, (_, i) => {
+    const s = start + i * seg;
+    const e = Math.min(end, s + seg - 1);
+    if (s > e) return new Uint8Array(0);
+    return v3FetchRange(url, fallbackUrl, s, e, ctSize, report ? n => { prog[i] = n; report(); } : null, state);
+  }));
+  const out = new Uint8Array(need);
+  let off = 0;
+  for (const p of parts) { out.set(p, off); off += p.length; }
+  return out;
+}
+
+async function v3PeekFile(url, fallbackUrl, ctSize, key, fileIndex, cryptoVer, onChunkBytes) {
   requireSubtle();
   const n = Math.max(1, Math.ceil(ctSize / (V3_CHUNK + 16)));
   const end0 = Math.min(ctSize - 1, V3_CHUNK + 15);
-  const raw0 = await v3FetchRange(url, fallbackUrl, 0, end0, ctSize);
+  const state = { useFallback: false };
+  const raw0 = await v3FetchParallelRange(url, fallbackUrl, 0, end0, ctSize, onChunkBytes || null, state, 4);
   if (raw0.length < 28) throw new Error("corrupt chunk 0");
   const baseIv = raw0.slice(0, 12);
   const ct0 = raw0.subarray(12);
@@ -974,7 +1085,9 @@ async function v3StreamToSW(peek, key, swSink, onProgress) {
   const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen, fileIndex, cryptoVer } = peek;
   const rangeState = { useFallback: false };
   let pushedBytes = first.length + 28, readyBytes = 0;
+  const baseBytes = pushedBytes;
   const inFlight = new Map();
+  const speed = makeSpeedMeter();
   let maxFrac = 0, lastPaint = 0;
   function reportProgress(force) {
     const now = Date.now();
@@ -984,13 +1097,13 @@ async function v3StreamToSW(peek, key, swSink, onProgress) {
     inFlight.forEach(v => { cur += v; });
     const frac = Math.min(0.999, Math.max(maxFrac, cur / ctSize));
     maxFrac = frac;
-    onProgress(frac);
+    onProgress(frac, speed(Math.max(0, cur - baseBytes)));
   }
   await swSink.write(first.slice(headLen));
   reportProgress(true);
   if (n <= 1) { swSink.close(); onProgress(1); return { header, streamed: true, size: peek.plainSize }; }
 
-  const WINDOW = 4;
+  const WINDOW = 8;
   const ready = new Map();
   let nextFetch = 1, nextPush = 1, aborted = false, fatalErr = null;
   let windowWaiters = [], pumpRunning = false, pumpPromise = Promise.resolve();
@@ -1033,7 +1146,7 @@ async function v3StreamToSW(peek, key, swSink, onProgress) {
     }
   }
   try {
-    await Promise.all(Array.from({ length: Math.min(3, n - 1) }, worker));
+    await Promise.all(Array.from({ length: Math.min(6, n - 1) }, worker));
     await triggerPump();
     if (fatalErr) throw fatalErr;
     swSink.close(); onProgress(1);
@@ -1049,7 +1162,9 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
   const { url, fallbackUrl, ctSize, n, baseIv, first, header, headLen, fileIndex, cryptoVer } = peek;
   const rangeState = { useFallback: false };
   let doneBytes = first.length + 28;
+  const baseBytes = doneBytes;
   const inFlight = new Map();
+  const speed = makeSpeedMeter();
   let maxFrac = 0, lastPaint = 0;
   function reportProgress(force) {
     const now = Date.now();
@@ -1057,7 +1172,7 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
     lastPaint = now;
     let cur = doneBytes; inFlight.forEach(v => { cur += v; });
     const frac = Math.min(0.999, Math.max(maxFrac, cur / ctSize));
-    maxFrac = frac; onProgress(frac);
+    maxFrac = frac; onProgress(frac, speed(Math.max(0, cur - baseBytes)));
   }
   reportProgress(true);
   let writable = saveHandle ? await saveHandle.createWritable() : null;
@@ -1070,10 +1185,11 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
   if (writable) await queueWrite(0, first.slice(headLen));
   else plainParts[0] = first.slice(headLen);
 
+  const subSplits = n <= 4 ? Math.max(1, Math.min(4, Math.floor(6 / Math.max(1, n - 1)))) : 1;
   async function fetchChunk(i) {
     const start = 12 + (V3_CHUNK - 12 + 16) + (i - 1) * (V3_CHUNK + 16);
     const end = Math.min(ctSize - 1, start + (V3_CHUNK + 16) - 1);
-    const ct = await v3FetchRange(url, fallbackUrl, start, end, ctSize, loaded => { inFlight.set(i, loaded); reportProgress(false); }, rangeState);
+    const ct = await v3FetchParallelRange(url, fallbackUrl, start, end, ctSize, loaded => { inFlight.set(i, loaded); reportProgress(false); }, rangeState, subSplits);
     inFlight.delete(i);
     try {
       return new Uint8Array(await crypto.subtle.decrypt(gcmParams(baseIv, fileIndex, i, i === n - 1, cryptoVer), key, ct));
@@ -1093,7 +1209,7 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
     }
   }
   try {
-    await Promise.all(Array.from({ length: Math.min(4, Math.max(1, n - 1)) }, worker));
+    await Promise.all(Array.from({ length: Math.min(6, Math.max(1, n - 1)) }, worker));
     await writeChain;
   } catch (e) {
     aborted = true;
@@ -1106,7 +1222,10 @@ async function v3StreamDownload(peek, key, saveHandle, onProgress) {
 }
 
 async function v3DownloadFile(url, fallbackUrl, ctSize, key, onProgress, fileIndex, cryptoVer) {
-  const peek = await v3PeekFile(url, fallbackUrl, ctSize, key, fileIndex, cryptoVer);
+  const speed = makeSpeedMeter();
+  const peek = await v3PeekFile(url, fallbackUrl, ctSize, key, fileIndex, cryptoVer, loaded => {
+    onProgress(Math.min(0.99, loaded / Math.max(1, ctSize)), speed(loaded));
+  });
   return v3StreamDownload(peek, key, null, onProgress);
 }
 
@@ -1248,11 +1367,12 @@ $("btnSend").onclick = async () => {
   $("progWrap").style.display = "block";
   try {
     let completingSince = 0, completingTimer = null;
-    const onProg = frac => {
+    const onProg = (frac, bps) => {
       if (completingSince) return;
       const pct = Math.min(99, Math.round(frac * 100));
       $("progBar").style.width = pct + "%";
-      msg.textContent = t("uploading", { pct });
+      const spd = bps > 0 ? " · " + fmtSpeed(bps) : "";
+      msg.textContent = t("uploading", { pct }) + spd;
     };
     window._onCompleting = () => {
       if (completingSince) return;
@@ -1580,37 +1700,35 @@ $("btnPickReset").onclick = () => {
 };
 
 async function fetchFromUrl(url, size, burn, onProgress) {
-  const DL_PARALLEL = 4, DL_THRESHOLD = 8 * 1024 * 1024;
+  const DL_PARALLEL = 6, DL_THRESHOLD = 2 * 1024 * 1024;
   if (burn || size <= DL_THRESHOLD) {
     const r = await fetch(url);
     if (!r.ok) throw new Error("HTTP " + r.status);
     if (!r.body || !r.body.getReader) return new Uint8Array(await r.arrayBuffer());
     const reader = r.body.getReader();
     const parts = []; let got = 0;
+    const speed = makeSpeedMeter();
     while (true) {
       const { done, value } = await reader.read();
       if (done) break;
       parts.push(value); got += value.length;
-      if (size) onProgress(got / size);
+      if (size) onProgress(got / size, speed(got));
     }
     const out = new Uint8Array(got); let off = 0;
     parts.forEach(p => { out.set(p, off); off += p.length; });
     return out;
   }
-  const seg = Math.ceil(size / DL_PARALLEL); let finished = 0;
+  const seg = Math.ceil(size / DL_PARALLEL);
+  const segGot = new Array(DL_PARALLEL).fill(0);
+  const speed = makeSpeedMeter();
+  const report = () => {
+    const sum = segGot.reduce((a, b) => a + b, 0);
+    onProgress(Math.min(1, sum / size), speed(sum));
+  };
   const bufs = await Promise.all(Array.from({ length: DL_PARALLEL }, async (_, i) => {
     const s = i * seg, e = Math.min(size - 1, s + seg - 1);
     if (s > e) return new Uint8Array(0);
-    let lastErr = null;
-    for (let tt = 0; tt < 3; tt++) {
-      try {
-        const r = await fetch(url, { headers: { Range: "bytes=" + s + "-" + e } });
-        if (r.status !== 206) throw new Error("range HTTP " + r.status);
-        const buf = new Uint8Array(await r.arrayBuffer());
-        finished++; onProgress(finished / DL_PARALLEL); return buf;
-      } catch (err) { lastErr = err; }
-    }
-    throw lastErr || new Error("range download failed");
+    return v3FetchRange(url, "", s, e, size, n => { segGot[i] = n; report(); }, null);
   }));
   const out = new Uint8Array(size); let off = 0;
   bufs.forEach(b => { out.set(b, off); off += b.length; });
@@ -1738,10 +1856,11 @@ async function doFetch() {
           try {
             const swSink = await swStartDownload(fname, pk.plainSize, pk.header.type);
             let res;
-            const onFileProg = frac => {
+            const onFileProg = (frac, bps) => {
               const pct = frac >= 1 ? 100 : Math.min(99, Math.floor(frac * 100));
               btn.textContent = pct + "%";
               if (row._bar) row._bar.style.width = (Math.min(1, frac) * 100).toFixed(1) + "%";
+              if (bps > 0) msg.textContent = t("fetching", { pct }) + " · " + fmtSpeed(bps);
             };
             if (swSink) res = await v3StreamToSW(pk, key, swSink, onFileProg);
             else {
@@ -1807,8 +1926,9 @@ async function doFetch() {
       const entries = [];
       for (let i = 0; i < uj.urls.length; i++) {
         msg.textContent = t("fetching", { pct: Math.round(i / uj.urls.length * 100) });
-        const got = await v3DownloadFile(uj.urls[i], fbUrls[i] || "", uj.sizes[i], key, frac => {
-          msg.textContent = t("fetching", { pct: Math.round((i + frac) / uj.urls.length * 100) });
+        const got = await v3DownloadFile(uj.urls[i], fbUrls[i] || "", uj.sizes[i], key, (frac, bps) => {
+          const spd = bps > 0 ? " · " + fmtSpeed(bps) : "";
+          msg.textContent = t("fetching", { pct: Math.round((i + frac) / uj.urls.length * 100) }) + spd;
         }, i, cryptoVer);
         entries.push(got);
       }
@@ -1834,7 +1954,10 @@ async function doFetch() {
       $("btnFetch").disabled = false; return;
     }
 
-    const blob = await fetchCipher(pickMeta, frac => { msg.textContent = t("fetching", { pct: Math.round(frac * 100) }); });
+    const blob = await fetchCipher(pickMeta, (frac, bps) => {
+      const spd = bps > 0 ? " · " + fmtSpeed(bps) : "";
+      msg.textContent = t("fetching", { pct: Math.round(frac * 100) }) + spd;
+    });
     msg.textContent = t("decrypting");
     let plain;
     try {
@@ -1950,7 +2073,8 @@ function renderQr(boxId, svgId, url) {
 
 /* Expose shared helpers to features.js (P2P + Collect Box) */
 window.FCB = {
-  $, t, ERR_KEYS, fmtSize, fmtTime, postJSON, authFields, authHeaders, copyTextSafe, saveBlob, safeFileName,
+  $, t, ERR_KEYS, fmtSize, fmtTime, fmtSpeed, makeSpeedMeter, jitterBackoff, STALL_MS,
+  postJSON, authFields, authHeaders, copyTextSafe, saveBlob, safeFileName,
   streamFetchDownload,
   makeFileRow, swStartDownload, ensureSW, switchMainTab, setCode, doLookup, renderQr,
   uploadEncryptedFiles, requireSubtle,

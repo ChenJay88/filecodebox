@@ -136,6 +136,14 @@ def get_client_ip():
     xff = (request.headers.get("X-Forwarded-For") or "").strip()
     if xff:
         chain = [p.strip() for p in xff.split(",") if p.strip()][-_XFF_MAX_CHAIN:]
+        if nets == ["*"]:
+            # "*" trusts the adjacent proxy only: the rightmost entry is
+            # the one it appended; anything left of it is client-spoofable.
+            try:
+                ipaddress.ip_address(chain[-1])
+                return chain[-1]
+            except (ValueError, IndexError):
+                return remote
         for candidate in reversed(chain):
             try:
                 ipaddress.ip_address(candidate)
@@ -190,7 +198,8 @@ def json_dict():
 # Ranges ipaddress still calls "global" but which must never be dialed as
 # an outbound endpoint: 6to4 relay anycast (deprecated, report M11).
 _DENIED_IP_NETWORKS = tuple(
-    ipaddress.ip_network(n) for n in ("192.88.99.0/24",)
+    ipaddress.ip_network(n)
+    for n in ("192.88.99.0/24", "fec0::/10", "2001:20::/28")
 )
 
 
@@ -220,6 +229,7 @@ def _ip_is_private_or_reserved(ip_str):
         or ip.is_reserved
         or ip.is_multicast
         or ip.is_unspecified
+        or getattr(ip, "is_site_local", False)
     )
 
 
@@ -1016,7 +1026,16 @@ def admin_required(fn):
 def sanitize_filename(name):
     leaf = str(name or "file").rsplit("/", 1)[-1].rsplit("\\", 1)[-1]
     clean = re.sub(r'[\x00-\x1f<>:"/\\|?*]+', "_", leaf).strip(" .")
-    return clean[:200] or "file"
+    # Cap by UTF-8 bytes (not chars) so a 200-char CJK name stays within
+    # common 255-byte filesystem component limits, preserving extension.
+    if len(clean.encode("utf-8")) > 200:
+        stem, dot, ext = clean.rpartition(".")
+        if dot and stem and len(ext.encode("utf-8")) <= 32:
+            budget = 200 - len(ext.encode("utf-8")) - 1
+            clean = stem.encode("utf-8")[:budget].decode("utf-8", "ignore").rstrip(" .") + "." + ext
+        else:
+            clean = clean.encode("utf-8")[:200].decode("utf-8", "ignore").rstrip(" .")
+    return clean or "file"
 
 
 def build_content_disposition(filename):

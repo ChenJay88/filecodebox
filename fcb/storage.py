@@ -17,7 +17,7 @@ import time
 import urllib.parse
 
 from fcb.config import paths
-from fcb.db import db, get_settings, setting_int
+from fcb.db import db, get_settings, setting_int, settings_override
 
 _log = logging.getLogger("filecodebox")
 from fcb.security import (
@@ -688,7 +688,7 @@ def s3_check(status, resp, method):
     if status == 404:
         resp.close()
         raise FileNotFoundError("s3 object not found")
-    if status >= 400:
+    if status >= 300:
         raise StorageError(f"S3 {method} failed HTTP {status}: {_read_error_body(resp)}")
 
 
@@ -891,6 +891,8 @@ def _dav_open(cfg, method, path, body_file=None, body_len=None, extra=None):
             resp.close()
             old_p = urllib.parse.urlsplit(url)
             new_p = urllib.parse.urlsplit(location)
+            if old_p.scheme.lower() == "https" and new_p.scheme.lower() != "https":
+                raise StorageError("WebDAV redirect downgrades https to http; refusing")
             if (new_p.scheme.lower(), new_p.netloc.lower()) != (old_p.scheme.lower(), old_p.netloc.lower()):
                 auth = None
             elif (auth or "").startswith("Digest"):
@@ -908,7 +910,7 @@ def _dav_check(status, resp, method):
     if status == 404:
         resp.close()
         raise FileNotFoundError("webdav object not found")
-    if status >= 400:
+    if status >= 300:
         raise StorageError(f"WebDAV {method} failed HTTP {status}: {_read_error_body(resp)}")
 
 
@@ -988,6 +990,7 @@ def _sftp_cfg():
         "username": s["sftp_username"].strip(),
         "password": s["sftp_password"],
         "prefix": s["sftp_prefix"].strip().strip("/"),
+        "host_key": (s.get("sftp_host_key") or "").strip(),
     }
 
 
@@ -1010,7 +1013,20 @@ def _sftp_connect(cfg):
     transport = None
     try:
         transport = paramiko.Transport((pinned or cfg["host"], cfg["port"]))
-        transport.connect(username=cfg["username"], password=cfg["password"])
+        transport.banner_timeout = 30
+        transport.auth_timeout = 30
+        if cfg.get("host_key"):
+            # Verify SHA256 fingerprint (OpenSSH format, with/without
+            # "SHA256:" prefix) BEFORE sending the password.
+            transport.start_client(timeout=30)
+            key = transport.get_remote_server_key()
+            fp = base64.b64encode(hashlib.sha256(key.asbytes()).digest()).decode().rstrip("=")
+            want = cfg["host_key"].removeprefix("SHA256:").rstrip("=")
+            if not hmac.compare_digest(fp, want):
+                raise StorageError("SFTP host key fingerprint mismatch")
+            transport.auth_password(cfg["username"], cfg["password"])
+        else:
+            transport.connect(username=cfg["username"], password=cfg["password"])
         return transport, paramiko.SFTPClient.from_transport(transport)
     except Exception as e:
         if transport is not None:
@@ -1031,8 +1047,21 @@ def _sftp_mkdirs(sftp, prefix):
 
 
 # ---- Dispatch ------------------------------------------------------------- #
+def _cleanup_partial(backend, key):
+    """Best-effort removal of a half-written remote object; if the delete
+    itself fails, queue it in pending_deletes for cleanup to retry."""
+    try:
+        if storage_delete(backend, key):
+            return
+    except Exception:
+        pass
+    _schedule_pending_delete(backend, key, delay=0)
+
+
 def storage_save(backend, code, tmp_path, suffix="", no_store=False):
-    """Move/stream spooled tmp_path into the storage backend. Returns storage_key."""
+    """Move/stream spooled tmp_path into the storage backend. Returns storage_key.
+    On failure, any partially-written remote object is removed (or queued
+    in pending_deletes) so failed uploads never orphan half-files."""
     size = os.path.getsize(tmp_path)
     obj_name = make_object_name(code, suffix=suffix)
     if backend == "local":
@@ -1046,15 +1075,19 @@ def storage_save(backend, code, tmp_path, suffix="", no_store=False):
     if backend == "webdav":
         cfg = _dav_cfg()
         key = _prefixed_key(cfg["prefix"], obj_name)
-        _dav_mkdirs(cfg, key)
-        with open(tmp_path, "rb") as fh:
-            status, _h, resp = _dav_open(
-                cfg, "PUT", key, body_file=fh, body_len=size,
-                extra={"Cache-Control": "no-store"} if no_store else None,
-            )
-        _dav_check(status, resp, "PUT")
-        resp.read()
-        resp.close()
+        try:
+            _dav_mkdirs(cfg, key)
+            with open(tmp_path, "rb") as fh:
+                status, _h, resp = _dav_open(
+                    cfg, "PUT", key, body_file=fh, body_len=size,
+                    extra={"Cache-Control": "no-store"} if no_store else None,
+                )
+            _dav_check(status, resp, "PUT")
+            resp.read()
+            resp.close()
+        except Exception:
+            _cleanup_partial("webdav", key)
+            raise
         return key
     if backend == "ftp":
         cfg = _ftp_cfg()
@@ -1065,6 +1098,7 @@ def storage_save(backend, code, tmp_path, suffix="", no_store=False):
             with open(tmp_path, "rb") as fh:
                 ftp.storbinary("STOR " + key, fh, blocksize=STREAM_CHUNK)
         except (OSError, ftplib.Error) as e:
+            _cleanup_partial("ftp", key)
             raise StorageError(f"FTP upload failed: {e}")
         finally:
             try:
@@ -1081,6 +1115,7 @@ def storage_save(backend, code, tmp_path, suffix="", no_store=False):
             with open(tmp_path, "rb") as fh:
                 sftp.putfo(fh, key, file_size=size)
         except OSError as e:
+            _cleanup_partial("sftp", key)
             raise StorageError(f"SFTP upload failed: {e}")
         finally:
             sftp.close()
@@ -1243,6 +1278,14 @@ def storage_stream(backend, key, start=0, end=None):
                 sock.close()
             except Exception:
                 pass
+            if remaining:
+                # Incomplete transfer: voidresp() would block up to the
+                # FTP timeout waiting for a reply that may never come.
+                try:
+                    ftp.close()
+                except Exception:
+                    pass
+                return
             try:
                 ftp.voidresp()
                 ftp.quit()
@@ -1357,8 +1400,16 @@ def storage_delete(backend, key):
         return False
 
 
-def storage_test(backend):
-    """Write + full read + partial Range read + delete probe object. Returns (ok, code_or_detail)."""
+def storage_test(backend, overrides=None):
+    """Write + full read + partial Range read + delete probe object. Returns (ok, code_or_detail).
+    `overrides` are applied via a context-local settings overlay, never
+    written to the DB (other workers never observe unsaved config)."""
+    if overrides:
+        token = settings_override.set(dict(overrides))
+        try:
+            return storage_test(backend)
+        finally:
+            settings_override.reset(token)
     probe_code = "probe" + secrets.token_hex(3)
     tmp = os.path.join(paths.tmp_dir, probe_code + ".part")
     payload = ("fcb-storage-test-" + probe_code).encode()

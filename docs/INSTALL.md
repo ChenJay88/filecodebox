@@ -81,11 +81,11 @@ git clone https://github.com/ChenJay88/filecodebox.git
 cd filecodebox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:app
+DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 16 --timeout 300 app:app
 ```
 
 - 前台：`http://localhost:8000`，后台：`http://localhost:8000/admin`。注意纯 Python 监听 **8000**；3003 只是 Docker Compose 映射出来的对外端口。
-- 默认管理员密码 `admin123`，首次登录后必须修改。
+- 首次访问 `/admin` 通过初始化向导设置管理员密码（无固定默认密码）。
 - 临时试跑可以 `DATA_DIR=./data python3 app.py`（同样监听 8000），但那是 Flask 自带服务器，只适合本机测试；长期运行请用上面的 gunicorn。
 - 开机自启 / 崩溃重启可用 systemd 守护（把路径和用户改成自己的）：
 
@@ -98,7 +98,7 @@ After=network.target
 [Service]
 WorkingDirectory=/opt/wjkdg
 Environment=DATA_DIR=/opt/wjkdg/data
-ExecStart=/opt/wjkdg/.venv/bin/gunicorn -b 127.0.0.1:8000 -w 2 --threads 4 --timeout 300 app:app
+ExecStart=/opt/wjkdg/.venv/bin/gunicorn -b 127.0.0.1:8000 -w 2 --threads 16 --timeout 300 app:app
 Restart=on-failure
 
 [Install]
@@ -126,8 +126,10 @@ server {
         proxy_set_header X-Real-IP $remote_addr;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_set_header X-Forwarded-Proto $scheme;
-        proxy_read_timeout 300s;
-        proxy_send_timeout 300s;
+        proxy_request_buffering off;  # 大文件流式上传，不要先落盘缓冲
+        proxy_buffering off;
+        proxy_read_timeout 3600s;     # 10GB 慢速传输/SSE 长连接
+        proxy_send_timeout 3600s;
     }
 }
 ```
@@ -141,10 +143,10 @@ server {
 ### 首次启动
 
 1. 打开 `https://你的域名/`，能看到「文件快递柜」前台即部署成功。
-2. 打开 `https://你的域名/admin`，用默认密码 `admin123` 登录。
-3. 首次登录会强制修改密码，改完才能进入后台（改密前后台接口全部锁定）。⚠️ 默认密码是公开的，部署后请立刻登录改掉，不要先把服务公开再慢慢改。
+2. 打开 `https://你的域名/admin`，通过初始化向导设置管理员密码。
+3. ⚠️ 向导是先到先得：部署后请立刻完成初始化，不要先把未初始化的服务公开。
 
-**忘记后台密码**：在数据目录里新建 `reset-password.txt`，里面写上新密码（至少 8 位，一行），然后重启容器（`docker compose restart` 或在 NAS Docker 里重启）。启动时新密码自动生效，该文件会被自动删除。用刚新建的 `admin-password.txt` 写新密码同样可以（只认最近 1 小时内修改过的文件，老版本遗留的初始密码文件不会生效）。
+**忘记后台密码**：在数据目录里新建 `reset-password.txt`，里面写上新密码（至少 8 位，一行），然后重启容器（`docker compose restart` 或在 NAS Docker 里重启）。启动时新密码自动生效，该文件会被自动删除。⚠️ 容器以非 root（uid/gid 10001）运行：宿主机上创建该文件后请确保容器可读可删，如 `chown 10001:10001 data/reset-password.txt`（或 `chmod 644`，但密码明文可读性更高，优先 chown）；若以 root 创建且权限 600，容器读不到、重置不会生效。用刚新建的 `admin-password.txt` 写新密码同样可以（只认最近 1 小时内修改过的文件，老版本遗留的初始密码文件不会生效）。
 
 ---
 

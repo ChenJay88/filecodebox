@@ -3,7 +3,7 @@
 FileCodeBox (filecodebox.com / wjkdg.com) — Production entrypoint.
 
 Preserves backward compatibility with:
-  - gunicorn -b 0.0.0.0:8000 -w 4 --threads 8 --timeout 300 app:app
+  - gunicorn -b 0.0.0.0:8000 -w 2 --threads 16 --timeout 300 app:app (keep --threads above FCB_SSE_MAX_GLOBAL, default 12)
   - DATA_DIR=./data python3 app.py
 """
 from fcb import create_app

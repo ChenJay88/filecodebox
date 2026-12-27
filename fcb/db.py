@@ -5,6 +5,7 @@ import secrets
 import sqlite3
 import time
 from contextlib import contextmanager
+from contextvars import ContextVar
 from werkzeug.security import generate_password_hash
 
 from fcb.config import (
@@ -20,7 +21,7 @@ from fcb.config import (
 def db():
     conn = sqlite3.connect(paths.db_path, timeout=30.0)
     conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA busy_timeout=15000")
+    conn.execute("PRAGMA busy_timeout=30000")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.execute("PRAGMA temp_store=MEMORY")
     conn.execute("PRAGMA cache_size=-16000")
@@ -272,9 +273,16 @@ def _init_db_locked(conn):
             burn INTEGER NOT NULL DEFAULT 0,
             created INTEGER NOT NULL,
             expires INTEGER NOT NULL,
-            used INTEGER NOT NULL DEFAULT 0
+            used INTEGER NOT NULL DEFAULT 0,
+            max_size INTEGER NOT NULL DEFAULT 0,
+            ip_hash TEXT
         )"""
     )
+    tcols = {r[1] for r in conn.execute("PRAGMA table_info(mcp_tickets)")}
+    if "max_size" not in tcols:
+        _add_column(conn, "ALTER TABLE mcp_tickets ADD COLUMN max_size INTEGER NOT NULL DEFAULT 0")
+    if "ip_hash" not in tcols:
+        _add_column(conn, "ALTER TABLE mcp_tickets ADD COLUMN ip_hash TEXT")
 
     # Additive migrations for databases created by v1.x
     cols = {r[1] for r in conn.execute("PRAGMA table_info(items)")}
@@ -373,7 +381,11 @@ def init_db():
         _chmod_private(d, 0o700)
     with db() as conn:
         if (conn.execute("PRAGMA journal_mode").fetchone()[0] or "").lower() != "wal":
-            conn.execute("PRAGMA journal_mode=WAL")
+            mode = (conn.execute("PRAGMA journal_mode=WAL").fetchone()[0] or "").lower()
+            if mode != "wal":
+                # Never silently run in rollback-journal mode: multi-worker
+                # locking assumptions (and busy_timeout behavior) differ.
+                raise RuntimeError(f"could not enable SQLite WAL mode (got {mode!r})")
 
         # M14: serialize the whole migration under BEGIN IMMEDIATE so
         # concurrent workers cannot both pass the PRAGMA table_info check
@@ -389,7 +401,15 @@ def init_db():
         _chmod_private(paths.db_path + suffix, 0o600)
 
 
+# Thread/task-local settings overlay (storage test with unsaved config):
+# never written to DB, invisible to other workers/threads.
+settings_override = ContextVar("fcb_settings_override", default=None)
+
+
 def get_setting(key):
+    ov = settings_override.get()
+    if ov and key in ov:
+        return ov[key]
     with db() as conn:
         row = conn.execute("SELECT value FROM settings WHERE key = ?", (key,)).fetchone()
     if row is None:
@@ -402,6 +422,9 @@ def get_settings():
     with db() as conn:
         for row in conn.execute("SELECT key, value FROM settings"):
             out[row[0]] = row[1]
+    ov = settings_override.get()
+    if ov:
+        out.update(ov)
     return out
 
 

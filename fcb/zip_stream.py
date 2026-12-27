@@ -14,6 +14,7 @@ needed ZIP64 or the entry count / central-directory size / offset
 overflow the classic fields. Small entries with a trustworthy size hint
 keep the classic version-20 layout.
 """
+import re
 import struct
 import time
 import zlib
@@ -59,11 +60,23 @@ def _dedupe_name(name, seen):
     (L17: 'A.txt' and 'a.txt' collide on Windows/macOS extraction).
     `seen` holds casefolded names."""
     raw = str(name or "file").replace("\\", "/")
-    # Strip path traversal segments & control characters (defense-in-depth against Zip Slip)
-    parts = [
-        "".join(ch for ch in seg if ord(ch) >= 32).strip().rstrip(". ")
-        for seg in raw.split("/")
-    ]
+    # Strip path traversal segments, drive letters, Windows-illegal
+    # characters, DEL and reserved device names (Zip Slip / extraction
+    # safety on Windows/macOS).
+    parts = []
+    for seg in raw.split("/"):
+        seg = "".join(ch for ch in seg if 32 <= ord(ch) != 127)
+        if re.fullmatch(r"[A-Za-z]:", seg.strip()):
+            continue
+        seg = re.sub(r"^[A-Za-z]:", "", seg)
+        seg = re.sub(r'[<>:"|?*]', "_", seg).strip().rstrip(". ")
+        if seg.split(".")[0].upper() in (
+            "CON", "PRN", "AUX", "NUL",
+            *(f"COM{i}" for i in range(1, 10)),
+            *(f"LPT{i}" for i in range(1, 10)),
+        ):
+            seg = "_" + seg
+        parts.append(seg)
     safe_parts = [p for p in parts if p and p not in (".", "..")]
     base = _truncate_name_bytes("/".join(safe_parts) or "file")
     if base.casefold() not in seen:
@@ -76,7 +89,11 @@ def _dedupe_name(name, seen):
     ext = base[dot:] if has_ext else ""
     count = 1
     while True:
-        cand = _truncate_name_bytes(f"{stem} ({count}){ext}")
+        suffix = f" ({count})"
+        # Reserve room for suffix+ext when truncating, otherwise a
+        # max-length stem truncates the suffix away and loops forever.
+        budget = _MAX_NAME_BYTES - len((suffix + ext).encode("utf-8"))
+        cand = _truncate_name_bytes(stem, max(1, budget)) + suffix + ext
         if cand.casefold() not in seen:
             seen.add(cand.casefold())
             return cand
@@ -160,13 +177,21 @@ def stream_zip_entries(entries, zip64_threshold=None):
 
         crc = 0
         size = 0
-        for chunk in chunk_iter:
-            if not chunk:
-                continue
-            crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
-            size += len(chunk)
-            offset += len(chunk)
-            yield chunk
+        try:
+            for chunk in chunk_iter:
+                if not chunk:
+                    continue
+                crc = zlib.crc32(chunk, crc) & 0xFFFFFFFF
+                size += len(chunk)
+                offset += len(chunk)
+                yield chunk
+        finally:
+            close = getattr(chunk_iter, "close", None)
+            if close is not None:
+                try:
+                    close()
+                except Exception:
+                    pass
 
         # Data descriptor: 8-byte size fields for ZIP64 entries (or if a
         # classic entry unexpectedly grew past the threshold despite its

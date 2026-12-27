@@ -480,10 +480,14 @@ def p2p_fallback(code):
             return jsonify({"error": "not_found"}), 404
         if _verify_role(room, token) != "sender":
             return jsonify({"error": "forbidden"}), 403
-        conn.execute(
-            "UPDATE p2p_rooms SET state = 'fallback', fallback_code = ? WHERE code = ?",
-            (fallback_code, code),
+        cur = conn.execute(
+            "UPDATE p2p_rooms SET state = 'fallback', fallback_code = ?, "
+            "expires = MIN(expires, ?) "
+            "WHERE code = ? AND state IN ('waiting', 'paired')",
+            (fallback_code, now + 600, code),
         )
+        if cur.rowcount == 0:
+            return jsonify({"error": "room_closed"}), 409
         _push_signal(conn, code, "receiver", {"type": "fallback", "fallback_code": fallback_code})
     return jsonify({"ok": True, "fallback_code": fallback_code})
 
@@ -500,9 +504,13 @@ def close_p2p_room(code):
             return jsonify({"ok": True})
         if not _verify_role(room, token):
             return jsonify({"error": "forbidden"}), 403
-        conn.execute("UPDATE p2p_rooms SET state = 'closed' WHERE code = ?", (code,))
-        _push_signal(conn, code, "sender", {"type": "closed"})
-        _push_signal(conn, code, "receiver", {"type": "closed"})
+        cur = conn.execute(
+            "UPDATE p2p_rooms SET state = 'closed' WHERE code = ? AND state != 'closed'",
+            (code,),
+        )
+        if cur.rowcount:
+            _push_signal(conn, code, "sender", {"type": "closed"})
+            _push_signal(conn, code, "receiver", {"type": "closed"})
     return jsonify({"ok": True})
 
 

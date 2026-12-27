@@ -1,6 +1,6 @@
 # 文件快递柜 · FileCodeBox
 
-浏览器端加密的文件与文字快传工具（v2.2.0）：普通/高强度两种加密模式、全后端流式大文件传输、离线二维码扫码快取、WebRTC P2P 直传、反向收集箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
+浏览器端加密的文件与文字快传工具（v2.2.1）：普通/高强度两种加密模式、全后端流式大文件传输、离线二维码扫码快取、WebRTC P2P 直传、反向收集箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
 
 线上实例：[wjkdg.com](https://wjkdg.com) / [filecodebox.com](https://filecodebox.com)
 
@@ -57,7 +57,11 @@ git clone https://github.com/ChenJay88/filecodebox.git
 cd filecodebox
 python3 -m venv .venv && . .venv/bin/activate
 pip install -r requirements.txt
-DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 4 --threads 8 --timeout 300 app:app
+DATA_DIR=./data gunicorn -b 127.0.0.1:8000 -w 2 --threads 16 --timeout 300 app:app
+# 与 Docker 镜像一致：每 worker 16 线程，SSE 全局上限默认 12/进程
+# (FCB_SSE_MAX_GLOBAL) 必须小于 --threads，否则信令长连接会占满线程。
+# --timeout 300 是 worker 心跳超时（gthread 下长传输不触发）；反代侧
+# 大文件请配 proxy_request_buffering off 与足够大的 proxy_read/send_timeout。
 ```
 
 ## 终端快传（CLI）示例
@@ -70,7 +74,7 @@ code=$(curl -fsS -T ./archive.zip \
   'https://your-host/upload/archive.zip?format=code')
 
 # 直接下载原文
-curl -fsSLO "https://your-host/raw/$code"
+curl -fsSLOJ "https://your-host/raw/$code"  # -J 按服务端 Content-Disposition 保存原始文件名
 ```
 
 ## MCP 2.0（AI Agent 接入）

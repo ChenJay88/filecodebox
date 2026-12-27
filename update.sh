@@ -16,6 +16,12 @@ mkdir -p backups
 chmod 700 backups 2>/dev/null || true
 for d in $DATA_DIRS; do
   if [ -e "$d" ]; then
+    # data/ is 700/600 owned by container uid 10001: a non-root host user
+    # cannot read it. Fail early with a clear message instead of tar errors.
+    if [ "$(id -u)" != "0" ] && [ ! -r "$d" ]; then
+      echo "$d 不可读（容器非 root 10001 属主、权限 700）：请用 sudo ./update.sh 运行" >&2
+      exit 1
+    fi
     tar -czf "backups/pre-update-$TS-$(echo "$d" | tr / _).tar.gz" "$d"
   fi
 done
@@ -52,6 +58,15 @@ for d in $DATA_DIRS; do
   f="backups/pre-update-$TS-$(echo "$d" | tr / _).tar.gz"
   [ -f "$f" ] && tar -xzf "$f"
 done
+# Restored files must belong to the container's non-root uid/gid 10001,
+# otherwise the app cannot read its DB (700/600) after the rebuild.
+if [ "$(id -u)" = "0" ]; then
+  for d in $DATA_DIRS; do
+    [ -e "$d" ] && chown -R 10001:10001 "$d"
+  done
+else
+  echo "警告：非 root 运行，未修复 data 属主；如容器起不来请执行 sudo chown -R 10001:10001 data" >&2
+fi
 if [ "$STASHED" = 1 ]; then
   if ! git stash pop; then
     echo "本地代码改动与新版本冲突，已保留在 git stash 中。先解决冲突，再手动运行 docker compose build && docker compose up -d --remove-orphans" >&2

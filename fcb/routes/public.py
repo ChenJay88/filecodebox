@@ -224,12 +224,15 @@ def _atomic_consume_download(code, row, ttl=1800):
     """Atomically increment download counter, respecting burn & max_downloads."""
     max_dl = int(row["max_downloads"] or 0)
     effective_cap = 1 if row["burn"] else max_dl
+    now = int(time.time())
+    inst = row["instance_id"] if "instance_id" in row.keys() else None
     with db() as conn:
         if effective_cap > 0:
             cur = conn.execute(
                 "UPDATE items SET downloads = downloads + 1 "
-                "WHERE code = ? AND downloads < ?",
-                (code, effective_cap),
+                "WHERE code = ? AND downloads < ? AND expires > ? "
+                "AND (instance_id IS ? OR instance_id IS NULL OR ? IS NULL)",
+                (code, effective_cap, now, inst, inst),
             )
             if cur.rowcount == 0:
                 return False, 0
@@ -247,7 +250,6 @@ def _atomic_consume_download(code, row, ttl=1800):
                 # so a final download cannot make an item immortal; the
                 # cap is reached only once, since downloads<cap guards
                 # re-entry.
-                now = int(time.time())
                 cap = max(new_row["created"] + 7 * 86400, new_row["expires"] + ttl + 60)
                 grace = min(now + ttl + 60, cap)
                 conn.execute(
@@ -255,7 +257,15 @@ def _atomic_consume_download(code, row, ttl=1800):
                     (grace, code),
                 )
             return True, downloads
-        conn.execute("UPDATE items SET downloads = downloads + 1 WHERE code = ?", (code,))
+        cur = conn.execute(
+            "UPDATE items SET downloads = downloads + 1, "
+            "expires = MAX(expires, ?) "
+            "WHERE code = ? AND expires > ? "
+            "AND (instance_id IS ? OR instance_id IS NULL OR ? IS NULL)",
+            (now + ttl, code, now, inst, inst),
+        )
+        if cur.rowcount == 0:
+            return False, 0
         new_row = conn.execute("SELECT downloads FROM items WHERE code = ?", (code,)).fetchone()
         return True, (new_row["downloads"] if new_row else 1)
 
@@ -310,6 +320,13 @@ def _store_and_insert(
     except sqlite3.IntegrityError:
         storage_delete(backend, storage_key)
         raise CodeTakenError("code_taken")
+    except Exception:
+        # Any other insert failure must not orphan the stored blob.
+        try:
+            storage_delete(backend, storage_key)
+        except Exception:
+            pass
+        raise
     emit_webhook_event(
         "share.created",
         {
@@ -1666,7 +1683,7 @@ def upload_direct3_init():
     kdf = kdf_version(data.get("kdf"))
     if kdf is None:
         return jsonify({"error": "bad_kdf"}), 400
-    cver = crypto_version(data.get("crypto_ver", 3), default=3)
+    cver = crypto_version(data.get("crypto_ver", 4), default=4)
     if cver is None or cver == 0:
         return jsonify({"error": "bad_crypto_ver"}), 400
     requested_code, err = _requested_code(data)

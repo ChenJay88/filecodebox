@@ -28,6 +28,7 @@ import os
 import re
 import secrets
 import sqlite3
+import threading
 import time
 import urllib.parse
 
@@ -109,6 +110,12 @@ MAX_PICKUP_PREVIEW_BYTES = 512 * 1024
 MAX_PICKUP_B64_BYTES = 4 * 1024 * 1024
 MAX_PARCEL_ITEMS = 20
 TICKET_TTL_SECONDS = 600
+# Long-poll concurrency cap (per process): check_drop_slot holds a
+# gunicorn thread for up to 25s, so bound it well below --threads (16)
+# like the SSE cap; excess callers get an immediate 429.
+MAX_DROP_SLOT_POLLS = 4
+_drop_slot_sem = threading.BoundedSemaphore(MAX_DROP_SLOT_POLLS)
+MAX_TICKETS_PER_IP = 20
 
 
 class _BadArg(Exception):
@@ -227,6 +234,8 @@ def _tool_definitions():
                     "expires_in": {"type": "integer", "minimum": 60, "default": 86400},
                     "burn": {"type": "boolean", "default": False},
                     "max_downloads": {"type": "integer", "minimum": 0, "default": 0},
+                    "max_size": {"type": "integer", "minimum": 0, "default": 0,
+                                 "description": "Optional byte cap enforced on the PUT body"},
                 },
                 "required": ["text"],
             },
@@ -777,6 +786,18 @@ def _call_create_drop_slot(args, is_admin=False):
 
 
 def _call_check_drop_slot(args):
+    wait = _arg_int(args, "wait_seconds", 0)
+    if wait and wait > 0:
+        if not _drop_slot_sem.acquire(blocking=False):
+            return None, (429, "too_many_long_polls")
+        try:
+            return _check_drop_slot_inner(args)
+        finally:
+            _drop_slot_sem.release()
+    return _check_drop_slot_inner(args)
+
+
+def _check_drop_slot_inner(args):
     if get_setting("collect_enabled") != "1":
         return None, (403, "collect_disabled")  # M13
     manage_token = _arg_str(args, "manage_token").strip()
@@ -835,7 +856,11 @@ def _call_create_upload_ticket(args):
     filename = sanitize_filename(_arg_str(args, "filename", "upload.bin") or "upload.bin")
     expires_in = _resolve_expires_in(args)
     burn, max_dl = _burn_and_max_downloads(args)
+    max_size = _arg_int(args, "max_size", 0)
+    if max_size is None or max_size < 0:
+        return None, (400, "max_size out of range")
     ticket = secrets.token_urlsafe(24)
+    ip_hash = client_ip_hash()
     now = int(time.time())
     with db() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -844,12 +869,18 @@ def _call_create_upload_ticket(args):
         ).fetchone()["c"]
         if active >= 200:
             return None, (429, "rate_limited")
+        mine = conn.execute(
+            "SELECT COUNT(*) AS c FROM mcp_tickets "
+            "WHERE used = 0 AND expires > ? AND ip_hash = ?", (now, ip_hash),
+        ).fetchone()["c"]
+        if mine >= MAX_TICKETS_PER_IP:
+            return None, (429, "rate_limited")
         conn.execute("DELETE FROM mcp_tickets WHERE expires <= ? OR used = 1", (now,))
         conn.execute(
-            "INSERT INTO mcp_tickets (ticket, filename, expires_in, max_downloads, burn, created, expires, used) "
-            "VALUES (?,?,?,?,?,?,?,0)",
-            (ticket, filename, expires_in, max_dl, 1 if burn else 0,
-             now, now + TICKET_TTL_SECONDS),
+            "INSERT INTO mcp_tickets (ticket, filename, expires_in, max_downloads, burn, created, expires, used, max_size, ip_hash) "
+            "VALUES (?,?,?,?,?,?,?,0,?,?)",
+            (hash_token(ticket), filename, expires_in, max_dl, 1 if burn else 0,
+             now, now + TICKET_TTL_SECONDS, max_size, ip_hash),
         )
     base = request.url_root.rstrip("/")
     return _tool_result(
@@ -955,17 +986,28 @@ def mcp_ticket_upload(ticket):
     if get_setting("mcp_enabled") != "1":
         return jsonify({"error": "mcp_disabled"}), 403
     now = int(time.time())
+    ticket_hash = hash_token(ticket)
     with db() as conn:
         row = conn.execute(
             "SELECT * FROM mcp_tickets WHERE ticket = ? AND used = 0 AND expires > ?",
-            (ticket, now),
+            (ticket_hash, now),
         ).fetchone()
     if not row:
         return jsonify({"error": "invalid_or_expired_ticket"}), 404
 
     max_bytes = min(effective_max_bytes(), effective_single_bytes())
+    if row["max_size"]:
+        max_bytes = min(max_bytes, int(row["max_size"]))
     if (request.content_length or 0) > max_bytes:
         return jsonify({"error": "too_large"}), 413
+    if request.content_length:
+        # Pre-spool disk/quota check so a doomed PUT never churns tmp.
+        pre_err = plain_upload_limits_error(
+            "file", request.content_length, client_ip_hash(),
+            is_admin=is_admin_authenticated(), bypass_upload_toggle=True,
+        )
+        if pre_err:
+            return pre_err
     tmp = os.path.join(paths.tmp_dir, "mcpt-" + secrets.token_hex(8) + ".part")
     size = 0
     claimed = False
@@ -994,7 +1036,7 @@ def mcp_ticket_upload(ticket):
         with db() as conn:
             cur = conn.execute(
                 "UPDATE mcp_tickets SET used = 1 WHERE ticket = ? AND used = 0 AND expires > ?",
-                (ticket, int(time.time())),
+                (ticket_hash, int(time.time())),
             )
             claimed = cur.rowcount == 1
         if not claimed:
@@ -1017,7 +1059,7 @@ def mcp_ticket_upload(ticket):
             with db() as conn:
                 conn.execute(
                     "UPDATE mcp_tickets SET used = 0 WHERE ticket = ? AND used = 1",
-                    (ticket,),
+                    (ticket_hash,),
                 )
         if isinstance(exc, StorageError):
             return storage_error_response(exc)

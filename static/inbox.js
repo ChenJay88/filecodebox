@@ -273,6 +273,9 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
     const onProgress = frac => { btn.textContent = Math.round(frac * 100) + "%"; };
     if (j.direct) {
       const peek = await v3PeekFile(j.url, j.fallback_url || null, f.size, fileKey);
+      // Authenticated meta.size must match the decrypted size: inbox
+      // chunks carry no AAD/final marker, so this is the truncation check.
+      if (peek.plainSize !== meta.size) throw new Error("size mismatch");
       if (peek.plainSize >= 50 * 1024 * 1024) {
         const swSink = await swStartDownload(safeFileName(meta.name), peek.plainSize, meta.type);
         if (swSink) {
@@ -309,13 +312,14 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
         return Math.min(f.size, start + (i === 0 ? V3_CHUNK - 12 + 16 : V3_CHUNK + 16)) - start;
       };
       try {
-        let baseIv = null, received = 0;
+        let baseIv = null, received = 0, plainTotal = 0;
         const emitPlain = async (i, ct) => {
           const plain = new Uint8Array(await crypto.subtle.decrypt(
             { name: "AES-GCM", iv: v3Iv(baseIv, i) }, fileKey, ct));
           const out = i === 0
             ? plain.slice(4 + new DataView(plain.buffer, plain.byteOffset).getUint32(0, false))
             : plain;
+          plainTotal += out.byteLength;
           if (sink) await sink.write(out); else parts.push(out);
           onProgress(Math.min(1, received / Math.max(1, f.size)));
         };
@@ -362,6 +366,7 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
             off += ctLen(i);
           }
         }
+        if (plainTotal !== meta.size) throw new Error("size mismatch");
         if (sink) await sink.close();
         else saveBlob(meta.name, new Blob(parts, { type: meta.type || "application/octet-stream" }));
       } catch (e) {

@@ -1,6 +1,8 @@
 # -*- coding: utf-8 -*-
 """Storage backend tests: local, randomized keys, S3 SigV4/presign/multipart, WebDAV digest, cleanup lock."""
 import os
+
+import pytest
 import urllib.parse
 
 from fcb.cleanup import _try_cleanup_lock, run_cleanup_once
@@ -92,7 +94,7 @@ def test_cleanup_lock_prevents_concurrent_passes(app):
     assert run_cleanup_once() is True
 
 
-def test_webdav_redirect_strips_auth_on_scheme_downgrade(monkeypatch):
+def test_webdav_redirect_scheme_downgrade_refused(monkeypatch):
     from fcb import storage as st
 
     seen_calls = []
@@ -115,8 +117,8 @@ def test_webdav_redirect_strips_auth_on_scheme_downgrade(monkeypatch):
 
     monkeypatch.setattr(st, "_http_open", fake_http_open)
     cfg = {"url": "https://dav.example.com/dav", "username": "alice", "password": "secret", "prefix": ""}
-    status, _h, resp = st._dav_open(cfg, "GET", "obj.bin")
-    resp.close()
-    assert status == 200
-    assert "Authorization" in seen_calls[0][1]
-    assert "Authorization" not in seen_calls[1][1]
+    # https->http downgrade is refused outright (body would go cleartext);
+    # the second hop is never dialed.
+    with pytest.raises(st.StorageError):
+        st._dav_open(cfg, "GET", "obj.bin")
+    assert len(seen_calls) == 1

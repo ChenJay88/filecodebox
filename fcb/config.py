@@ -14,7 +14,7 @@ def _load_app_version():
                 return ver
     except OSError:
         pass
-    return "2.2.0"
+    return "2.2.1"
 
 
 APP_VERSION = _load_app_version()
@@ -88,6 +88,7 @@ DEFAULT_SETTINGS = {
     "sftp_username": "",
     "sftp_password": "",
     "sftp_prefix": "wjkdg",
+    "sftp_host_key": "",
     # Features & integrations
     "p2p_enabled": "1",
     "p2p_ice_servers": "stun:stun.l.google.com:19302,stun:stun.cloudflare.com:3478",

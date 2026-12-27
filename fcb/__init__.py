@@ -26,7 +26,7 @@ def _is_effective_https():
     if request.is_secure:
         return True
     if _is_trusted_proxy((request.remote_addr or "").strip()):
-        proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[0].strip().lower()
+        proto = (request.headers.get("X-Forwarded-Proto") or "").split(",")[-1].strip().lower()
         return proto == "https"
     return False
 

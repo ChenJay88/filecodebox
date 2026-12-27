@@ -484,7 +484,7 @@ _STORAGE_TEST_FIELDS = {
            "s3_prefix", "s3_path_style", "s3_public_domain"},
     "webdav": {"webdav_url", "webdav_username", "webdav_password", "webdav_prefix"},
     "ftp": {"ftp_host", "ftp_port", "ftp_username", "ftp_password", "ftp_prefix", "ftp_tls"},
-    "sftp": {"sftp_host", "sftp_port", "sftp_username", "sftp_password", "sftp_prefix"},
+    "sftp": {"sftp_host", "sftp_port", "sftp_username", "sftp_password", "sftp_prefix", "sftp_host_key"},
 }
 _storage_test_lock = threading.Lock()
 

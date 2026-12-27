@@ -32,9 +32,9 @@ class AdaptiveSessionInterface(SecureCookieSessionInterface):
 
 def create_app(data_dir=None, start_cleanup=True):
     if data_dir:
-        paths.configure(data_dir)
+        paths.configure(data_dir, create=True)
     else:
-        paths.configure(os.environ.get("DATA_DIR", "/data"))
+        paths.configure(os.environ.get("DATA_DIR", "/data"), create=True)
 
     root_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
     static_dir = os.path.join(root_dir, "static")

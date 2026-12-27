@@ -94,16 +94,17 @@ class Paths:
     """Mutable runtime paths bound to DATA_DIR (supports isolated test dirs)."""
 
     def __init__(self, data_dir=None):
-        self.configure(data_dir or os.environ.get("DATA_DIR", "/data"))
+        self.configure(data_dir or os.environ.get("DATA_DIR", "/data"), create=False)
 
-    def configure(self, data_dir):
+    def configure(self, data_dir, create=True):
         self.data_dir = os.path.abspath(data_dir)
         self.blob_dir = os.path.join(self.data_dir, "blobs")
         self.tmp_dir = os.path.join(self.data_dir, "tmp")
         self.db_path = os.path.join(self.data_dir, "items.db")
         self.lock_path = os.path.join(self.data_dir, "cleanup.lock")
-        os.makedirs(self.blob_dir, exist_ok=True)
-        os.makedirs(self.tmp_dir, exist_ok=True)
+        if create:
+            os.makedirs(self.blob_dir, exist_ok=True)
+            os.makedirs(self.tmp_dir, exist_ok=True)
 
 
 paths = Paths()

@@ -1,7 +1,34 @@
 # -*- coding: utf-8 -*-
-"""Reverse Collect Box blueprint: write-isolated submissions + owner management + streaming ZIP."""
+"""Reverse Collect Box blueprint: write-isolated submissions + owner management + streaming ZIP.
+
+Bug-audit 2026-12-28 notes:
+- M12/L25: submit honours ``uploads_enabled`` and the site-wide size
+  ceilings (``max_file_size_mb`` total / ``max_single_mb`` single file) in
+  addition to the box's own ``max_file_size``. A collect submission is a
+  single file (or text note), so the effective ceiling is
+  ``min(box limit if set, max_single_mb, max_file_size_mb)``. This is a
+  deliberate behaviour change: raising a box limit above the site limit no
+  longer lets anonymous submitters exceed the site cap.
+- Pre-parse: feature toggles, pickup lock, box state, Content-Length and
+  header-carried Turnstile/ticket (``X-Turnstile-Response`` /
+  ``X-Upload-Ticket``) are checked before ``request.files``/``request.form``
+  trigger multipart spooling. Body-carried Turnstile fields remain as a
+  fallback for existing clients.
+- H6/M8: the submission row, box counters and per-IP daily quota are
+  committed in one BEGIN IMMEDIATE transaction that re-checks the parent
+  box still exists / is open / is unexpired (INSERT ... WHERE EXISTS).
+  A box deleted mid-submit therefore rejects the submission (and the
+  just-uploaded blob is removed) instead of accept-then-vanish.
+- M18: MIME-family rules (``image/*``) are decided by extension family or
+  magic-byte sniffing, never by the user-supplied Content-Type; downloads
+  derive Content-Type from an extension whitelist, never the stored
+  user-supplied MIME.
+"""
 import hmac
+import inspect
+import itertools
 import json
+import mimetypes
 import os
 import secrets
 import time
@@ -9,8 +36,23 @@ import time
 from flask import Blueprint, Response, current_app, jsonify, request, stream_with_context
 
 from fcb.cleanup import delete_collect_box
-from fcb.config import BACKENDS, EXPIRY_OPTIONS, local_day_start, paths, strict_int
-from fcb.db import db, effective_single_bytes, get_setting, new_code, setting_int
+from fcb.config import (
+    ABS_MAX_BYTES,
+    BACKENDS,
+    CODE_ALPHABET,
+    EXPIRY_OPTIONS,
+    local_day_start,
+    paths,
+    strict_int,
+)
+from fcb.db import (
+    code_in_use,
+    db,
+    effective_max_bytes,
+    effective_single_bytes,
+    get_setting,
+    setting_int,
+)
 from fcb.security import (
     build_content_disposition,
     client_ip_hash,
@@ -28,6 +70,50 @@ from fcb.storage import StorageError, storage_delete, storage_save, storage_stre
 from fcb.webhooks import emit_webhook_event
 from fcb.zip_stream import stream_zip_entries
 
+try:  # core contracts; fallbacks keep merge order free
+    from fcb.config import strict_bool
+except ImportError:  # pragma: no cover
+    def strict_bool(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str) and value.strip().lower() in ("1", "true", "0", "false"):
+            return value.strip().lower() in ("1", "true")
+        return None
+
+try:
+    from fcb.security import json_dict
+except ImportError:  # pragma: no cover
+    def json_dict():
+        data = request.get_json(silent=True)
+        if data is None:
+            return {}
+        return data if isinstance(data, dict) else None
+
+
+# M1: namespaced pickup-failure buckets (see fcb.security).
+_PICKUP_NS = "namespace" in inspect.signature(pickup_blocked).parameters
+
+
+def _pickup_blocked(code):
+    return pickup_blocked(code, namespace="collect") if _PICKUP_NS else pickup_blocked(code)
+
+
+def _pickup_failed(code):
+    if _PICKUP_NS:
+        pickup_failed(code, namespace="collect")
+    else:
+        pickup_failed(code)
+
+
+def _pickup_succeeded(code):
+    if _PICKUP_NS:
+        pickup_succeeded(code, namespace="collect")
+    else:
+        pickup_succeeded(code)
+
+
 collect_bp = Blueprint("collect", __name__)
 
 MAX_COLLECT_FILES = 100
@@ -35,6 +121,7 @@ MAX_TITLE_LEN = 120
 MAX_DESC_LEN = 2000
 MAX_SENDER_NOTE_LEN = 200
 MAX_BOXES_PER_IP_HOUR = 30
+_MULTIPART_OVERHEAD = 1024 * 1024
 
 
 def _normalize_exts(raw_exts):
@@ -54,22 +141,82 @@ def _normalize_exts(raw_exts):
     return cleaned or ["*"]
 
 
-def _ext_allowed(filename, mime, allowed_exts):
+# --- M18: extension / magic-byte based type checks ----------------------- #
+_SNIFF_RULES = (
+    (b"\x89PNG\r\n\x1a\n", "image/png"),
+    (b"\xff\xd8\xff", "image/jpeg"),
+    (b"GIF87a", "image/gif"),
+    (b"GIF89a", "image/gif"),
+    (b"BM", "image/bmp"),
+    (b"%PDF-", "application/pdf"),
+    (b"PK\x03\x04", "application/zip"),
+    (b"\x1f\x8b", "application/gzip"),
+    (b"ID3", "audio/mpeg"),
+    (b"\xff\xfb", "audio/mpeg"),
+    (b"OggS", "audio/ogg"),
+    (b"fLaC", "audio/flac"),
+)
+
+
+def _sniff_mime(head):
+    if not head:
+        return None
+    for magic, mime in _SNIFF_RULES:
+        if head.startswith(magic):
+            return mime
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if len(head) >= 12 and head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "audio/wav"
+    if len(head) >= 12 and head[4:8] == b"ftyp":
+        return "video/mp4"
+    return None
+
+
+def _ext_allowed(filename, mime, allowed_exts, head=b""):
+    """Decide by extension family / magic bytes. The user-supplied ``mime``
+    is deliberately ignored: it is attacker-controlled (M18)."""
     if not allowed_exts or "*" in allowed_exts:
         return True
     ext = os.path.splitext(filename)[1].lower()
-    mime_base = (mime or "").split(";", 1)[0].strip().lower()
+    guessed = mimetypes.guess_type(filename)[0] or ""
+    sniffed = _sniff_mime(head) or ""
     for rule in allowed_exts:
         r = str(rule).strip().lower()
         if not r:
             continue
-        if r.endswith("/*") and mime_base.startswith(r[:-1]):
-            return True
-        if r.startswith(".") and ext == r:
-            return True
-        if not r.startswith(".") and ext == f".{r}":
+        if r.endswith("/*"):
+            family = r[:-2]
+            if guessed.split("/", 1)[0] == family or sniffed.split("/", 1)[0] == family:
+                return True
+        elif "/" in r:  # exact MIME rule, e.g. image/png
+            if guessed == r or sniffed == r:
+                return True
+        elif r.startswith("."):
+            if ext == r:
+                return True
+        elif ext == f".{r}":
             return True
     return False
+
+
+# Content-Type for downloads: extension whitelist only, never the stored
+# user-supplied MIME, and never active-content types (M18).
+_BLOCKED_DOWNLOAD_MIMES = {
+    "text/html",
+    "application/xhtml+xml",
+    "image/svg+xml",
+    "text/javascript",
+    "application/javascript",
+    "text/x-html",
+}
+
+
+def _safe_download_mime(filename):
+    guessed = mimetypes.guess_type(filename or "")[0]
+    if not guessed or guessed in _BLOCKED_DOWNLOAD_MIMES:
+        return "application/octet-stream"
+    return guessed
 
 
 def _get_manage_token():
@@ -111,50 +258,110 @@ def _public_box_dict(box):
     }
 
 
+def _turnstile_enabled():
+    return bool(get_setting("turnstile_site_key") and get_setting("turnstile_secret_key"))
+
+
+def _header_turnstile_check():
+    """Pre-parse Turnstile/ticket check from headers.
+
+    Returns (error_response_or_None, checked_bool). When Turnstile is
+    enabled and the client sent X-Upload-Ticket / X-Turnstile-Response,
+    verify before the multipart body is parsed/spooled. Otherwise the
+    caller falls back to body fields after parsing."""
+    if not _turnstile_enabled():
+        return None, True  # nothing to check, ever
+    ticket = request.headers.get("X-Upload-Ticket", "")
+    response = request.headers.get("X-Turnstile-Response", "")
+    if ticket or response:
+        return turnstile_error(response, ticket), True
+    # H3: Turnstile enabled => credentials must arrive via headers so they
+    # are verified before the multipart body is spooled; no body fallback.
+    return (jsonify({"error": "captcha_required"}), 403), True
+
+
+def _body_turnstile_check(payload):
+    """Fallback: Turnstile fields carried in the (already parsed) body."""
+    if not _turnstile_enabled():
+        return None
+    resp = request.form.get("cf_turnstile_response", "") or payload.get("cf_turnstile_response", "")
+    ticket = request.form.get("upload_ticket", "") or payload.get("upload_ticket", "")
+    if not isinstance(resp, str) or not isinstance(ticket, str):
+        return jsonify({"error": "bad_params"}), 400
+    return turnstile_error(resp, ticket)
+
+
+def _site_ceiling(box):
+    """L25: min(box limit if set, site single-file, site total)."""
+    ceiling = min(effective_single_bytes(), effective_max_bytes())
+    box_cap = int(box["max_file_size"] or 0)
+    if box_cap > 0:
+        ceiling = min(ceiling, box_cap)
+    return ceiling
+
+
 @collect_bp.route("/api/collect/create", methods=["POST"])
 def collect_create():
     if get_setting("collect_enabled") != "1":
         return jsonify({"error": "collect_disabled"}), 403
-    if get_setting("uploads_enabled") != "1" and not is_admin_authenticated():
+    admin = is_admin_authenticated()
+    if get_setting("uploads_enabled") != "1" and not admin:
         return jsonify({"error": "uploads_disabled"}), 403
-    data = request.get_json(silent=True) or {}
-    if not is_admin_authenticated():
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
+    for field in ("title", "description", "cf_turnstile_response", "upload_ticket"):
+        if field in data and not isinstance(data[field], str):
+            return jsonify({"error": "bad_params"}), 400
+    raw_exts = data.get("allowed_exts")
+    if raw_exts is not None and not isinstance(raw_exts, (str, list)):
+        return jsonify({"error": "bad_params"}), 400
+    if isinstance(raw_exts, list) and any(not isinstance(x, str) for x in raw_exts):
+        return jsonify({"error": "bad_params"}), 400
+    if not admin:
         err = turnstile_error(data.get("cf_turnstile_response", ""), data.get("upload_ticket", ""))
         if err:
             return err
 
-    title = str(data.get("title") or "").strip()[:MAX_TITLE_LEN]
+    title = (data.get("title") or "").strip()[:MAX_TITLE_LEN]
     if not title:
         return jsonify({"error": "missing_title"}), 400
-    description = str(data.get("description") or "").strip()[:MAX_DESC_LEN]
+    description = (data.get("description") or "").strip()[:MAX_DESC_LEN]
     max_files = strict_int(data.get("max_files", 20))
     max_file_size = strict_int(data.get("max_file_size", 0))
     expires_in = strict_int(data.get("expires_in", 86400))
     if max_files is None or max_file_size is None or expires_in is None:
         return jsonify({"error": "bad_params"}), 400
-    if not (1 <= max_files <= MAX_COLLECT_FILES) or max_file_size < 0:
+    if not (1 <= max_files <= MAX_COLLECT_FILES) \
+            or not (0 <= max_file_size <= ABS_MAX_BYTES):
         return jsonify({"error": "bad_params"}), 400
     if expires_in not in EXPIRY_OPTIONS:
         return jsonify({"error": "bad_expiry"}), 400
 
-    allowed_exts = _normalize_exts(data.get("allowed_exts"))
+    allowed_exts = _normalize_exts(raw_exts)
     now = int(time.time())
     expires = now + expires_in
     ip_hash = client_ip_hash()
+    manage_token = secrets.token_urlsafe(32)
+    drop_code = None
 
-    if not is_admin_authenticated():
-        with db() as conn:
+    # M8: per-IP hourly count + insert in one BEGIN IMMEDIATE transaction.
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        if not admin:
             recent = conn.execute(
                 "SELECT COUNT(*) AS c FROM collect_boxes WHERE ip_hash = ? AND created >= ?",
                 (ip_hash, now - 3600),
             ).fetchone()["c"]
-        if recent >= MAX_BOXES_PER_IP_HOUR:
+            if recent >= MAX_BOXES_PER_IP_HOUR:
+                return jsonify({"error": "rate_limited"}), 429
+        for _ in range(200):
+            cand = "".join(secrets.choice(CODE_ALPHABET) for _ in range(6))
+            if not code_in_use(conn, cand):
+                drop_code = cand
+                break
+        if drop_code is None:
             return jsonify({"error": "rate_limited"}), 429
-
-    drop_code = new_code()
-    manage_token = secrets.token_urlsafe(32)
-
-    with db() as conn:
         conn.execute(
             "INSERT INTO collect_boxes "
             "(drop_code, manage_token_hash, title, description, max_files, max_file_size, "
@@ -190,24 +397,25 @@ def collect_create():
 def collect_public_info(drop_code):
     """Public drop box info — strictly write-isolated (never exposes submissions)."""
     code = drop_code.strip().upper()
-    if pickup_blocked(code):
+    if _pickup_blocked(code):
         return jsonify({"error": "too_many_attempts"}), 429
     with db() as conn:
         box = conn.execute("SELECT * FROM collect_boxes WHERE drop_code = ?", (code,)).fetchone()
     if not box:
-        pickup_failed(code)
+        _pickup_failed(code)
         return jsonify({"error": "not_found"}), 404
     if box["expires"] <= int(time.time()):
         delete_collect_box(box["id"])
         return jsonify({"error": "expired"}), 410
-    pickup_succeeded(code)
+    _pickup_succeeded(code)
     return jsonify(_public_box_dict(box))
 
 
 def _collect_submit_gate(box, size):
-    """Per-box total cap (default 10 GB) + per-IP daily delivery caps,
-    mirroring the inbox limits. Plaintext submissions are server-readable,
-    so anonymous volume must be bounded like every other upload path."""
+    """Advisory early gate (fast fail): per-box total cap + per-IP daily
+    caps + disk guard. The authoritative quota/parent check runs inside
+    the insert transaction (_insert_submission_atomic); this only avoids
+    spooling/uploading blobs that are obviously over a cap."""
     ip_hash = client_ip_hash()
     box_cap_mb = setting_int("collect_max_total_mb_per_box", 10240)
     if box_cap_mb > 0 and box["total_size"] + size > box_cap_mb * 1024 * 1024:
@@ -228,19 +436,90 @@ def _collect_submit_gate(box, size):
     return disk_guard_error(size, already_on_disk=size)
 
 
+def _insert_submission_atomic(box, kind, filename, mime, size, backend, storage_key,
+                              text_content, sender_note, ip_hash):
+    """H6/M8: insert + counters + per-IP quota in one BEGIN IMMEDIATE txn.
+
+    Re-reads the parent box under the write lock: if it was deleted,
+    closed or expired while the blob uploaded, the submission is rejected
+    (caller deletes the blob) instead of being accepted then vanishing.
+    Returns (submission_id, None) or (None, error_response)."""
+    now = int(time.time())
+    per_day = setting_int("collect_submit_per_ip_day", 100)
+    ip_cap = setting_int("collect_max_bytes_per_ip_day_mb", 5120) * 1024 * 1024
+    total_cap = setting_int("collect_max_total_mb_per_box", 10240) * 1024 * 1024
+    day_start = local_day_start()
+    outcome = None
+    sub_id = None
+    with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        fresh = conn.execute(
+            "SELECT * FROM collect_boxes WHERE id = ?", (box["id"],)
+        ).fetchone()
+        if fresh is None:
+            outcome = (jsonify({"error": "not_found"}), 404)
+        elif fresh["expires"] <= now:
+            outcome = (jsonify({"error": "expired"}), 410)
+        elif fresh["is_closed"]:
+            outcome = (jsonify({"error": "box_closed"}), 403)
+        else:
+            if per_day > 0 or ip_cap > 0:
+                row = conn.execute(
+                    "SELECT COUNT(*) AS c, COALESCE(SUM(size),0) AS s "
+                    "FROM collect_submissions WHERE ip_hash = ? AND created >= ?",
+                    (ip_hash, day_start),
+                ).fetchone()
+                if per_day > 0 and row["c"] >= per_day:
+                    outcome = (jsonify({"error": "rate_limited"}), 429)
+                elif ip_cap > 0 and row["s"] + size > ip_cap:
+                    outcome = (jsonify({"error": "ip_bytes_limited"}), 429)
+            if outcome is None:
+                cur = conn.execute(
+                    "UPDATE collect_boxes SET submitted_count = submitted_count + 1, "
+                    "total_size = total_size + ? "
+                    "WHERE id = ? AND is_closed = 0 AND expires > ? "
+                    "AND submitted_count < max_files "
+                    "AND (? <= 0 OR total_size + ? <= ?)",
+                    (size, box["id"], now, total_cap, size, total_cap),
+                )
+                if cur.rowcount == 0:
+                    outcome = (jsonify({"error": "box_full"}), 403)
+                else:
+                    sub_cur = conn.execute(
+                        "INSERT INTO collect_submissions "
+                        "(box_id, kind, filename, mime, size, backend, storage_key, "
+                        "text_content, sender_note, created, ip_hash) "
+                        "SELECT ?,?,?,?,?,?,?,?,?,?,? "
+                        "WHERE EXISTS (SELECT 1 FROM collect_boxes "
+                        "WHERE id = ? AND is_closed = 0 AND expires > ?)",
+                        (box["id"], kind, filename, mime, size, backend, storage_key,
+                         text_content, sender_note, now, ip_hash, box["id"], now),
+                    )
+                    if sub_cur.rowcount == 0:
+                        outcome = (jsonify({"error": "not_found"}), 404)
+                    else:
+                        sub_id = sub_cur.lastrowid
+        if outcome is not None:
+            # Undo any partial write (counter bump) before db() commits.
+            conn.rollback()
+    return sub_id, outcome
+
+
 @collect_bp.route("/api/collect/<drop_code>/submit", methods=["POST"])
 def collect_submit(drop_code):
+    # --- pre-parse checks (before request.files/form spool the body) --- #
     if get_setting("collect_enabled") != "1":
         return jsonify({"error": "collect_disabled"}), 403
+    if get_setting("uploads_enabled") != "1" and not is_admin_authenticated():
+        return jsonify({"error": "uploads_disabled"}), 403  # M12
     code = drop_code.strip().upper()
-    if pickup_blocked(code):
+    if _pickup_blocked(code):
         return jsonify({"error": "too_many_attempts"}), 429
     with db() as conn:
         box = conn.execute("SELECT * FROM collect_boxes WHERE drop_code = ?", (code,)).fetchone()
     if not box:
-        pickup_failed(code)
+        _pickup_failed(code)
         return jsonify({"error": "not_found"}), 404
-    pickup_succeeded(code)
     if box["expires"] <= int(time.time()):
         delete_collect_box(box["id"])
         return jsonify({"error": "expired"}), 410
@@ -248,49 +527,57 @@ def collect_submit(drop_code):
         return jsonify({"error": "box_closed"}), 403
     if box["submitted_count"] >= box["max_files"]:
         return jsonify({"error": "box_full"}), 403
-    # Turnstile/ticket on submit (plaintext anonymous write path).
-    _payload = request.get_json(silent=True) or {}
-    err = turnstile_error(
-        request.form.get("cf_turnstile_response", "") or _payload.get("cf_turnstile_response", ""),
-        request.form.get("upload_ticket", "") or _payload.get("upload_ticket", ""),
-    )
+    ceiling = _site_ceiling(box)
+    declared = request.content_length or 0
+    if declared > ceiling + _MULTIPART_OVERHEAD:
+        return jsonify({"error": "too_large"}), 413
+    err, turnstile_checked = _header_turnstile_check()
     if err:
         return err
 
-    sender_note = str(
-        request.form.get("sender_note")
-        or (request.get_json(silent=True) or {}).get("sender_note")
-        or ""
-    ).strip()[:MAX_SENDER_NOTE_LEN]
+    # --- body parsing starts here --- #
+    payload = {}
+    if "json" in (request.mimetype or ""):
+        payload = json_dict()
+        if payload is None:
+            return jsonify({"error": "bad_json"}), 400
+    if not turnstile_checked:
+        err = _body_turnstile_check(payload)
+        if err:
+            return err
+    _pickup_succeeded(code)
+
+    sender_note = request.form.get("sender_note")
+    if sender_note is None:
+        sender_note = payload.get("sender_note", "")
+    if not isinstance(sender_note, str):
+        return jsonify({"error": "bad_params"}), 400
+    sender_note = sender_note.strip()[:MAX_SENDER_NOTE_LEN]
+    ip_hash = client_ip_hash()
+    allowed_exts = json.loads(box["allowed_exts"] or '["*"]')
 
     up_file = request.files.get("file")
-    now = int(time.time())
-
     if up_file is not None:
         filename = sanitize_filename(up_file.filename or "file")
-        mime = (up_file.mimetype or "application/octet-stream")[:128]
-        allowed_exts = json.loads(box["allowed_exts"] or '["*"]')
-        if not _ext_allowed(filename, mime, allowed_exts):
-            return jsonify({"error": "ext_not_allowed", "allowed_exts": allowed_exts}), 403
-
-        site_cap = effective_single_bytes()
-        box_cap = int(box["max_file_size"] or 0)
-        max_bytes = min(site_cap, box_cap) if box_cap > 0 else site_cap
-
         tmp_path = os.path.join(paths.tmp_dir, "col-" + secrets.token_hex(8) + ".part")
         size = 0
+        head = b""
         try:
             with open(tmp_path, "wb") as out:
                 while True:
                     chunk = up_file.stream.read(256 * 1024)
                     if not chunk:
                         break
+                    if len(head) < 512:
+                        head += chunk[: 512 - len(head)]
                     size += len(chunk)
-                    if size > max_bytes:
+                    if size > ceiling:
                         return jsonify({"error": "too_large"}), 413
                     out.write(chunk)
             if size == 0:
                 return jsonify({"error": "empty"}), 400
+            if not _ext_allowed(filename, up_file.mimetype, allowed_exts, head):
+                return jsonify({"error": "ext_not_allowed", "allowed_exts": allowed_exts}), 403
             err = _collect_submit_gate(box, size)
             if err:
                 return err
@@ -299,27 +586,13 @@ def collect_submit(drop_code):
             if backend not in BACKENDS:
                 backend = "local"
             storage_key = storage_save(backend, f"COL{code}", tmp_path, no_store=True)
-
-            box_cap = setting_int("collect_max_total_mb_per_box", 10240) * 1024 * 1024
-            with db() as conn:
-                cur = conn.execute(
-                    "UPDATE collect_boxes SET submitted_count = submitted_count + 1, "
-                    "total_size = total_size + ? "
-                    "WHERE id = ? AND is_closed = 0 AND submitted_count < max_files "
-                    "AND (? <= 0 OR total_size + ? <= ?)",
-                    (size, box["id"], box_cap, size, box_cap),
-                )
-                if cur.rowcount == 0:
-                    storage_delete(backend, storage_key)
-                    return jsonify({"error": "box_full"}), 403
-                sub_cur = conn.execute(
-                    "INSERT INTO collect_submissions "
-                    "(box_id, kind, filename, mime, size, backend, storage_key, sender_note, created, ip_hash) "
-                    "VALUES (?,?,?,?,?,?,?,?,?,?)",
-                    (box["id"], "file", filename, mime, size, backend, storage_key,
-                     sender_note, now, client_ip_hash()),
-                )
-                sub_id = sub_cur.lastrowid
+            sub_id, outcome = _insert_submission_atomic(
+                box, "file", filename, _safe_download_mime(filename), size,
+                backend, storage_key, None, sender_note, ip_hash,
+            )
+            if outcome is not None:
+                storage_delete(backend, storage_key)
+                return outcome
         except StorageError as exc:
             return storage_error_response(exc)
         finally:
@@ -336,43 +609,29 @@ def collect_submit(drop_code):
         return jsonify({"ok": True, "submission_id": sub_id, "filename": filename, "size": size})
 
     # Text submission
-    allowed_exts = json.loads(box["allowed_exts"] or '["*"]')
     if not _ext_allowed("note.txt", "text/plain", allowed_exts):
         return jsonify({"error": "ext_not_allowed", "allowed_exts": allowed_exts}), 403
-    payload = request.get_json(silent=True) or {}
     text = request.form.get("text") if "text" in request.form else payload.get("text")
-    text = str(text or "")
+    if text is not None and not isinstance(text, str):
+        return jsonify({"error": "bad_params"}), 400
+    text = text or ""
     if not text:
         return jsonify({"error": "empty"}), 400
     max_chars = setting_int("max_text_chars", 200000)
     if len(text) > max_chars:
         return jsonify({"error": "too_large"}), 413
     size = len(text.encode("utf-8"))
-    box_cap = int(box["max_file_size"] or 0)
-    if box_cap > 0 and size > box_cap:
+    if size > ceiling:
         return jsonify({"error": "too_large"}), 413
     err = _collect_submit_gate(box, size)
     if err:
         return err
-    total_cap = setting_int("collect_max_total_mb_per_box", 10240) * 1024 * 1024
-    with db() as conn:
-        cur = conn.execute(
-            "UPDATE collect_boxes SET submitted_count = submitted_count + 1, "
-            "total_size = total_size + ? "
-            "WHERE id = ? AND is_closed = 0 AND submitted_count < max_files "
-            "AND (? <= 0 OR total_size + ? <= ?)",
-            (size, box["id"], total_cap, size, total_cap),
-        )
-        if cur.rowcount == 0:
-            return jsonify({"error": "box_full"}), 403
-        sub_cur = conn.execute(
-            "INSERT INTO collect_submissions "
-            "(box_id, kind, filename, mime, size, backend, text_content, sender_note, created, ip_hash) "
-            "VALUES (?,?,?,?,?,?,?,?,?,?)",
-            (box["id"], "text", "note.txt", "text/plain; charset=utf-8", size, "local",
-             text, sender_note, now, client_ip_hash()),
-        )
-        sub_id = sub_cur.lastrowid
+    sub_id, outcome = _insert_submission_atomic(
+        box, "text", "note.txt", "text/plain; charset=utf-8", size,
+        "local", None, text, sender_note, ip_hash,
+    )
+    if outcome is not None:
+        return outcome
 
     emit_webhook_event(
         "collect.submitted",
@@ -405,9 +664,14 @@ def collect_manage_toggle(drop_code):
     box, err = _require_owner_box(drop_code)
     if err:
         return err
-    data = request.get_json(silent=True) or {}
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
     if "is_closed" in data:
-        new_closed = 1 if data["is_closed"] else 0
+        parsed = strict_bool(data["is_closed"])
+        if parsed is None:
+            return jsonify({"error": "bad_params"}), 400
+        new_closed = 1 if parsed else 0
     else:
         new_closed = 0 if box["is_closed"] else 1
     with db() as conn:
@@ -435,6 +699,7 @@ def collect_manage_download(drop_code, sub_id):
             headers={
                 "Content-Disposition": build_content_disposition(sub["filename"] or f"note-{sub_id}.txt"),
                 "Cache-Control": "no-store",
+                "X-Content-Type-Options": "nosniff",
             },
         )
     try:
@@ -445,14 +710,29 @@ def collect_manage_download(drop_code, sub_id):
         return jsonify({"error": "storage_error"}), 502
     return current_app.response_class(
         stream,
-        mimetype=sub["mime"] or "application/octet-stream",
+        # M18: derived from the extension whitelist, never the stored
+        # user-supplied MIME (a .txt submitted as text/html stays text).
+        mimetype=_safe_download_mime(sub["filename"]),
         headers={
             "Content-Disposition": build_content_disposition(sub["filename"] or "file"),
             "Content-Length": str(sub["size"]),
             "Cache-Control": "no-store",
             "X-Accel-Buffering": "no",
+            "X-Content-Type-Options": "nosniff",
         },
     )
+
+
+def _peek_entry_stream(backend, key, size):
+    """Open a storage stream and read its first chunk now, so a missing
+    blob fails before ZIP headers are sent instead of silently producing
+    an incomplete archive (H4). Returns an iterable of chunks."""
+    stream = storage_stream(backend, key)
+    iterator = iter(stream)
+    first = next(iterator, b"")
+    if size > 0 and not first:
+        raise FileNotFoundError("blob missing or empty")
+    return itertools.chain([first] if first else [], iterator)
 
 
 @collect_bp.route("/api/collect/manage/<drop_code>/zip")
@@ -468,22 +748,25 @@ def collect_manage_zip(drop_code):
     if not subs:
         return jsonify({"error": "empty_box"}), 404
 
-    def _entry_iter():
-        for s in subs:
-            if s["kind"] == "text":
-                name = s["filename"] or f"note-{s['id']}.txt"
-                yield name, [(s["text_content"] or "").encode("utf-8")]
-            else:
-                try:
-                    yield s["filename"] or f"file-{s['id']}", storage_stream(
-                        s["backend"], s["storage_key"]
-                    )
-                except (FileNotFoundError, StorageError):
-                    continue
+    # H4: validate every entry up front; a missing blob is a 502, never a
+    # silently incomplete ZIP.
+    entries = []
+    for s in subs:
+        if s["kind"] == "text":
+            name = s["filename"] or f"note-{s['id']}.txt"
+            entries.append((name, [(s["text_content"] or "").encode("utf-8")]))
+        else:
+            name = s["filename"] or f"file-{s['id']}"
+            if not s["storage_key"]:
+                return jsonify({"error": "missing_entry", "filename": name}), 502
+            try:
+                entries.append((name, _peek_entry_stream(s["backend"], s["storage_key"], s["size"])))
+            except (FileNotFoundError, StorageError):
+                return jsonify({"error": "missing_entry", "filename": name}), 502
 
     zip_name = sanitize_filename(f"{box['title']}-{box['drop_code']}.zip")
     return Response(
-        stream_with_context(stream_zip_entries(_entry_iter())),
+        stream_with_context(stream_zip_entries(iter(entries))),
         mimetype="application/zip",
         headers={
             "Content-Disposition": build_content_disposition(zip_name),
@@ -498,21 +781,54 @@ def collect_manage_delete_sub(drop_code, sub_id):
     box, err = _require_owner_box(drop_code)
     if err:
         return err
+    # M9: atomically claim the row (DELETE + counter decrement in one
+    # BEGIN IMMEDIATE txn); only the claim winner touches storage/counters,
+    # so concurrent deletes cannot double-decrement.
+    sub = None
     with db() as conn:
-        sub = conn.execute(
+        conn.execute("BEGIN IMMEDIATE")
+        row = conn.execute(
             "SELECT * FROM collect_submissions WHERE id = ? AND box_id = ?",
             (sub_id, box["id"]),
         ).fetchone()
-        if not sub:
-            return jsonify({"error": "not_found"}), 404
-        if sub["storage_key"] and not storage_delete(sub["backend"], sub["storage_key"]):
-            return jsonify({"error": "storage_error"}), 502
-        conn.execute("DELETE FROM collect_submissions WHERE id = ?", (sub_id,))
-        conn.execute(
-            "UPDATE collect_boxes SET submitted_count = MAX(0, submitted_count - 1), "
-            "total_size = MAX(0, total_size - ?) WHERE id = ?",
-            (sub["size"], box["id"]),
-        )
+        if row is not None:
+            cur = conn.execute(
+                "DELETE FROM collect_submissions WHERE id = ? AND box_id = ?",
+                (sub_id, box["id"]),
+            )
+            if cur.rowcount == 1:
+                sub = dict(row)
+                conn.execute(
+                    "UPDATE collect_boxes SET submitted_count = MAX(0, submitted_count - 1), "
+                    "total_size = MAX(0, total_size - ?) WHERE id = ?",
+                    (sub["size"], box["id"]),
+                )
+    if sub is None:
+        return jsonify({"error": "not_found"}), 404
+    if sub["storage_key"] and not storage_delete(sub["backend"], sub["storage_key"]):
+        # M17: surface the failure and restore row + counters so the owner
+        # can retry instead of believing the submission is gone.
+        try:
+            with db() as conn:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.execute(
+                    "INSERT INTO collect_submissions "
+                    "(id, box_id, kind, filename, mime, size, backend, storage_key, "
+                    "text_content, sender_note, created, ip_hash) "
+                    "SELECT ?,?,?,?,?,?,?,?,?,?,?,? "
+                    "WHERE EXISTS (SELECT 1 FROM collect_boxes WHERE id = ?)",
+                    (sub["id"], sub["box_id"], sub["kind"], sub["filename"], sub["mime"],
+                     sub["size"], sub["backend"], sub["storage_key"], sub["text_content"],
+                     sub["sender_note"], sub["created"], sub.get("ip_hash"), box["id"]),
+                )
+                conn.execute(
+                    "UPDATE collect_boxes SET submitted_count = submitted_count + 1, "
+                    "total_size = total_size + ? WHERE id = ?",
+                    (sub["size"], box["id"]),
+                )
+        except Exception:
+            pass
+        return jsonify({"error": "storage_error"}), 502
     return jsonify({"ok": True})
 
 
@@ -521,5 +837,6 @@ def collect_manage_destroy(drop_code):
     box, err = _require_owner_box(drop_code)
     if err:
         return err
-    delete_collect_box(box["id"])
+    if not delete_collect_box(box["id"]):  # M17
+        return jsonify({"error": "delete_failed"}), 502
     return jsonify({"ok": True})

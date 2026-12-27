@@ -1,9 +1,29 @@
 # -*- coding: utf-8 -*-
-"""Admin API blueprint: first-run setup wizard, login, settings, storage/webhook test, token mgmt."""
+"""Admin API blueprint: first-run setup wizard, login, settings, storage/webhook test, token mgmt.
+
+Bug-audit 2026-12-28 notes:
+- M8: login attempts reserve a fail-row inside BEGIN IMMEDIATE *before*
+  password verification, so concurrent wrong passwords hit the 429 cap
+  instead of all passing the count check. A successful login deletes the
+  reservation (and prior fails); a crashed verify leaves one fail row.
+- M10: ``p2p_ice_servers`` accepts the legacy comma/newline URL list or a
+  JSON list of strings / {urls, username, credential} objects. URL
+  userinfo (turn:user:pass@host) is converted to structured form; plain
+  URL lists are stored back in the legacy comma form for compatibility.
+  Credentials are only ever issued at p2p create/join (see routes/p2p).
+- L12: storage test accepts optional unsaved config fields (flat or under
+  "config") and tests those, falling back to saved values for omitted /
+  blank-secret fields.
+- L16: passwords are never stripped -- set/setup/login/change all use the
+  raw value, so a password with leading/trailing spaces works everywhere.
+- M17: delete endpoints surface a False from the delete helpers as 502.
+"""
+import inspect
 import ipaddress
 import json
 import secrets
 import shutil
+import threading
 import time
 
 from flask import Blueprint, jsonify, request, session
@@ -20,6 +40,7 @@ from fcb.config import (
     WEBHOOK_FORMATS,
     local_day_start,
     paths,
+    strict_int,
 )
 from fcb.db import db, get_setting, get_settings, needs_setup, set_settings
 from fcb.security import (
@@ -38,6 +59,28 @@ from fcb.security import (
 from fcb.storage import storage_test
 from fcb.webhooks import send_webhook_once
 
+try:  # core contracts; fallbacks keep merge order free
+    from fcb.config import strict_bool
+except ImportError:  # pragma: no cover
+    def strict_bool(value):
+        if isinstance(value, bool):
+            return value
+        if isinstance(value, int) and value in (0, 1):
+            return bool(value)
+        if isinstance(value, str) and value.strip().lower() in ("1", "true", "0", "false"):
+            return value.strip().lower() in ("1", "true")
+        return None
+
+try:
+    from fcb.security import json_dict
+except ImportError:  # pragma: no cover
+    def json_dict():
+        data = request.get_json(silent=True)
+        if data is None:
+            return {}
+        return data if isinstance(data, dict) else None
+
+
 admin_bp = Blueprint("admin", __name__)
 
 _BOOL_SETTING_KEYS = {
@@ -54,6 +97,33 @@ _BOOL_SETTING_KEYS = {
     "webhook_enabled",
     "webhook_allow_private",
 }
+
+_INT_SETTING_KEYS = (
+    "max_file_size_mb",
+    "max_single_mb",
+    "max_files",
+    "max_items_total",
+    "max_uploads_per_ip_day",
+    "max_bytes_per_ip_day_mb",
+    "max_text_chars",
+    "min_free_disk_gb",
+    "max_inflight_sessions",
+    "max_inflight_per_ip",
+    "max_tmp_gb",
+    "inbox_max_total",
+    "inbox_max_files_per_box",
+    "inbox_create_per_ip_day",
+    "inbox_submit_per_ip_day",
+    "inbox_max_total_mb_per_box",
+    "inbox_max_bytes_per_ip_day_mb",
+    "collect_max_total_mb_per_box",
+    "collect_max_bytes_per_ip_day_mb",
+    "collect_submit_per_ip_day",
+    "plain_max_uploads_per_ip_day",
+    "plain_max_bytes_per_ip_day_mb",
+    "ftp_port",
+    "sftp_port",
+)
 
 
 @admin_bp.route("/api/admin/me")
@@ -77,8 +147,10 @@ def admin_setup():
     """First-run administrator initialization wizard (only when no password is set)."""
     if not needs_setup():
         return jsonify({"error": "already_initialized"}), 409
-    data = request.get_json(silent=True) or {}
-    pw = str(data.get("password") or "").strip()
+    data = json_dict()
+    if data is None or not isinstance(data.get("password"), str):
+        return jsonify({"error": "bad_params"}), 400
+    pw = data["password"]  # L16: raw value, never stripped
     if len(pw) < 8:
         return jsonify({"error": "password_too_short"}), 400
     if pw == DEFAULT_ADMIN_PASSWORD:
@@ -86,6 +158,7 @@ def admin_setup():
 
     pw_hash = generate_password_hash(pw)
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
         # Atomic guard against concurrent setup race
         cur = conn.execute(
             "UPDATE settings SET value = ? WHERE key = 'admin_password_hash' AND value = ''",
@@ -104,19 +177,31 @@ def admin_setup():
 def admin_login():
     if needs_setup():
         return jsonify({"error": "setup_required"}), 428
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
+    pw = data.get("password", "")
+    if not isinstance(pw, str):
+        return jsonify({"error": "bad_params"}), 400
     ip = get_client_ip()
     now = int(time.time())
+    # M8: atomically reserve this attempt (placeholder fail row) under
+    # BEGIN IMMEDIATE before the expensive password verify. Concurrent
+    # attempts serialize on the count, so the 10/10min cap holds. The
+    # placeholder is deleted on success and kept as the fail record
+    # otherwise; a legitimate single login is unaffected.
     with db() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DELETE FROM login_fails WHERE ip = ? AND ts < ?", (ip, now - 600))
         fail_count = conn.execute(
             "SELECT COUNT(*) AS c FROM login_fails WHERE ip = ? AND ts >= ?",
             (ip, now - 600),
         ).fetchone()["c"]
-    if fail_count >= 10:
-        return jsonify({"error": "too_many_attempts"}), 429
-    data = request.get_json(silent=True) or {}
-    pw = data.get("password", "")
+        if fail_count >= 10:
+            return jsonify({"error": "too_many_attempts"}), 429
+        conn.execute("INSERT INTO login_fails (ip, ts) VALUES (?, ?)", (ip, now))
     stored_hash = get_setting("admin_password_hash")
-    if pw and isinstance(pw, str) and stored_hash and check_password_hash(stored_hash, pw):
+    if pw and stored_hash and check_password_hash(stored_hash, pw):
         csrf = start_admin_session()
         with db() as conn:
             conn.execute("DELETE FROM login_fails WHERE ip = ?", (ip,))
@@ -127,8 +212,6 @@ def admin_login():
                 "must_change_password": get_setting("admin_must_change_password") == "1",
             }
         )
-    with db() as conn:
-        conn.execute("INSERT INTO login_fails (ip, ts) VALUES (?, ?)", (ip, now))
     return jsonify({"error": "bad_password"}), 403
 
 
@@ -199,10 +282,56 @@ def admin_settings_get():
     return jsonify(out)
 
 
+def _validate_ice_servers(value):
+    """M10: normalize a p2p_ice_servers setting value for storage.
+
+    Accepts a comma/newline URL string, a JSON string, or a JSON list of
+    URL strings / {urls, username, credential} objects. Returns the stored
+    string (legacy comma form when every entry is a plain URL, JSON list
+    otherwise) or None when invalid."""
+    from fcb.routes.p2p import _ice_entry
+
+    items = None
+    if isinstance(value, list):
+        items = value
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return ""
+        if text.startswith("["):
+            try:
+                parsed = json.loads(text)
+            except ValueError:
+                return None
+            if not isinstance(parsed, list):
+                return None
+            items = parsed
+        else:
+            items = [s.strip() for s in text.replace("\n", ",").split(",") if s.strip()]
+    else:
+        return None
+    if len(items) > 10:
+        return None
+    entries = []
+    for item in items:
+        if isinstance(item, dict) and set(item) - {"urls", "username", "credential"}:
+            return None
+        entry = _ice_entry(item)
+        if entry is None:
+            return None
+        if entry not in entries:
+            entries.append(entry)
+    if all(set(e) == {"urls"} and isinstance(e["urls"], str) for e in entries):
+        return ",".join(e["urls"] for e in entries)
+    return json.dumps(entries, ensure_ascii=False)
+
+
 @admin_bp.route("/api/admin/settings", methods=["POST"])
 @admin_required
 def admin_settings_post():
-    data = request.get_json(silent=True) or {}
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
     pairs = {}
     editable = set(DEFAULT_SETTINGS) - {
         "admin_password_hash",
@@ -213,48 +342,46 @@ def admin_settings_post():
     for key, value in data.items():
         if key.endswith("_clear") and key[:-6] in SECRET_SETTING_KEYS:
             target = key[:-6]
-            if target in editable and str(value) == "1":
+            parsed = strict_bool(value)
+            if parsed is None:
+                return jsonify({"error": "bad_bool", "field": key}), 400
+            if target in editable and parsed:
                 pairs[target] = ""
             continue
         if key not in editable:
             continue
-        if key in SECRET_SETTING_KEYS and (value is None or str(value) == ""):
+        if key == "p2p_ice_servers":
+            normalized = _validate_ice_servers(value)
+            if normalized is None:
+                return jsonify({"error": "bad_ice_server", "field": key}), 400
+            pairs[key] = normalized
             continue
-        pairs[key] = str(value)
+        if key in _BOOL_SETTING_KEYS:
+            parsed = strict_bool(value)
+            if parsed is None:
+                return jsonify({"error": "bad_bool", "field": key}), 400
+            pairs[key] = "1" if parsed else "0"
+            continue
+        if key in _INT_SETTING_KEYS:
+            parsed = strict_int(value)
+            if parsed is None:
+                return jsonify({"error": "bad_number", "field": key}), 400
+            pairs[key] = str(parsed)
+            continue
+        # Remaining settings are plain strings (L1: no list/dict/number
+        # type confusion silently stringified into config).
+        if value is None and key in SECRET_SETTING_KEYS:
+            continue
+        if not isinstance(value, str):
+            return jsonify({"error": "bad_type", "field": key}), 400
+        if key in SECRET_SETTING_KEYS and value == "":
+            continue
+        pairs[key] = value
 
-    # Numeric validations
-    int_keys = (
-        "max_file_size_mb",
-        "max_single_mb",
-        "max_files",
-        "max_items_total",
-        "max_uploads_per_ip_day",
-        "max_bytes_per_ip_day_mb",
-        "max_text_chars",
-        "min_free_disk_gb",
-        "max_inflight_sessions",
-        "max_inflight_per_ip",
-        "max_tmp_gb",
-        "inbox_max_total",
-        "inbox_max_files_per_box",
-        "inbox_create_per_ip_day",
-        "inbox_submit_per_ip_day",
-        "inbox_max_total_mb_per_box",
-        "inbox_max_bytes_per_ip_day_mb",
-        "collect_max_total_mb_per_box",
-        "collect_max_bytes_per_ip_day_mb",
-        "collect_submit_per_ip_day",
-        "plain_max_uploads_per_ip_day",
-        "plain_max_bytes_per_ip_day_mb",
-    )
-    for key in int_keys:
-        if key in pairs:
-            try:
-                v = int(pairs[key])
-            except ValueError:
-                return jsonify({"error": "bad_number", "field": key}), 400
-            if v < 0:
-                return jsonify({"error": "bad_number", "field": key}), 400
+    # Numeric range validations
+    for key in _INT_SETTING_KEYS:
+        if key in pairs and int(pairs[key]) < 0:
+            return jsonify({"error": "bad_number", "field": key}), 400
     if "max_file_size_mb" in pairs and not (
         1 <= int(pairs["max_file_size_mb"]) <= ABS_MAX_BYTES // (1024 * 1024)
     ):
@@ -267,19 +394,9 @@ def admin_settings_post():
         return jsonify({"error": "max_files_out_of_range"}), 400
     if "max_text_chars" in pairs and not (100 <= int(pairs["max_text_chars"]) <= 10000000):
         return jsonify({"error": "max_text_chars_out_of_range"}), 400
-
-    for key in _BOOL_SETTING_KEYS:
-        if key in pairs and pairs[key] not in ("0", "1"):
-            return jsonify({"error": "bad_bool", "field": key}), 400
-
     for key in ("ftp_port", "sftp_port"):
-        if key in pairs:
-            try:
-                v = int(pairs[key])
-            except ValueError:
-                return jsonify({"error": "bad_number", "field": key}), 400
-            if not (1 <= v <= 65535):
-                return jsonify({"error": "bad_number", "field": key}), 400
+        if key in pairs and not (1 <= int(pairs[key]) <= 65535):
+            return jsonify({"error": "bad_number", "field": key}), 400
 
     if "default_backend" in pairs and pairs["default_backend"] not in BACKENDS:
         return jsonify({"error": "bad_backend"}), 400
@@ -306,18 +423,6 @@ def admin_settings_post():
                 return jsonify({"error": "bad_trusted_proxy", "field": "trusted_proxies"}), 400
             cleaned_proxies.append(t)
         pairs["trusted_proxies"] = ",".join(cleaned_proxies)
-
-    # P2P ICE servers validation
-    if "p2p_ice_servers" in pairs:
-        cleaned_ice = []
-        for item in pairs["p2p_ice_servers"].split(","):
-            u = item.strip()
-            if not u:
-                continue
-            if not u.lower().startswith(("stun:", "stuns:", "turn:", "turns:")):
-                return jsonify({"error": "bad_ice_server", "field": "p2p_ice_servers"}), 400
-            cleaned_ice.append(u)
-        pairs["p2p_ice_servers"] = ",".join(cleaned_ice)
 
     # Webhook validation
     if "webhook_format" in pairs and pairs["webhook_format"] not in WEBHOOK_FORMATS:
@@ -373,27 +478,131 @@ def admin_settings_post():
     return jsonify({"ok": True})
 
 
+_STORAGE_TEST_FIELDS = {
+    "local": set(),
+    "s3": {"s3_endpoint", "s3_bucket", "s3_region", "s3_access_key", "s3_secret_key",
+           "s3_prefix", "s3_path_style", "s3_public_domain"},
+    "webdav": {"webdav_url", "webdav_username", "webdav_password", "webdav_prefix"},
+    "ftp": {"ftp_host", "ftp_port", "ftp_username", "ftp_password", "ftp_prefix", "ftp_tls"},
+    "sftp": {"sftp_host", "sftp_port", "sftp_username", "sftp_password", "sftp_prefix"},
+}
+_storage_test_lock = threading.Lock()
+
+
 @admin_bp.route("/api/admin/storage/test", methods=["POST"])
 @admin_required
 def admin_storage_test():
-    data = request.get_json(silent=True) or {}
+    """L12: test the config in the request body when provided (unsaved
+    form values), falling back to saved settings per-field. Blank secret
+    fields mean "use the saved secret" (the form never echoes secrets)."""
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
     backend = data.get("backend", "")
-    if backend not in BACKENDS:
+    if not isinstance(backend, str) or backend not in BACKENDS:
         return jsonify({"error": "bad_backend"}), 400
-    ok, message = storage_test(backend)
-    return jsonify({"ok": ok, "message": message})
+    provided = {}
+    if isinstance(data.get("config"), dict):
+        provided.update(data["config"])
+    elif "config" in data and data["config"] is not None:
+        return jsonify({"error": "bad_type", "field": "config"}), 400
+    for key, value in data.items():
+        if key not in ("backend", "config"):
+            provided[key] = value
+
+    allowed = _STORAGE_TEST_FIELDS[backend] | {"allow_private_endpoints"}
+    overrides = {}
+    for key, value in provided.items():
+        if key not in allowed:
+            continue
+        if key in _BOOL_SETTING_KEYS:
+            parsed = strict_bool(value)
+            if parsed is None:
+                return jsonify({"error": "bad_bool", "field": key}), 400
+            overrides[key] = "1" if parsed else "0"
+        elif key in ("ftp_port", "sftp_port"):
+            parsed = strict_int(value)
+            if parsed is None or not (1 <= parsed <= 65535):
+                return jsonify({"error": "bad_number", "field": key}), 400
+            overrides[key] = str(parsed)
+        else:
+            if value is None:
+                continue
+            if not isinstance(value, str):
+                return jsonify({"error": "bad_type", "field": key}), 400
+            if key in SECRET_SETTING_KEYS and value == "":
+                continue  # blank secret -> saved value
+            overrides[key] = value
+
+    # Same SSRF validation as saving the settings.
+    allow_private = overrides.get(
+        "allow_private_endpoints", get_setting("allow_private_endpoints")
+    ) == "1"
+    for url_key in ("s3_endpoint", "webdav_url"):
+        if overrides.get(url_key, "").strip():
+            try:
+                overrides[url_key] = validate_outbound_url(
+                    overrides[url_key], allow_private=allow_private
+                )
+            except ValueError as exc:
+                return jsonify({"error": "ssrf_blocked", "field": url_key, "detail": str(exc)}), 400
+    for host_key in ("ftp_host", "sftp_host"):
+        if overrides.get(host_key, "").strip():
+            try:
+                validate_outbound_host(overrides[host_key], allow_private=allow_private)
+            except ValueError as exc:
+                return jsonify({"error": "ssrf_blocked", "field": host_key, "detail": str(exc)}), 400
+    if overrides.get("s3_public_domain"):
+        try:
+            overrides["s3_public_domain"] = validate_public_domain(overrides["s3_public_domain"])
+        except ValueError as exc:
+            return jsonify({"error": "bad_domain", "field": "s3_public_domain",
+                            "detail": str(exc)}), 400
+
+    if not overrides:
+        ok, message = storage_test(backend)
+        return jsonify({"ok": ok, "message": message, "tested": "saved"})
+
+    params = inspect.signature(storage_test).parameters
+    if "overrides" in params or "config" in params:
+        kw = "overrides" if "overrides" in params else "config"
+        ok, message = storage_test(backend, **{kw: overrides})
+        return jsonify({"ok": ok, "message": message, "tested": "provided"})
+
+    # storage_test reads settings directly: apply overrides temporarily
+    # under a process lock and restore afterwards. Multi-worker caveat:
+    # another worker could observe the override values during the probe
+    # (seconds); they are admin-supplied values for the same backend.
+    with _storage_test_lock:
+        snapshot = get_settings()
+        set_settings(overrides)
+        try:
+            ok, message = storage_test(backend)
+        finally:
+            set_settings({k: snapshot.get(k, "") for k in overrides})
+    return jsonify({"ok": ok, "message": message, "tested": "provided"})
 
 
 @admin_bp.route("/api/admin/webhook/test", methods=["POST"])
 @admin_required
 def admin_webhook_test():
-    data = request.get_json(silent=True) or {}
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
+    for field in ("webhook_url", "webhook_format", "webhook_secret"):
+        if field in data and data[field] is not None and not isinstance(data[field], str):
+            return jsonify({"error": "bad_type", "field": field}), 400
     url = (data.get("webhook_url") or get_setting("webhook_url") or "").strip()
     fmt = data.get("webhook_format") or get_setting("webhook_format") or "auto"
+    if fmt not in WEBHOOK_FORMATS:
+        return jsonify({"error": "bad_webhook_format"}), 400
     secret = data.get("webhook_secret") or get_setting("webhook_secret") or ""
-    allow_private = (
-        str(data.get("webhook_allow_private", get_setting("webhook_allow_private"))) == "1"
-    )
+    if "webhook_allow_private" in data and data["webhook_allow_private"] is not None:
+        allow_private = strict_bool(data["webhook_allow_private"])
+        if allow_private is None:
+            return jsonify({"error": "bad_bool", "field": "webhook_allow_private"}), 400
+    else:
+        allow_private = get_setting("webhook_allow_private") == "1"
     ok, status_code, message = send_webhook_once(
         url,
         "webhook.test",
@@ -439,7 +648,8 @@ def admin_items():
 @admin_bp.route("/api/admin/items/<code>", methods=["DELETE"])
 @admin_required
 def admin_item_delete(code):
-    delete_item(code.upper())
+    if not delete_item(code.upper()):  # M17
+        return jsonify({"error": "delete_failed"}), 502
     return jsonify({"ok": True})
 
 
@@ -461,8 +671,8 @@ def admin_collect_delete(drop_code):
         row = conn.execute(
             "SELECT id FROM collect_boxes WHERE drop_code = ?", (drop_code.upper(),)
         ).fetchone()
-    if row:
-        delete_collect_box(row["id"])
+    if row and not delete_collect_box(row["id"]):  # M17
+        return jsonify({"error": "delete_failed"}), 502
     return jsonify({"ok": True})
 
 
@@ -482,16 +692,22 @@ def admin_inboxes():
 @admin_bp.route("/api/admin/inboxes/<code>", methods=["DELETE"])
 @admin_required
 def admin_inbox_delete(code):
-    delete_inbox(code)
+    if not delete_inbox(code):  # M17
+        return jsonify({"error": "delete_failed"}), 502
     return jsonify({"ok": True})
 
 
 @admin_bp.route("/api/admin/password", methods=["POST"])
 @admin_required
 def admin_password():
-    data = request.get_json(silent=True) or {}
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
     current = data.get("current", "")
-    new = str(data.get("new") or "").strip()
+    new = data.get("new", "")
+    if not isinstance(current, str) or not isinstance(new, str):
+        return jsonify({"error": "bad_params"}), 400
+    # L16: raw values, never stripped (consistent with setup/login).
     if not check_password_hash(get_setting("admin_password_hash"), current):
         return jsonify({"error": "bad_current_password"}), 403
     if len(new) < 8:
@@ -517,8 +733,13 @@ def admin_password():
 @admin_required
 def admin_api_token():
     """Generate/rotate or revoke the Bearer API token used by MCP and CLI admin access."""
-    data = request.get_json(silent=True) or {}
-    if data.get("action") == "revoke":
+    data = json_dict()
+    if data is None:
+        return jsonify({"error": "bad_json"}), 400
+    action = data.get("action")
+    if action is not None and action not in ("rotate", "revoke"):
+        return jsonify({"error": "bad_action"}), 400
+    if action == "revoke":
         set_settings({"admin_api_token_hash": ""})
         return jsonify({"ok": True, "revoked": True})
     raw_token = "fcb_" + secrets.token_urlsafe(32)

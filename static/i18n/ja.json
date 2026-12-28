@@ -50,6 +50,7 @@
  "how3_d": "期限切れは自動削除。読み取り後消去のものは1回の受取で消去され、コピーは残りません。",
  "footer_left": "ファイル宅配ボックス · サーバーは暗号文のみ保存",
  "footer_tg": "Telegram チャンネルに参加",
+ "footer_qq": "QQグループ 71065803",
  "footer_line": "wjkdg.com / filecodebox.com · 安全 · 高速 · 無料",
  "need_file": "まずファイルを選んでください。",
  "file_too_big": "ファイルが {size} の上限を超えています。",

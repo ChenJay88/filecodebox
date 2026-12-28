@@ -50,6 +50,7 @@
  "how3_d": "到期自动删除；阅后即焚的件被取走一次后立即销毁，不留副本。",
  "footer_left": "文件快递柜 · 服务器只存密文",
  "footer_tg": "加入 Telegram 频道",
+ "footer_qq": "QQ群 71065803",
  "footer_line": "wjkdg.com / filecodebox.com · 安全 · 快速 · 免费",
  "need_file": "先选一个文件。",
  "file_too_big": "文件超过 {size} 上限。",

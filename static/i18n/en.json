@@ -50,6 +50,7 @@
  "how3_d": "Expired items are deleted automatically; burn-after-reading items are destroyed after the first pickup, no copies kept.",
  "footer_left": "Secure File Drop · the server stores ciphertext only",
  "footer_tg": "Join Telegram channel",
+ "footer_qq": "QQ group 71065803",
  "footer_line": "wjkdg.com / filecodebox.com · Secure · Fast · Free",
  "need_file": "Choose a file first.",
  "file_too_big": "File exceeds the {size} limit.",

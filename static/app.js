@@ -429,6 +429,20 @@ document.querySelectorAll("[data-copy]").forEach(btn => {
   };
 });
 
+/* footer QQ group: click copies the group number */
+const qqGroupBtn = $("qqGroupBtn");
+if (qqGroupBtn) {
+  qqGroupBtn.onclick = async () => {
+    const num = qqGroupBtn.getAttribute("data-qq-group") || "";
+    const span = qqGroupBtn.querySelector("[data-i18n]");
+    const ok = await copyTextSafe(num);
+    if (span) {
+      span.textContent = ok ? t("copied") : num;
+      setTimeout(() => { span.textContent = t("footer_qq"); }, 1400);
+    }
+  };
+}
+
 /* ---------- Turnstile & upload ticket lifecycle ---------- */
 let turnstileToken = "";
 let turnstileWidgetId = null;

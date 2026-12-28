@@ -51,3 +51,16 @@ def test_inbox_download_all_present():
     assert "toBlob: true" in js
     # per-file failures don't abort the whole bundle
     assert "failed.push(meta.name)" in js
+
+
+def test_footer_qq_group_next_to_telegram():
+    import json
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert 'id="qqGroupBtn"' in html and 'data-qq-group="71065803"' in html
+    # sits beside the Telegram link inside the footer links row
+    assert html.index("footer-links") < html.index("t.me/wjkdg") < html.index("qqGroupBtn")
+    for f in (STATIC / "i18n").glob("*.json"):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        assert "71065803" in d["footer_qq"], (f, d.get("footer_qq"))
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert "copyTextSafe(num)" in js  # click copies the group number

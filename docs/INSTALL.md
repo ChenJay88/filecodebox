@@ -340,7 +340,7 @@ docker compose start
 镜像部署（推荐钉版本 tag，升级改 tag 后拉取）：
 
 ```bash
-# 把 compose 里 image 改为目标版本，如 52799chen/filecodebox:2.2.4
+# 把 compose 里 image 改为目标版本，如 52799chen/filecodebox:2.2.5
 docker compose pull
 docker compose up -d
 curl -fsS http://127.0.0.1:3003/healthz

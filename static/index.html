@@ -196,6 +196,10 @@
   .footer-in { max-width:780px; margin:0 auto; padding:8px 16px 0; color:var(--subtle); font-size:12.5px; font-weight:600; line-height:1.8; display:flex; flex-direction:column; align-items:center; gap:12px; text-align:center; }
   .tg-link { display:inline-flex; align-items:center; gap:8px; padding:10px 22px; min-height:44px; border:2.5px solid var(--border); border-radius:999px; background:var(--teal); color:#22252D !important; font-weight:900; font-size:14px; text-decoration:none; box-shadow:3px 3px 0 var(--border); }
   .tg-link svg { width:17px; height:17px; fill:#22252D; flex:none; }
+  .footer-links { display:flex; flex-wrap:wrap; justify-content:center; gap:12px; }
+  button.tg-link { font-family:inherit; cursor:pointer; }
+  .qq-link { background:var(--yellow); }
+  .qq-link svg { fill:none; stroke:#22252D; stroke-width:2.2; stroke-linecap:round; stroke-linejoin:round; }
 
   @media (max-width:640px) {
     .hero-in { padding-top:18px; }
@@ -649,14 +653,17 @@
 <footer>
   <div class="footer-in">
     <span data-i18n="footer_left">Secure File Drop</span>
-    <a class="tg-link" href="https://t.me/wjkdg" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.9 4.6 19 19.3c-.2 1-.8 1.2-1.6.8l-4.5-3.3-2.2 2.1c-.2.2-.4.4-.9.4l.3-4.6 8.4-7.6c.4-.3-.1-.5-.6-.2L7.6 13.5 3.1 12.1c-1-.3-1-1 .2-1.4l17.4-6.7c.8-.3 1.5.2 1.2.6z"/></svg><span data-i18n="footer_tg">Join Telegram channel</span></a>
+    <div class="footer-links">
+      <a class="tg-link" href="https://t.me/wjkdg" target="_blank" rel="noopener"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21.9 4.6 19 19.3c-.2 1-.8 1.2-1.6.8l-4.5-3.3-2.2 2.1c-.2.2-.4.4-.9.4l.3-4.6 8.4-7.6c.4-.3-.1-.5-.6-.2L7.6 13.5 3.1 12.1c-1-.3-1-1 .2-1.4l17.4-6.7c.8-.3 1.5.2 1.2.6z"/></svg><span data-i18n="footer_tg">Join Telegram channel</span></a>
+      <button type="button" class="tg-link qq-link" id="qqGroupBtn" data-qq-group="71065803" title="71065803"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19.5c.6-3 2.8-4.5 5.5-4.5s4.9 1.5 5.5 4.5"/><circle cx="17" cy="9" r="2.6"/><path d="M16.2 15.2c2.3.2 3.9 1.6 4.3 4.3"/></svg><span data-i18n="footer_qq">QQ group 71065803</span></button>
+    </div>
     <span data-i18n="footer_line">wjkdg.com / filecodebox.com · Secure · Fast · Free</span>
   </div>
 </footer>
 
 <script src="/static/argon2.js"></script>
 <script src="/static/qr.js?v=27"></script>
-<script src="/static/app.js?v=27"></script>
+<script src="/static/app.js?v=29"></script>
 <script src="/static/features.js?v=28"></script>
 <script src="/static/inbox.js?v=28"></script>
 </body>

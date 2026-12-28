@@ -17,7 +17,7 @@ def _load_app_version():
                 return ver
     except OSError:
         pass
-    return "2.2.5"
+    return "2.2.6"
 
 
 APP_VERSION = _load_app_version()

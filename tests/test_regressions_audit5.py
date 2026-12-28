@@ -61,6 +61,8 @@ def test_footer_qq_group_next_to_telegram():
     assert html.index("footer-links") < html.index("t.me/wjkdg") < html.index("qqGroupBtn")
     for f in (STATIC / "i18n").glob("*.json"):
         d = json.loads(f.read_text(encoding="utf-8"))
-        assert "71065803" in d["footer_qq"], (f, d.get("footer_qq"))
+        # label is just "join QQ group" wording; number only copied on click
+        assert "71065803" not in d["footer_qq"], (f, d.get("footer_qq"))
+        assert "QQ" in d["footer_qq"], (f, d.get("footer_qq"))
     js = (STATIC / "app.js").read_text(encoding="utf-8")
     assert "copyTextSafe(num)" in js  # click copies the group number

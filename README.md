@@ -1,6 +1,6 @@
 # 文件快递柜 · FileCodeBox
 
-浏览器端加密的文件与文字快传工具（v2.2.5）：普通/高强度两种加密模式、全后端流式大文件传输、离线二维码扫码快取、WebRTC P2P 直传、反向收集箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
+浏览器端加密的文件与文字快传工具（v2.2.6）：普通/高强度两种加密模式、全后端流式大文件传输、离线二维码扫码快取、WebRTC P2P 直传、反向收集箱、CLI 终端快传、MCP 2.0（AI Agent 接入）与 Webhook 事件通知，零外部数据库依赖，Docker 一条命令即可部署。
 
 线上实例：[wjkdg.com](https://wjkdg.com) / [filecodebox.com](https://filecodebox.com)
 

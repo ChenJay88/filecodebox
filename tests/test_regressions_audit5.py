@@ -29,3 +29,25 @@ def test_collect_submit_uses_xhr_upload_progress():
     assert "authHeaders(auth)" in submit
     # no fetch() upload left in the submit handler
     assert "await fetch(" not in submit
+
+
+def test_download_button_label_is_plain_download():
+    import json
+    for f in (STATIC / "i18n").glob("*.json"):
+        d = json.loads(f.read_text(encoding="utf-8"))
+        label = d["download_btn"]
+        assert "按钮" not in label and "button" not in label.lower(), (f, label)
+
+
+def test_inbox_download_all_present():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert 'id="ibBtnDownloadAll"' in html
+    assert 'id="ibAllProgWrap"' in html and 'id="ibAllProgBar"' in html
+    js = (STATIC / "inbox.js").read_text(encoding="utf-8")
+    assert "async function ibDownloadAll" in js
+    assert "async function ibBuildZip" in js
+    # only shown for multi-file inboxes, decrypts per file to blob
+    assert "j.files.length > 1" in js
+    assert "toBlob: true" in js
+    # per-file failures don't abort the whole bundle
+    assert "failed.push(meta.name)" in js

@@ -287,7 +287,8 @@ async function ibOpenSink(name, size, type) {
   return null;
 }
 
-async function ibManageDownload(code, token, privJwk, f, meta, btn) {
+async function ibManageDownload(code, token, privJwk, f, meta, btn, opts) {
+  opts = opts || {};
   btn.disabled = true;
   const orig = btn.textContent;
   try {
@@ -297,6 +298,7 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
     const j = await r.json().catch(() => null);
     if (r.status !== 200) throw new Error(ibErrText(j, r.status));
     const onProgress = (frac, bps) => {
+      if (opts.onProgress) { opts.onProgress(frac, bps); return; }
       const pct = Math.round(frac * 100);
       btn.textContent = pct + "%";
       if (bps > 0) { const mEl = $("ibManageMsg"); mEl.className = "msg"; mEl.textContent = t("fetching", { pct }) + " · " + fmtSpeed(bps); }
@@ -306,7 +308,10 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
       // Authenticated meta.size must match the decrypted size: inbox
       // chunks carry no AAD/final marker, so this is the truncation check.
       if (peek.plainSize !== meta.size) throw new Error("size mismatch");
-      if (peek.plainSize >= 50 * 1024 * 1024) {
+      if (opts.toBlob) {
+        const out = await v3StreamDownload(peek, fileKey, null, onProgress);
+        btn.disabled = false; return out.blob;
+      } else if (peek.plainSize >= 50 * 1024 * 1024) {
         const swSink = await swStartDownload(safeFileName(meta.name), peek.plainSize, meta.type);
         if (swSink) {
           await v3StreamToSW(peek, fileKey, swSink, onProgress);
@@ -332,8 +337,8 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
       const resp = await fetch("/api/inbox/" + code + "/files/" + f.id,
         { headers: { "X-Inbox-Token": token } });
       if (!resp.ok) throw new Error("HTTP " + resp.status);
-      let sink;
-      try { sink = await ibOpenSink(meta.name, meta.size, meta.type); }
+      let sink = null;
+      try { if (!opts.toBlob) sink = await ibOpenSink(meta.name, meta.size, meta.type); }
       catch (e) { if (resp.body && resp.body.cancel) { try { await resp.body.cancel(); } catch (_) {} } throw e; }
       const parts = sink ? null : [];
       const n = Math.max(1, Math.ceil(f.size / (V3_CHUNK + 16)));
@@ -398,20 +403,168 @@ async function ibManageDownload(code, token, privJwk, f, meta, btn) {
         }
         if (plainTotal !== meta.size) throw new Error("size mismatch");
         if (sink) await sink.close();
+        else if (opts.toBlob) { btn.disabled = false; return new Blob(parts, { type: meta.type || "application/octet-stream" }); }
         else saveBlob(meta.name, new Blob(parts, { type: meta.type || "application/octet-stream" }));
       } catch (e) {
         if (sink) { try { sink.abort("download_error"); } catch (_) {} }
         throw e;
       }
     }
-    btn.textContent = t("saved_btn");
-    setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
+    if (!opts.toBlob) {
+      btn.textContent = t("saved_btn");
+      setTimeout(() => { btn.textContent = orig; btn.disabled = false; }, 2000);
+    } else btn.disabled = false;
   } catch (e) {
     btn.textContent = orig; btn.disabled = false;
+    if (opts.toBlob) throw e;
     if (e && e.userMsg) ibMsg($("ibManageMsg"), e.message);
     else if (!e || e.name !== "AbortError") {
       ibMsg($("ibManageMsg"), t("ib_download_fail", { msg: e.message || "?" }));
     }
+  }
+}
+
+/* ---- Download-all: decrypt each file in-browser, bundle store-only ZIP ----
+   Inbox files are E2EE, so the server cannot zip plaintext; bundling must
+   happen here after decryption. Store-only (no compression) keeps it fast
+   and dependency-free; names are deduped and UTF-8 flagged. */
+const IB_CRC_TABLE = (() => {
+  const tb = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; tb[n] = c >>> 0; }
+  return tb;
+})();
+function ibCrc32(u8) {
+  let c = 0xFFFFFFFF;
+  for (let i = 0; i < u8.length; i++) c = IB_CRC_TABLE[(c ^ u8[i]) & 0xFF] ^ (c >>> 8);
+  return (c ^ 0xFFFFFFFF) >>> 0;
+}
+async function ibBuildZip(entries) {
+  // entries: [{name, blob}] -> Blob (store-only, ZIP64 when needed)
+  const enc = new TextEncoder();
+  const parts = [], central = [];
+  const used = new Set();
+  let offset = 0;
+  const now = new Date();
+  const dosTime = ((now.getHours() << 11) | (now.getMinutes() << 5) | (now.getSeconds() >> 1)) & 0xFFFF;
+  const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) << 9) | ((now.getMonth() + 1) << 5) | now.getDate()) & 0xFFFF;
+  for (const e of entries) {
+    let name = safeFileName(e.name || "file");
+    if (used.has(name)) {
+      const dot = name.lastIndexOf(".");
+      const stem = dot > 0 ? name.slice(0, dot) : name, ext = dot > 0 ? name.slice(dot) : "";
+      let i = 1; while (used.has(stem + " (" + i + ")" + ext)) i++;
+      name = stem + " (" + i + ")" + ext;
+    }
+    used.add(name);
+    const nameBytes = enc.encode(name);
+    const data = new Uint8Array(await e.blob.arrayBuffer());
+    const crc = ibCrc32(data);
+    const big = data.length >= 0xFFFFFFFF || offset >= 0xFFFFFFFF;
+    const extra = big ? 20 : 0;
+    const lh = new DataView(new ArrayBuffer(30 + extra));
+    lh.setUint32(0, 0x04034b50, true);
+    lh.setUint16(4, big ? 45 : 20, true);
+    lh.setUint16(6, 0x0800, true); // UTF-8 filename
+    lh.setUint16(8, 0, true);      // store
+    lh.setUint16(10, dosTime, true); lh.setUint16(12, dosDate, true);
+    lh.setUint32(14, crc, true);
+    lh.setUint32(18, big ? 0xFFFFFFFF : data.length, true);
+    lh.setUint32(22, big ? 0xFFFFFFFF : data.length, true);
+    lh.setUint16(26, nameBytes.length, true);
+    lh.setUint16(28, extra, true);
+    if (big) {
+      lh.setUint16(30, 0x0001, true); lh.setUint16(32, 16, true);
+      lh.setBigUint64(34, BigInt(data.length), true);
+      lh.setBigUint64(42, BigInt(data.length), true);
+    }
+    parts.push(new Uint8Array(lh.buffer), nameBytes, data);
+    const ch = new DataView(new ArrayBuffer(46 + extra + (offset >= 0xFFFFFFFF ? 8 : 0)));
+    ch.setUint32(0, 0x02014b50, true);
+    ch.setUint16(4, big ? 45 : 20, true); ch.setUint16(6, big ? 45 : 20, true);
+    ch.setUint16(8, 0x0800, true); ch.setUint16(10, 0, true);
+    ch.setUint16(12, dosTime, true); ch.setUint16(14, dosDate, true);
+    ch.setUint32(16, crc, true);
+    ch.setUint32(20, big ? 0xFFFFFFFF : data.length, true);
+    ch.setUint32(24, big ? 0xFFFFFFFF : data.length, true);
+    ch.setUint16(28, nameBytes.length, true);
+    ch.setUint16(30, ch.byteLength - 46, true);
+    ch.setUint32(42, offset >= 0xFFFFFFFF ? 0xFFFFFFFF : offset, true);
+    if (ch.byteLength > 46) {
+      ch.setUint16(46, 0x0001, true);
+      ch.setUint16(48, ch.byteLength - 50, true);
+      let p = 50;
+      if (data.length >= 0xFFFFFFFF) { ch.setBigUint64(p, BigInt(data.length), true); p += 8; ch.setBigUint64(p, BigInt(data.length), true); p += 8; }
+      if (offset >= 0xFFFFFFFF) ch.setBigUint64(p, BigInt(offset), true);
+    }
+    central.push(new Uint8Array(ch.buffer), nameBytes);
+    offset += 30 + extra + nameBytes.length + data.length;
+  }
+  const cdSize = central.reduce((a, b) => a + b.length, 0);
+  const zip64 = offset >= 0xFFFFFFFF || cdSize >= 0xFFFFFFFF || entries.length >= 0xFFFF;
+  if (zip64) {
+    const z = new DataView(new ArrayBuffer(56));
+    z.setUint32(0, 0x06064b50, true); z.setBigUint64(4, 44n, true);
+    z.setUint16(12, 45, true); z.setUint16(14, 45, true);
+    z.setBigUint64(24, BigInt(entries.length), true);
+    z.setBigUint64(32, BigInt(entries.length), true);
+    z.setBigUint64(40, BigInt(cdSize), true);
+    z.setBigUint64(48, BigInt(offset), true);
+    const loc = new DataView(new ArrayBuffer(20));
+    loc.setUint32(0, 0x07064b50, true);
+    loc.setBigUint64(8, BigInt(offset + cdSize), true);
+    loc.setUint32(16, 1, true);
+    parts.push(...central, new Uint8Array(z.buffer), new Uint8Array(loc.buffer));
+  } else parts.push(...central);
+  const end = new DataView(new ArrayBuffer(22));
+  end.setUint32(0, 0x06054b50, true);
+  end.setUint16(8, zip64 ? 0xFFFF : entries.length, true);
+  end.setUint16(10, zip64 ? 0xFFFF : entries.length, true);
+  end.setUint32(12, zip64 ? 0xFFFFFFFF : cdSize, true);
+  end.setUint32(16, zip64 ? 0xFFFFFFFF : offset, true);
+  parts.push(new Uint8Array(end.buffer));
+  return new Blob(parts, { type: "application/zip" });
+}
+
+async function ibDownloadAll(code, cred, entries, btn) {
+  const msg = $("ibManageMsg");
+  const prog = $("ibAllProgWrap"), bar = $("ibAllProgBar");
+  const total = entries.reduce((a, e) => a + (e.meta.size || 0), 0);
+  btn.disabled = true;
+  prog.style.display = "block"; bar.style.width = "0%";
+  const got = [], failed = [];
+  let doneBytes = 0;
+  try {
+    for (let i = 0; i < entries.length; i++) {
+      const { f, meta } = entries[i];
+      try {
+        const blob = await ibManageDownload(code, cred.t, cred.k, f, meta, btn, {
+          toBlob: true,
+          onProgress: frac => {
+            const cur = doneBytes + frac * (meta.size || 0);
+            const pct = total ? Math.min(99, Math.round(cur / total * 100)) : 0;
+            bar.style.width = pct + "%";
+            msg.className = "msg";
+            msg.textContent = t("ib_download_all_progress", { i: i + 1, n: entries.length, pct });
+          }
+        });
+        got.push({ name: meta.name, blob });
+      } catch (e) {
+        if (e && e.name === "AbortError") throw e;
+        failed.push(meta.name);
+      }
+      doneBytes += meta.size || 0;
+    }
+    if (!got.length) { ibMsg(msg, t("ib_download_all_fail")); return; }
+    const zip = await ibBuildZip(got);
+    bar.style.width = "100%";
+    saveBlob("inbox-" + code + ".zip", zip);
+    if (failed.length) ibMsg(msg, t("ib_download_all_partial", { ok: got.length, fail: failed.join(", ") }));
+    else ibMsg(msg, t("ib_download_all_done", { n: got.length }), true);
+  } catch (e) {
+    if (!e || e.name !== "AbortError") ibMsg(msg, t("ib_download_fail", { msg: (e && e.message) || "?" }));
+  } finally {
+    btn.disabled = false;
+    setTimeout(() => { prog.style.display = "none"; bar.style.width = "0"; }, 600);
   }
 }
 
@@ -431,6 +584,11 @@ async function ibRenderManage(code, frag) {
   });
   const list = $("ibFileList"); list.innerHTML = "";
   if (!j.files.length) list.appendChild(ibEl("p", "note", t("ib_no_files")));
+  const allBtn = $("ibBtnDownloadAll");
+  const readyEntries = [];
+  allBtn.style.display = j.files.length > 1 ? "" : "none";
+  allBtn.disabled = true;
+  allBtn.onclick = () => ibDownloadAll(code, cred, readyEntries.slice(), allBtn);
   for (const f of j.files) {
     const row = ibEl("div", "file-row");
     const info = ibEl("div", "file-info");
@@ -451,6 +609,8 @@ async function ibRenderManage(code, frag) {
         metaEl.textContent = meta.from + " · " + fmtSize(meta.size) + " · " + fmtTime(f.created);
         btn.disabled = false;
         btn.onclick = () => ibManageDownload(code, cred.t, cred.k, f, meta, btn);
+        readyEntries.push({ f, meta });
+        if (readyEntries.length) allBtn.disabled = false;
       } catch (e) {
         nameEl.textContent = t("ib_meta_fail");
         if (e && e.userMsg) ibMsg($("ibManageMsg"), e.message);
